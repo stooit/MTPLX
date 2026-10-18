@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Measured results for the MLA absorbed-path threshold fix on MLX.">
+<style>
+  html{color-scheme:light dark}
+  body{margin:0}
+  img{max-width:100%}
+  [hidden]{display:none!important}
+</style>
+<title>MLA Absorbed-Path Threshold</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+:root{
+  --ground:#F2F5F5; --panel:#FFFFFF; --ink:#12181A; --ink-2:#48585C;
+  --ink-3:#7A8B8F; --rule:#D3DDDD; --grid:#E2EAEA;
+  --stock:#B0512C; --stock-soft:#F0DDD4; --patch:#127A6B; --patch-soft:#D2E9E4;
+  --flag:#8A6D1F; --flag-soft:#F2E9CF;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --ground:#0D1214; --panel:#141C1E; --ink:#E8EFEF; --ink-2:#9DB0B3;
+    --ink-3:#6B7E82; --rule:#253134; --grid:#1E282B;
+    --stock:#E08055; --stock-soft:#3A241B; --patch:#3FBFA8; --patch-soft:#13322E;
+    --flag:#D6B45C; --flag-soft:#2E2716;
+  }
+}
+:root[data-theme="dark"]{
+  --ground:#0D1214; --panel:#141C1E; --ink:#E8EFEF; --ink-2:#9DB0B3;
+  --ink-3:#6B7E82; --rule:#253134; --grid:#1E282B;
+  --stock:#E08055; --stock-soft:#3A241B; --patch:#3FBFA8; --patch-soft:#13322E;
+  --flag:#D6B45C; --flag-soft:#2E2716;
+}
+*{box-sizing:border-box}
+body{
+  background:var(--ground); color:var(--ink); margin:0;
+  font:400 16px/1.6 "IBM Plex Sans","Helvetica Neue",Arial,sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+.wrap{max-width:1080px;margin:0 auto;padding:56px 28px 96px;display:flex;flex-direction:column;gap:52px}
+h1,h2,h3{font-family:"IBM Plex Sans Condensed","IBM Plex Sans",sans-serif;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h1{font-size:clamp(30px,5vw,46px);font-weight:700;line-height:1.08}
+h2{font-size:24px;font-weight:600}
+h3{font-size:16px;font-weight:600}
+p{margin:0;max-width:66ch;color:var(--ink-2)}
+.eyebrow{font:500 12px/1 "IBM Plex Mono",monospace;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3)}
+header{display:flex;flex-direction:column;gap:14px;border-bottom:1px solid var(--rule);padding-bottom:32px}
+.meta{display:flex;flex-wrap:wrap;gap:8px 20px;font:400 13px/1 "IBM Plex Mono",monospace;color:var(--ink-3)}
+section{display:flex;flex-direction:column;gap:18px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:1px;background:var(--rule);border:1px solid var(--rule)}
+.stat{background:var(--panel);padding:20px}
+.stat .k{font:500 11px/1 "IBM Plex Mono",monospace;letter-spacing:.1em;text-transform:uppercase;color:var(--ink-3)}
+.stat .v{font:600 30px/1.1 "IBM Plex Mono",monospace;font-variant-numeric:tabular-nums;margin-top:10px;letter-spacing:-.02em}
+.stat .n{font-size:13px;color:var(--ink-2);margin-top:6px;line-height:1.45}
+.v.good{color:var(--patch)} .v.bad{color:var(--stock)}
+figure{margin:0;background:var(--panel);border:1px solid var(--rule);padding:22px}
+figcaption{font-size:13px;color:var(--ink-3);margin-top:14px;line-height:1.5}
+.legend{display:flex;gap:18px;font:500 12px/1 "IBM Plex Mono",monospace;margin-bottom:16px;flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:7px;color:var(--ink-2)}
+.sw{width:11px;height:11px;border-radius:2px;display:inline-block}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font:400 14px/1.5 "IBM Plex Mono",monospace;font-variant-numeric:tabular-nums;min-width:520px}
+th,td{padding:9px 14px;text-align:right;border-bottom:1px solid var(--rule);white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+thead th{font-weight:600;font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--ink-3)}
+tbody tr:last-child td{border-bottom:none}
+td.s{color:var(--stock)} td.p{color:var(--patch);font-weight:600}
+.note{border-left:3px solid var(--flag);background:var(--flag-soft);padding:16px 20px;display:flex;flex-direction:column;gap:8px}
+.note h3{color:var(--ink)}
+.note p{color:var(--ink-2);font-size:14px}
+ul{margin:0;padding-left:20px;color:var(--ink-2);display:flex;flex-direction:column;gap:9px;max-width:66ch}
+li::marker{color:var(--ink-3)}
+code{font:500 13.5px/1 "IBM Plex Mono",monospace;background:var(--grid);padding:2px 6px;border-radius:3px;color:var(--ink)}
+footer{border-top:1px solid var(--rule);padding-top:26px;font-size:13.5px;color:var(--ink-3)}
+svg{display:block;width:100%;height:auto}
+.axis{font:500 11px "IBM Plex Mono",monospace;fill:var(--ink-3)}
+.val{font:600 11px "IBM Plex Mono",monospace}
+@media (prefers-reduced-motion:no-preference){
+  .bar{transition:opacity .15s ease} .bar:hover{opacity:.82}
+}
+</style>
+
+</head>
+<body>
+<div class="wrap">
+<header>
+  <div class="eyebrow">MLX / Apple Silicon &middot; measured 1 Sep 2026</div>
+  <h1>The absorbed MLA path was gated to one query</h1>
+  <p>Multi-head Latent Attention can fold its projections into the query or expand the cached latent into full K and V. MLX always chose the first only at <code>L == 1</code>. Every speculative verify step runs wider than that, so it paid the expansion — a cost that scales with the whole cache. This is what that costs, and what removing it recovers.</p>
+  <div class="meta"><span>M3 Max 128 GB (Mac15,9)</span><span>mlx-lm @ e93eaf7</span><span>fork vs fork, no monkey-patching</span></div>
+</header>
+
+<section>
+  <div class="eyebrow">Headline</div>
+  <div class="stats">
+    <div class="stat"><div class="k">Verify step, 16K ctx</div><div class="v bad">413.9<span style="font-size:16px;color:var(--ink-3)">ms</span></div><div class="n">stock &rarr; <strong style="color:var(--patch)">27.7 ms</strong> patched. 14.9&times; cheaper.</div></div>
+    <div class="stat"><div class="k">MTPLX verdict</div><div class="v good">0.15&times; &rarr; 1.35&times;</div><div class="n">From 7&times; slower than plain decoding to selected as best.</div></div>
+    <div class="stat"><div class="k">Acceptance</div><div class="v">72.1 / 73.8<span style="font-size:16px;color:var(--ink-3)">%</span></div><div class="n">Unchanged. The fix changes cost, not draft quality.</div></div>
+    <div class="stat"><div class="k">AR decode</div><div class="v">&lt;2<span style="font-size:16px;color:var(--ink-3)">%</span></div><div class="n">Single-token decode is untouched across all models.</div></div>
+  </div>
+</section>
+
+<section>
+  <div class="eyebrow">Chart 01 &middot; the collapse</div>
+  <h2>Stock speculative decoding degrades with context. Patched does not.</h2>
+  <p>Speculative decode throughput against plain autoregressive decode, on identical prompts. Above 1.0 means speculation is winning. Stock falls away as the cache grows, because each verify expands the entire cached latent.</p>
+  <figure>
+    <div class="legend">
+      <span><i class="sw" style="background:var(--stock)"></i>stock</span>
+      <span><i class="sw" style="background:var(--patch)"></i>patched</span>
+      <span><i class="sw" style="background:var(--ink-3)"></i>parity (1.0&times;)</span>
+    </div>
+    <div id="c1"></div>
+    <figcaption>GLM-4.7-Flash, <code>mtp-depth-sweep</code>, greedy, 256 tokens generated per case. Ratio of MTP decode tok/s to AR decode tok/s measured in the same run.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <div class="eyebrow">Chart 02 &middot; where the cost goes</div>
+  <h2>The verify step stops scaling with the cache</h2>
+  <p>Marginal cost of the second token in a decode step &mdash; exactly what a speculative verify pays. Stock grows with the cache because it materializes K and V from the full latent; patched stays flat because folding into the query scales with the query count, which is two.</p>
+  <figure>
+    <div class="legend">
+      <span><i class="sw" style="background:var(--stock)"></i>stock</span>
+      <span><i class="sw" style="background:var(--patch)"></i>patched</span>
+    </div>
+    <div id="c2"></div>
+    <figcaption>Whole-model marginal (L=2 minus L=1), median of 9 samples. Three architectures, three different computed thresholds. Log scale &mdash; stock spans two orders of magnitude, patched spans none.</figcaption>
+  </figure>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Model</th><th>Module</th><th>Threshold</th><th>512</th><th>2048</th><th>8192</th><th>Gain @8K</th></tr></thead>
+    <tbody>
+      <tr><td>GLM-4.7-Flash</td><td>glm4_moe_lite</td><td>398</td><td class="s">29.4</td><td class="s">93.8</td><td class="s">363.7</td><td class="p">110&times;</td></tr>
+      <tr><td>Moonlight-16B-A3B</td><td>deepseek_v3</td><td>170</td><td class="s">6.6</td><td class="s">21.7</td><td class="s">83.0</td><td class="p">33&times;</td></tr>
+      <tr><td>Kimi-Linear-48B</td><td>kimi_linear</td><td>170</td><td class="s">4.4</td><td class="s">12.8</td><td class="s">45.9</td><td class="p">23&times;</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section>
+  <div class="eyebrow">Chart 03 &middot; the threshold is not a constant</div>
+  <h2>Each model crosses over at a different query count</h2>
+  <p>The crossover follows from the two cost expressions and depends only on the head geometry, not the context length: <code>kv_lora &times; (nope + value) &divide; (2&middot;kv_lora &minus; nope &minus; value)</code>. DeepSeek-lineage models land at 170; GLM's wider heads push it to 398 and 512. A single hardcoded constant would be wrong for one family or the other.</p>
+  <figure><div id="c3"></div>
+    <figcaption>Computed from each checkpoint's own config. The 170 figure matches the ~171 published for DeepSeek-V3 by Simon Dong, <em>Understanding MLA Decoding (Materialize vs Absorb)</em>, July 2026.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <div class="eyebrow">Chart 04 &middot; draft quality</div>
+  <h2>Acceptance decides whether the recovered speed becomes throughput</h2>
+  <p>The fix removes a cost ceiling; it does not improve drafting. These two models behave very differently, and that difference sets the optimal draft depth.</p>
+  <figure>
+    <div class="legend">
+      <span><i class="sw" style="background:var(--patch)"></i>GLM-5.3-Flash</span>
+      <span><i class="sw" style="background:var(--stock)"></i>GLM-4.7-Flash</span>
+    </div>
+    <div id="c4"></div>
+    <figcaption>Conditional acceptance &mdash; position <em>n</em> counts only where every earlier position already hit, which is how speculative decoding actually pays out. GLM-5.3-Flash decays gently and rewards depth 3&ndash;4; GLM-4.7-Flash falls off a cliff after the first token, so depth 1 is optimal.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <div class="eyebrow">Chart 05 &middot; the threshold, verified from both sides</div>
+  <h2>Where the two paths actually cross</h2>
+  <p>One attention layer at cache 8192, each branch forced. Absorbed wins by a wide margin at small query counts and loses at large ones; the crossing is what the formula predicts. This also answers the prefill question &mdash; at prefill widths the expansion is correctly the cheaper choice.</p>
+  <figure>
+    <div class="legend">
+      <span><i class="sw" style="background:var(--patch)"></i>absorbed (fold into query)</span>
+      <span><i class="sw" style="background:var(--stock)"></i>materialized (expand K/V)</span>
+    </div>
+    <div id="c5"></div>
+    <figcaption>GLM-4.7-Flash, cap 398. Absorbed still leads by 6% at 398; materialized takes over by 6.4% at 512 &mdash; so the real crossover sits near 450 and the integer-floor formula lands safely on the correct side. At L=2048, a prefill width, absorbed would be 1.5&times; slower.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <div class="eyebrow">End to end</div>
+  <h2>MTPLX changes its mind about the model</h2>
+  <p>MTPLX's own tuner benchmarks autoregressive decode against each speculative depth and picks a winner. On a pack forged from the real checkpoint, it rejected speculative decoding outright. With two guards widened it selects it.</p>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Run</th><th>Context</th><th>AR</th><th>MTP D1</th><th>Ratio</th><th>Verify</th><th>Accept</th><th>Verdict</th></tr></thead>
+    <tbody>
+      <tr><td>stock</td><td>~700</td><td>60.7</td><td class="s">47.6</td><td class="s">0.78&times;</td><td class="s">41.6 ms</td><td>&mdash;</td><td>rejected</td></tr>
+      <tr><td>patched</td><td>~700</td><td>61.1</td><td class="p">87.0</td><td class="p">1.42&times;</td><td class="p">20.1 ms</td><td>90.3%</td><td>&mdash;</td></tr>
+      <tr><td>stock</td><td>2K&ndash;16K</td><td>47.8</td><td class="s">7.1</td><td class="s">0.15&times;</td><td class="s">413.9 ms</td><td>72.1%</td><td>rejected</td></tr>
+      <tr><td>patched</td><td>2K&ndash;16K</td><td>47.7</td><td class="p">64.4</td><td class="p">1.35&times;</td><td class="p">27.7 ms</td><td>73.8%</td><td><strong>selected</strong></td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>Acceptance barely moves between arms (72.1% &rarr; 73.8%) while verify cost falls 14.9&times;. The model was always drafting well; it was the verification that made speculation uneconomic.</p>
+</section>
+
+<section>
+  <div class="eyebrow">Reading these numbers</div>
+  <h2>What is measured, and what is not</h2>
+  <ul>
+    <li><strong>Three of seven patched modules have direct measurements.</strong> <code>kimi_k3</code>, <code>longcat_flash</code> and <code>bailing_moe_v3</code> share the cap-170 geometry but had no checkpoint small enough to run here &mdash; every candidate was 255 GB or larger, or had no mlx-lm module.</li>
+    <li><strong>Two MTPLX harnesses disagree on absolutes.</strong> <code>tune</code> runs isolated processes with <code>--mtp-history-policy committed</code>; <code>mtp-depth-sweep</code> runs in-process with <code>cycle</code> and reports lower acceptance. Both show the same stock&rarr;patched direction; the tables name which produced each row.</li>
+    <li><strong>Outputs are not bit-identical at 4-bit.</strong> The two paths agree to within one to two bf16 ULP (4.9e-04 absolute on values near 0.1), which is quantized-matmul ordering, not a behavioural change. Over hundreds of greedy tokens that is enough for trajectories to diverge.</li>
+    <li><strong>Prefill is essentially untouched.</strong> Prefill chunks are 512 or 2048, above every computed threshold. Only a short final partial chunk can now take the absorbed path, where it is faster or neutral.</li>
+    <li><strong>One discarded result.</strong> A patched 16K sampled run reported 118 tok/s, but had drafted only 12 tokens and implied a decode three times faster than AR at the same context. It is excluded as an artefact rather than reported.</li>
+  </ul>
+  <div class="note">
+    <h3>A separate finding, not implemented</h3>
+    <p>The <code>glm5_next</code> indexer caches completed pools and recomputes only the suffix, but gates that path to <code>S == 1</code> &mdash; so every speculative verify falls back to full O(T) pooling. Suffix pooling is bit-exact for S = 1, 2, 4, 8 and flat in context: 1.004 &rarr; 0.47 ms at 8K, 4.795 &rarr; 0.39 ms at 128K, a 12.2&times; saving per sparse layer. Same shape of bug, one file, one model. Measured and verified, but no code has been written for it.</p>
+  </div>
+</section>
+
+<footer>All figures measured on an idle M3 Max 128 GB over SSH, fans pinned, stock and patched arms at the same commit with only the two guards differing. The underlying idea is established practice &mdash; vLLM tracks the same problem class in issue 21984, and SGLang ships absorbed-MLA kernels. What is new here is the measurement on MLX.</footer>
+</div>
+
+<script>
+const F = {
+  ink3: () => getComputedStyle(document.documentElement).getPropertyValue('--ink-3').trim(),
+  grid: () => getComputedStyle(document.documentElement).getPropertyValue('--grid').trim(),
+};
+const NS = 'http://www.w3.org/2000/svg';
+function el(n, a = {}, t) {
+  const e = document.createElementNS(NS, n);
+  for (const k in a) e.setAttribute(k, a[k]);
+  if (t != null) e.textContent = t;
+  return e;
+}
+
+/* Grouped bars, linear or log, with a parity rule. */
+function grouped(mount, cfg) {
+  const W = 880, H = cfg.h || 300, PL = 58, PR = 18, PT = 18, PB = 46;
+  const iw = W - PL - PR, ih = H - PT - PB;
+  const svg = el('svg', {viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': cfg.label});
+  const log = cfg.log;
+  const vals = cfg.groups.flatMap(g => g.v).filter(v => v > 0);
+  const lo = log ? Math.min(...vals) / 1.6 : 0;
+  const hi = Math.max(...vals) * 1.12;
+  const Y = v => {
+    if (!log) return PT + ih - (v / hi) * ih;
+    const a = Math.log10(Math.max(v, lo)), b = Math.log10(lo), c = Math.log10(hi);
+    return PT + ih - ((a - b) / (c - b)) * ih;
+  };
+  const ticks = log ? [0.01, 0.1, 1, 10, 100, 1000].filter(t => t >= lo && t <= hi)
+                    : Array.from({length: 5}, (_, i) => (hi / 4) * i);
+  ticks.forEach(t => {
+    svg.appendChild(el('line', {x1: PL, x2: W - PR, y1: Y(t), y2: Y(t), stroke: F.grid(), 'stroke-width': 1}));
+    svg.appendChild(Object.assign(el('text', {x: PL - 10, y: Y(t) + 4, 'text-anchor': 'end', class: 'axis'},
+      log ? String(t) : t.toFixed(cfg.dp ?? 0)), {}));
+  });
+  if (cfg.rule != null) {
+    svg.appendChild(el('line', {x1: PL, x2: W - PR, y1: Y(cfg.rule), y2: Y(cfg.rule),
+      stroke: F.ink3(), 'stroke-width': 1.5, 'stroke-dasharray': '5 4'}));
+  }
+  const gw = iw / cfg.groups.length, n = cfg.groups[0].v.length, bw = Math.min(46, (gw * 0.62) / n);
+  cfg.groups.forEach((g, gi) => {
+    const cx = PL + gw * gi + gw / 2;
+    g.v.forEach((v, si) => {
+      const x = cx - (n * bw) / 2 + si * bw;
+      const y = Y(v), hgt = Math.max(1, PT + ih - y);
+      svg.appendChild(el('rect', {x: x + 2, y, width: bw - 4, height: hgt,
+        fill: cfg.colors[si], rx: 2, class: 'bar'}));
+      svg.appendChild(el('text', {x: x + bw / 2, y: y - 7, 'text-anchor': 'middle',
+        class: 'val', fill: cfg.colors[si]}, cfg.fmt(v)));
+    });
+    svg.appendChild(el('text', {x: cx, y: H - PB + 22, 'text-anchor': 'middle', class: 'axis'}, g.k));
+  });
+  svg.appendChild(el('text', {x: PL, y: H - 8, class: 'axis'}, cfg.xlabel));
+  mount.appendChild(svg);
+}
+
+const cs = getComputedStyle(document.documentElement);
+const STOCK = cs.getPropertyValue('--stock').trim();
+const PATCH = cs.getPropertyValue('--patch').trim();
+
+grouped(document.getElementById('c1'), {
+  label: 'Speculative decode ratio versus context length',
+  groups: [
+    {k: '2,048', v: [0.19, 0.80]},
+    {k: '8,192', v: [0.08, 0.76]},
+    {k: '16,384', v: [0.04, 0.79]},
+  ],
+  colors: [STOCK, PATCH], rule: 1.0, dp: 1,
+  fmt: v => v.toFixed(2) + '×',
+  xlabel: 'context (tokens) →', h: 300,
+});
+
+grouped(document.getElementById('c2'), {
+  label: 'Verify step marginal cost by cache length, three models',
+  log: true,
+  groups: [
+    {k: 'GLM-4.7\n512', v: [29.4, 2.4]}, {k: '2048', v: [93.8, 2.9]}, {k: '8192', v: [363.7, 3.3]},
+    {k: 'Moon\n512', v: [6.6, 2.3]}, {k: '2048', v: [21.7, 2.4]}, {k: '8192', v: [83.0, 2.5]},
+    {k: 'Kimi\n512', v: [4.4, 1.9]}, {k: '2048', v: [12.8, 1.7]}, {k: '8192', v: [45.9, 2.0]},
+  ],
+  colors: [STOCK, PATCH],
+  fmt: v => v.toFixed(1),
+  xlabel: 'milliseconds, log scale →', h: 330,
+});
+
+grouped(document.getElementById('c3'), {
+  label: 'Computed absorbed-path threshold per model',
+  groups: [
+    {k: 'DeepSeek-V3\n512/128/128', v: [170]},
+    {k: 'GLM-4.7-Flash\n512/192/256', v: [398]},
+    {k: 'GLM-5.3-Flash\n512/256/256', v: [512]},
+  ],
+  colors: [PATCH], dp: 0,
+  fmt: v => String(v),
+  xlabel: 'max queries taking the absorbed path →', h: 250,
+});
+
+grouped(document.getElementById('c4'), {
+  label: 'Conditional acceptance by draft position',
+  groups: [
+    {k: 'pos 1', v: [0.841, 0.903]},
+    {k: 'pos 2', v: [0.726, 0.114]},
+    {k: 'pos 3', v: [0.629, 0.008]},
+    {k: 'pos 4', v: [0.615, 0]},
+  ],
+  colors: [PATCH, STOCK], dp: 2,
+  fmt: v => v ? v.toFixed(3) : '—',
+  xlabel: 'draft position →', h: 280,
+});
+
+grouped(document.getElementById('c5'), {
+  label: 'Absorbed versus materialized attention cost by query count',
+  log: true,
+  groups: [
+    {k: '1', v: [0.525, 7.328]},
+    {k: '32', v: [1.707, 8.530]},
+    {k: '170', v: [7.262, 11.454]},
+    {k: '398', v: [15.954, 16.930]},
+    {k: '512', v: [19.933, 18.647]},
+    {k: '2048', v: [89.849, 59.590]},
+  ],
+  colors: [PATCH, STOCK],
+  fmt: v => v.toFixed(1),
+  xlabel: 'queries per step (L) — milliseconds, log scale →', h: 320,
+});
+</script>
+
+</body>
+</html>
