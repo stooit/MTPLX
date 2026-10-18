@@ -6,6 +6,10 @@ can exercise the native-MTP runtime without turning MTPLX into a deployment
 server yet. The default live path preserves the single-user MTP oracle; the
 opt-in concurrent lane batches AR fallback work on the same single MLX owner
 thread so coding-agent bursts do not require parallel model loops.
+
+The Responses API adapter is stateless and text-only. It supports
+client-executed function/custom tools and namespace-grouped functions; MTPLX
+does not host web search, tool search, MCP, code interpreter, or similar tools.
 """
 
 # ruff: noqa: E402
@@ -15,8 +19,10 @@ from __future__ import annotations
 import argparse
 import base64
 import asyncio
+import inspect
 import traceback
 import builtins
+import contextvars
 import errno
 import gc
 import hashlib
@@ -55,7 +61,7 @@ if str(ROOT) not in sys.path:
 
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
+from starlette.datastructures import MutableHeaders
 from fastapi.responses import (
     HTMLResponse,
     JSONResponse,
@@ -76,6 +82,11 @@ from mtplx.a3b_mtp_batch import (
 from mtplx.adaptive import AdaptiveDepthPolicy, ExpectedValueDepthPolicy
 from mtplx.attention_context import attention_phase
 from mtplx.cache_state import snapshot_cache
+from mtplx.one_copy import (
+    anchor_nbytes as one_copy_anchor_nbytes,
+    one_copy_runtime,
+    prefill_slack_rows as one_copy_prefill_slack_rows,
+)
 from mtplx.mtp_patch import MTPContract
 from mtplx.mtp_batch_numerics import (
     MTP_BATCH_NUMERICS_CHOICES,
@@ -94,20 +105,41 @@ from mtplx.backends.descriptors import (
     REASONING_FAMILY_OVERRIDE_LANES,
     reasoning_family_override_applies,
     reasoning_policy_for_model,
+    sampler_defaults_for_model,
     set_draft_control_arg,
     sync_backend_arg_aliases,
     target_distribution_mode_from_args,
 )
 from mtplx.backends.registry import load_runtime_contract
 from mtplx.batching import BatchSchedulerConfig, SchedulerMode, SchedulerPreset
-from mtplx.chat_encode_cache import GLOBAL_CHAT_ENCODE_CACHE, ChatEncodeCache
+from mtplx.chat_encode_cache import (
+    GLOBAL_CHAT_ENCODE_CACHE,
+    GLOBAL_CHAT_SEGMENT_MEMO,
+    ChatEncodeCache,
+    ChatSegmentEncodeMemo,
+)
 from mtplx.chat_encoding import encode_chat_messages, is_gemma4_tokenizer
+from mtplx.server.stream_recovery import (
+    _ATTEMPT_PROMPT_IDS_KEY,
+    _metric_for_request,
+    _run_stream_recovery_chain,
+    _update_recovery_metrics,
+)
+from mtplx.server.prefill_safety import (
+    make_prefill_system_guard,
+    score_prompt_with_memory_policy,
+    settle_wide_prefill_chunk,
+)
+from mtplx.server.retry_prompt import served_prompt_with_appended_turn
 from mtplx.constrained import (
     ResponseFormatError,
     constraint_spec_from_response_format,
     tool_call_constraint_spec,
     tool_call_strict_enabled,
 )
+# Allocation failures the daemon survives as per-request memory errors
+# (mtplx.errors, shared with the generation's optional allocations).
+from mtplx.errors import is_allocation_failure as _is_allocation_failure
 from mtplx.gemma4_pair import (
     GEMMA4_BACKEND,
     gemma4_pair_sampler_defaults,
@@ -115,6 +147,7 @@ from mtplx.gemma4_pair import (
     resolve_gemma4_pair_paths,
 )
 from mtplx.model_scheduler import ModelWorkScheduler
+from mtplx.os_memory import phys_footprint_bytes
 from mtplx.server.hyper import HYPER_ADMISSION_CAP, HyperAdmissionGate
 from mtplx.reasoning_effort import (
     REASONING_EFFORT_CHOICES,
@@ -122,7 +155,7 @@ from mtplx.reasoning_effort import (
     normalize_reasoning_effort as _normalize_reasoning_effort,
 )
 from mtplx.retrieval import RetrievalError, RetrievalTrustError
-from mtplx.sampling import SamplerConfig
+from mtplx.sampling import NonFiniteLogitsError, SamplerConfig
 from mtplx.server.request_policy import (
     BackgroundBusyBypass,
     resolve_request_policy,
@@ -147,6 +180,23 @@ from mtplx.runtime_options import (
 )
 from mtplx.draft_lm_head import _install_draft_lm_head
 from mtplx import request_capture
+from mtplx.mlx_process_env import (
+    applied_command_buffer_mb as _applied_command_buffer_mb,
+)
+from mtplx.system_memory import (
+    CompressorEpisode as _SystemCompressorEpisode,
+    ReadingWindow as _SystemReadingWindow,
+    admission_floors as _system_admission_floors,
+    admission_shortfall_bytes as _system_admission_shortfall_bytes,
+    compressor_full as _system_compressor_full,
+    compressor_full_bytes as _system_compressor_full_bytes,
+    compressor_runaway as _system_compressor_runaway,
+    memory_thrashing as _system_memory_thrashing,
+    read_system_memory as _read_system_memory,
+    reading_floors as _system_reading_floors,
+    system_pressure_level as _system_pressure_level,
+    thrashing_base as _system_thrashing_base,
+)
 from mtplx.fan_mode import (
     FAN_MODE_CHOICES,
     FAN_MODE_DEFAULT,
@@ -170,6 +220,10 @@ from mtplx.reasoning_codecs import (
 )
 from mtplx.server.dashboard_state import DashboardState, InFlightHandle
 from mtplx.server.flight_recorder import FlightRecorder, resolve_flight_recorder
+from mtplx.server.stream_rate import PhaseRateMeter, decode_phase_for_fields
+from mtplx import thermal_pressure as _thermal_pressure
+from mtplx.server.served_window import served_execution_window
+from mtplx.prefill_plan import publishable_reread
 
 # Inert fallback so stubbed states (tests) hit no-op recorder methods instead
 # of AttributeError; real ServerState installs its own in __init__.
@@ -183,6 +237,8 @@ from mtplx.server.mtp_batch import (
     MTPBatchGenerationService,
     MTPBatchJob,
 )
+from mtplx.server import request_spans
+from mtplx.server import responses as responses_api
 from mtplx.server.omlx_bridge import (
     ToolCallStreamFilter as OMLXToolCallStreamFilter,
     extract_thinking as omlx_extract_thinking,
@@ -365,6 +421,11 @@ CHAT_TEMPLATE_SENTINEL_RE = re.compile(
     re.IGNORECASE,
 )
 STREAM_HEARTBEAT_INTERVAL_S = 10.0
+# #436: a request whose max_tokens is at or under this while the window
+# still has TINY_MAX_TOKENS_ROOM_TOKENS of room gets one WARNING line, so a
+# client-capped 1-token answer is diagnosable from the serve log.
+TINY_MAX_TOKENS_WARN_AT = 4
+TINY_MAX_TOKENS_ROOM_TOKENS = 64
 STREAM_SILENCE_WARN_S = 30.0
 STREAM_SILENCE_WARN_INTERVAL_S = 60.0
 # Pre-first-token SSE comment heartbeats (#358). A long prefill (minutes at
@@ -384,18 +445,121 @@ SSE_KEEPALIVE_MIN_INTERVAL_S = 1.0
 # heartbeat many times per second (every settled engine forward and every
 # scheduler item), so only a genuinely parked owner can breach; the default
 # clears even a multi-minute model load. 0 disables.
-STREAM_STALL_DEADLINE_S = float(
-    os.environ.get("MTPLX_STREAM_STALL_DEADLINE_S") or 300.0
+STREAM_STALL_DEADLINE_DEFAULT_S = 300.0
+
+
+def _resolve_stream_stall_deadline_s(raw: str | float | None) -> float:
+    """Seconds a stream may wait on a frozen model owner; 0 turns it off.
+
+    Blank or absent means the default; "0" (the documented off switch) must
+    stay 0 rather than falling through to the default (issue #448).
+    """
+    if raw is None:
+        return STREAM_STALL_DEADLINE_DEFAULT_S
+    text = str(raw).strip()
+    if not text:
+        return STREAM_STALL_DEADLINE_DEFAULT_S
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        return STREAM_STALL_DEADLINE_DEFAULT_S
+
+
+STREAM_STALL_DEADLINE_S = _resolve_stream_stall_deadline_s(
+    os.environ.get("MTPLX_STREAM_STALL_DEADLINE_S")
+)
+
+
+# Smart-fan counterpart of the stream deadline (#201, PR #295). The stale-lease
+# reconciler only drops leaked fan leases while the activity probe reports the
+# engine idle, and a WEDGED foreground request used to read as busy forever:
+# on 2026-08-18 twenty leases pinned both fans at max for ~15 h behind a single
+# parked request whose client was already dead. This deadline is what lets the
+# probe call that stall "not busy" so the existing restore path can run. Kept
+# below the stream deadline because reporting idle only stops *claiming* the
+# fans. It never cancels a request, so it is safe to be eager here. Total time
+# to fan restore is this plus MTPLX_SMART_FAN_STALE_LEASE_S. 0 disables (the
+# probe then keeps the presence-only behaviour).
+FOREGROUND_STALL_DEADLINE_DEFAULT_S = 180.0
+
+
+def _resolve_foreground_stall_deadline_s(raw: str | float | None) -> float:
+    """Seconds of a still owner heartbeat before a registered request stops
+    counting as fan activity; 0 turns the check off.
+
+    Same parsing law as the stream deadline (#448): blank, absent or
+    unreadable means the default, and "0" stays 0.
+    """
+    if raw is None:
+        return FOREGROUND_STALL_DEADLINE_DEFAULT_S
+    text = str(raw).strip()
+    if not text:
+        return FOREGROUND_STALL_DEADLINE_DEFAULT_S
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        return FOREGROUND_STALL_DEADLINE_DEFAULT_S
+
+
+FOREGROUND_STALL_DEADLINE_S = _resolve_foreground_stall_deadline_s(
+    os.environ.get("MTPLX_FOREGROUND_STALL_DEADLINE_S")
+)
+
+
+def set_stream_stall_deadline_s(value: float | None) -> float:
+    """Apply ``--stream-stall-deadline-s`` for this process (issue #448).
+
+    The macOS app launches the daemon from LaunchServices, where a shell
+    ``export`` is invisible, so the deadline is a serve flag the app can pass
+    from its settings. Mirrors the value into the environment so ``/health``,
+    child tools, and the serve log agree on the active deadline.
+    """
+    global STREAM_STALL_DEADLINE_S
+    if value is None:
+        return STREAM_STALL_DEADLINE_S
+    STREAM_STALL_DEADLINE_S = _resolve_stream_stall_deadline_s(value)
+    os.environ["MTPLX_STREAM_STALL_DEADLINE_S"] = repr(STREAM_STALL_DEADLINE_S)
+    return STREAM_STALL_DEADLINE_S
+# Absolute bound on the post-generation commit wait of a streamed response
+# (issue #425, 66duke66). Once decode has finished the client already holds
+# every token; only the terminal frame and [DONE] are missing. The session
+# postcommit that the terminal frame waits for runs as foreground scheduler
+# work, so behind a queued foreground prefill from ANOTHER request the wait is
+# long but alive: the owner heartbeat keeps ticking on that other request and
+# the stall probe above can never fire. Past this many seconds the stream
+# emits its terminal frame with the snapshot marked deferred and the
+# postcommit keeps running in the background; the next same-session request
+# waits for it through the pending-postcommit path as usual. 0 disables.
+STREAM_COMMIT_WAIT_MAX_S = float(
+    os.environ.get("MTPLX_STREAM_COMMIT_WAIT_MAX_S") or 30.0
 )
 # Runaway-hidden-generation backstop. Native-tool agent workloads stream
 # multi-thousand-token arguments (whole files) as legitimate hidden text, so
 # the ceilings are env-tunable; the defaults keep the original chat-UX guard.
+# The backstop itself is opt-in (_stream_hidden_tool_guard_enabled).
 STREAM_HIDDEN_TOOL_GUARD_TOKENS = int(
     os.environ.get("MTPLX_STREAM_HIDDEN_TOOL_GUARD_TOKENS", "2048")
 )
 STREAM_HIDDEN_TOOL_GUARD_S = float(
     os.environ.get("MTPLX_STREAM_HIDDEN_TOOL_GUARD_S", "30")
 )
+
+
+def _stream_hidden_tool_guard_enabled() -> bool:
+    """``MTPLX_STREAM_HIDDEN_TOOL_GUARD=on`` arms the hidden-tool backstop.
+
+    The backstop cancels a stream whose tool call has buffered at least the
+    token and time ceilings above outside a known parameter, and sends
+    "malformed tool_call: unterminated stream". A token count and a clock
+    cannot tell a runaway from a long valid call: it cancelled a Cline write
+    (2026-07-25), JSON-dialect writes (#196) and, on 2026-09-29, an 82 s Pi
+    answer that was most likely a long edit. A generation stop must have zero
+    false positives, so it ships off. This flag is its only switch: the
+    ceilings only tune an armed guard, and 0 means cancel at once.
+    """
+
+    raw = os.environ.get("MTPLX_STREAM_HIDDEN_TOOL_GUARD", "").strip().lower()
+    return raw in {"1", "on", "true", "yes"}
 STREAM_TOOL_CALL_FINISH_GRACE_S = 0.05
 TOOL_PROTOCOL_BOUNDARY_GRACE_S = 0.05
 _REASONING_DETAILS_RE = re.compile(
@@ -598,6 +762,37 @@ def _stream_cancelled_queue_item(exc: _StreamCancelled) -> tuple[str, str]:
     return ("cancelled", reason)
 
 
+def _detach_exception_frames(exc: BaseException) -> BaseException:
+    """``exc`` without the frames that raised it, nor any exception chained
+    to it: what the consumers read is its type and fields.
+
+    A traceback owns its frames' locals. A 507 raised while handling the
+    prefill's abort chains that abort, whose traceback held the prefill's
+    caches; queued as raised it kept 4.95 GB active after a refusal, and the
+    retry met it (2026-10-01)."""
+
+    seen: set[int] = set()
+    pending: list[BaseException] = [exc]
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        node.__traceback__ = None
+        pending.extend(
+            chained
+            for chained in (node.__cause__, node.__context__)
+            if chained is not None
+        )
+        node.__cause__ = None
+        node.__context__ = None
+    return exc
+
+
+def _stream_error_queue_item(exc: BaseException) -> tuple[str, BaseException]:
+    return ("error", _detach_exception_frames(exc))
+
+
 def _raise_if_stream_cancelled(
     cancel_event: Event, message: str = "stream client disconnected"
 ) -> None:
@@ -707,15 +902,33 @@ _STATS_FOOTER_RE = re.compile(
 )
 
 
-def _fast_path_env_status() -> dict[str, dict[str, Any]]:
-    return {
-        key: {
+def _fast_path_env_status(
+    runtime_env_overrides: Mapping[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Per-key fast-path env verdicts for ``/health``.
+
+    The expectation is the profile block, except where the server itself
+    resolved a runtime override for the served model (Flash-Next keeps the
+    verify snapshot and pins the batched target distributions, for
+    example): there the override is the truth the process runs with, so it
+    is the expectation and the entry names its source. Before this the app
+    daemon reported ``ok: false`` on three keys it set on purpose.
+    """
+    overrides = dict(runtime_env_overrides or {})
+    status: dict[str, dict[str, Any]] = {}
+    for key, profile_expected in FAST_PATH_ENV.items():
+        expected = overrides.get(key, profile_expected)
+        observed = os.environ.get(key)
+        entry: dict[str, Any] = {
             "expected": expected,
-            "observed": os.environ.get(key),
-            "ok": os.environ.get(key) == expected,
+            "observed": observed,
+            "ok": observed == expected,
         }
-        for key, expected in FAST_PATH_ENV.items()
-    }
+        if key in overrides:
+            entry["source"] = "runtime_override"
+            entry["profile_expected"] = profile_expected
+        status[key] = entry
+    return status
 
 
 def _server_runtime_env_overrides(
@@ -767,11 +980,11 @@ def _server_runtime_env_overrides(
     if _served_model_type_is_qwen4_exp(args):
         # Family speed lanes, defaulted only when the launcher environment
         # left them unset (an explicit operator export wins):
-        # - Pipelined AR decode + compiled GDN runs (2026-08-27 receipts:
-        #   42.6 -> 51.9 t/s AR, GPU 57% -> 96.6% busy). Arms itself only
-        #   when the n-gram table went resident (RAM-plan gated via
-        #   MTPLX_NGRAM_RESIDENT=auto); smaller machines keep the staged
-        #   classic loop.
+        # - Compiled GDN runs (2026-08-27 receipts, measured together with a
+        #   pipelined AR lane: 42.6 -> 51.9 t/s AR, GPU 57% -> 96.6% busy).
+        #   That lane needed a RAM-resident n-gram table, stopped engaging
+        #   once the table streamed from SSD on every Mac, and is gone with
+        #   its MTPLX_AR_PIPELINE flag; the compiled GDN runs remain.
         # - Layer-owned capture-commit (2026-08-27 receipts: verify round
         #   51.7 -> 38.8 ms, repair re-forwards 8.2 -> 0 ms/round, MTP
         #   recorder 75.25 -> 85.9 t/s record) — repair-free speculative
@@ -805,9 +1018,16 @@ def _server_runtime_env_overrides(
         #   library gated_delta_update dispatch). MTP two boot-triples, both
         #   orders: B/A/B +1.95 t/s (+3.06%, fused arm held the top-5 rows),
         #   A/B/A +1.45 t/s (+2.28%). Best arm mean of the campaign (67.15).
+        truthy_env = {"1", "true", "yes", "on"}
+        gdn_raw = os.environ.get("MTPLX_COMPILED_GDN")
+        qwen4_raw = os.environ.get("MTPLX_QWEN4EXP_COMPILE")
+        compiled_gdn_explicit_off = (
+            gdn_raw is not None and gdn_raw.strip().lower() not in truthy_env
+        )
+        qwen4_compile_explicit_off = (
+            qwen4_raw is not None and qwen4_raw.strip().lower() not in truthy_env
+        )
         for key in (
-            "MTPLX_AR_PIPELINE",
-            "MTPLX_COMPILED_GDN",
             "MTPLX_FAMILY_CAPTURE_COMMIT",
             "MTPLX_FUSED_HC_V3",
             "MTPLX_FUSED_GDN_INPROJ",
@@ -829,6 +1049,182 @@ def _server_runtime_env_overrides(
         ):
             if os.environ.get(key) is None:
                 overrides.setdefault(key, "1")
+        if not (compiled_gdn_explicit_off or qwen4_compile_explicit_off):
+            for key in ("MTPLX_COMPILED_GDN", "MTPLX_QWEN4EXP_COMPILE"):
+                if os.environ.get(key) is None:
+                    overrides.setdefault(key, "1")
+        if _served_model_is_qwen4_fixed_m4(args):
+            # Flash-Next speed lane (PR #391 ports by davidtai), default ON
+            # for the one measured fixed-M4 geometry since 2026-09-02
+            # (PR-VERDICTS.md receipts: A/B/A 63.8 tok/s against main's
+            # 54.7 / 59.8; 100k 57.3 vs 48.5). "When unset" only: an
+            # explicit operator export, including =0, wins via the pop loop
+            # below, and a pack contract value is carried unchanged. The
+            # two gates that are consumed at model LOAD and refuse a
+            # mismatched pack loudly (the stage-3 combine tail pins every
+            # MoE layer's group sizes, FR-Spec prunes the native Q8/g64
+            # lm_head) are pack-checked from config.json here, so a catalog
+            # pack outside their contract boots on the rest of the lane
+            # instead of dying at load.
+            lane_defaults = [
+                "MTPLX_QWEN4_BATCHED_TARGET_DISTRIBUTIONS",
+                "MTPLX_QWEN4_FIXED_M4_VERIFY",
+                "MTPLX_QWEN4_COMPILED_MTP_PREPARE",
+                "MTPLX_QWEN4_RELAXED_DRAFT_TIES",
+                # 2026-09-03 ports from PR #391 by davidtai, measured on the
+                # same geometry (outputs/hyper-review-20260903): the exact op
+                # diet in the compiled verifier, block verification in the
+                # accept loop, and the two prefill overlaps (PLE n-gram rows
+                # for chunk k+1 gathered under chunk k, the first chunk's
+                # rows gathered at request arrival). The session-bank pair
+                # keeps a re-rendered agent turn on its boundary snapshots
+                # instead of a cold re-prefill.
+                "MTPLX_QWEN4_OPDIET",
+                # MTPLX_QWEN4_BLOCK_VERIFY is deliberately NOT stamped. The
+                # exact block law (qwen4_block_verify.py) and the standard
+                # verify are both distribution-exact; on the 2026-09-16
+                # overnight A/B (founder's 45k-token xhigh reasoning turn,
+                # Flash-Next Optimized Speed, alternating boots, max fans)
+                # the block lane accepted 2.90 draft tokens per round against
+                # 3.00 for the standard verify and 3.01 for 2.11.2, a 3.5%
+                # loss the 8.8k-token code receipt of 2026-09-08 (a tie) did
+                # not show. It stays an opt-in export.
+                "MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD",
+                "MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY",
+                "MTPLX_SESSION_BANK_SHED_BOUNDARIES",
+                "MTPLX_SESSION_BANK_PROTECTED_TERMINAL",
+            ]
+            if _qwen4_port_opt_in(
+                overrides, "MTPLX_FUSED_GATE_UP"
+            ) and _served_model_pack_is_stage3_geometry(args):
+                # The tail also requires the fused gate+up owners, so the
+                # MTPLX_FUSED_GATE_UP kill switch drops it with them.
+                lane_defaults.append("MTPLX_QWEN4_M4_STAGE3")
+            for key in lane_defaults:
+                if os.environ.get(key) is None:
+                    overrides.setdefault(key, "1")
+            # Value-carrying companions of the keys above; an explicit export
+            # of the companion wins on its own, and the master switch's =0
+            # leaves them inert.
+            if os.environ.get("MTPLX_NGRAM_PREWARM") is None:
+                overrides.setdefault("MTPLX_NGRAM_PREWARM", "auto")
+            # The stage-3 child routes are consumed at model load and raise
+            # unless stage 3 itself resolves on, so they are derived from the
+            # resolved parent, never stamped alone: the routed-down reduction,
+            # its residual-tail store, the paired routed GLU, and the two-kernel
+            # routing head (which additionally needs the paired GLU).
+            if _qwen4_port_opt_in(overrides, "MTPLX_QWEN4_M4_STAGE3"):
+                for key in (
+                    "MTPLX_QWEN4_M4_ROUTED_DOWN_REDUCE",
+                    "MTPLX_QWEN4_M4_ROUTED_DOWN_RESIDUAL_TAIL",
+                    "MTPLX_QWEN4_M4_ROUTED_GLU",
+                ):
+                    if os.environ.get(key) is None:
+                        overrides.setdefault(key, "1")
+                if (
+                    _qwen4_port_opt_in(overrides, "MTPLX_QWEN4_M4_ROUTED_GLU")
+                    and os.environ.get("MTPLX_QWEN4_ROUTE_KERNEL") is None
+                ):
+                    overrides.setdefault("MTPLX_QWEN4_ROUTE_KERNEL", "1")
+            # The fused QSA rope glue installs inside the fixed-M4 compiled
+            # verify body and is probed bit-exact there, so it follows that
+            # verifier's resolved state.
+            if _qwen4_port_opt_in(overrides, "MTPLX_QWEN4_FIXED_M4_VERIFY"):
+                if os.environ.get("MTPLX_QWEN4_VERIFY_GLUE") is None:
+                    overrides.setdefault("MTPLX_QWEN4_VERIFY_GLUE", "1")
+                if os.environ.get("MTPLX_QWEN4_VERIFY_GLUE_ITEMS") is None:
+                    overrides.setdefault(
+                        "MTPLX_QWEN4_VERIFY_GLUE_ITEMS", "qsa_rope,qsa_rope_idx"
+                    )
+            # The fused K/V gather is read at cache promotion and raises
+            # unless BOTH the fixed verifier and the rows-gather lane resolve
+            # on (graphbank.from_qsa_cache; the first port's 249,670-token
+            # refusal was exactly the fused flag armed with rows-gather off),
+            # so it is derived from the resolved pair, never stamped alone.
+            if (
+                _qwen4_port_opt_in(overrides, "MTPLX_QWEN4_FIXED_M4_VERIFY")
+                and _qwen4_port_opt_in(overrides, "MTPLX_QSA_GATHER")
+                and os.environ.get("MTPLX_QSA_M4_FUSED_KV_GATHER") is None
+            ):
+                overrides.setdefault("MTPLX_QSA_M4_FUSED_KV_GATHER", "1")
+            # Rows-gather width 32 (2026-09-02 overnight window: ~3 ms/round
+            # at 100k, 5-10 at 206k over the default 8); inert below the
+            # rows-gather engage floor and under MTPLX_QSA_GATHER=0.
+            if os.environ.get("MTPLX_QSA_GATHER_MAX_ROWS") is None:
+                overrides.setdefault("MTPLX_QSA_GATHER_MAX_ROWS", "32")
+            if _served_model_lm_head_is_q8_g64(args):
+                if os.environ.get("MTPLX_FRSPEC_DRAFT") is None:
+                    overrides.setdefault("MTPLX_FRSPEC_DRAFT", "1")
+                if (
+                    _qwen4_port_opt_in(overrides, "MTPLX_FRSPEC_DRAFT")
+                    and os.environ.get("MTPLX_FRSPEC_VOCAB") is None
+                ):
+                    overrides.setdefault(
+                        "MTPLX_FRSPEC_VOCAB", "builtin:qwen38-code-64k"
+                    )
+                # The pre-scatter draft read serves K20 from the FR-Spec
+                # head's compact row and raises at install without that
+                # head, so it follows the resolved FR-Spec draft.
+                if (
+                    _qwen4_port_opt_in(overrides, "MTPLX_FRSPEC_DRAFT")
+                    and os.environ.get("MTPLX_QWEN4_DRAFT_K20_PRESCATTER") is None
+                ):
+                    overrides.setdefault("MTPLX_QWEN4_DRAFT_K20_PRESCATTER", "1")
+                # Sampled draft chain (2026-09-18): every sampled draft depth
+                # in one device sync, each pick re-derived and confirmed on
+                # the host, token-identical to the serial compact-row reader
+                # for every seed (mtplx/qwen4_draft_device_chain.py). It reads
+                # the FR-Spec head's compact row, so it follows that head.
+                if (
+                    _qwen4_port_opt_in(overrides, "MTPLX_FRSPEC_DRAFT")
+                    and os.environ.get("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN") is None
+                ):
+                    overrides.setdefault("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN", "1")
+        if _qwen4_port_opt_in(overrides, "MTPLX_QWEN4_BATCHED_TARGET_DISTRIBUTIONS"):
+            # Fixed-M4 target distributions (PR #391 step 1 by davidtai, his
+            # 2026-08-29 production A/B/A/B): batch all four temperature-1 /
+            # top-k-20 rows at one materialization boundary instead of
+            # synchronizing one row at a time during accept. Lazy mean 53.46
+            # tok/s; batched mean 53.89 tok/s (+0.81%), same output digest,
+            # 578/1,282 acceptance, 432 verifier calls, zero repair. The
+            # gate resolves from the lane defaults above (fixed-M4 geometry),
+            # an operator export, or the pack contract; the pair is pinned
+            # only when it resolves on, so every other qwen4_exp layout
+            # keeps turbo's generic lazy defaults. Explicit operator exports
+            # of either key and model-pack overrides still win.
+            for key, value in (
+                ("MTPLX_BATCH_TARGET_ARRAYS", "1"),
+                ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0"),
+            ):
+                if os.environ.get(key) is None:
+                    overrides.setdefault(key, value)
+        if _qwen4_port_opt_in(
+            overrides, "MTPLX_QWEN4_FIXED_M4_VERIFY"
+        ) and _served_model_is_qwen4_fixed_m4(args):
+            # Construction-bound fixed-M4 verifier (PR #391 step 2 by davidtai,
+            # his 2026-08-29 production repeats): one traced replay over the
+            # exact Flash-Next geometry. Armed by the lane defaults above, an
+            # operator export, or the pack contract
+            # (MTPLX_QWEN4_FIXED_M4_VERIFY=1); the config predicate keeps the
+            # companion pins off every unmeasured qwen4_exp layout (the
+            # runtime installer refuses a mismatched production geometry
+            # loudly). The lane needs the compiled-verify mode on, so it is
+            # pinned here unless an explicit export set it.
+            for key in (
+                "MTPLX_COMPILED_VERIFY",
+                "MTPLX_QWEN4_FIXED_M4_VERIFY",
+            ):
+                if os.environ.get(key) is None:
+                    overrides.setdefault(key, "1")
+        # PR #391 ports (davidtai, step 5 semantic): an explicit operator
+        # export beats a pack-stamped or server-stamped value for every lane
+        # key, so a launch line kill switch (KEY=0) can never be stomped by
+        # runtime_env_overrides. The stock-QMM combine tail
+        # (MTPLX_QWEN4_M4_STAGE3) is consumed at model load by its own gate
+        # and needs no server pin beyond the default above.
+        for key in _QWEN4_LANE_KEYS:
+            if str(os.environ.get(key) or "").strip():
+                overrides.pop(key, None)
         if os.environ.get("MTPLX_NAX_VERIFY") is None:
             # The turbo profile arms the 27B NAX verify patch
             # (MTPLX_NAX_VERIFY=1); on this family it is unmeasured and
@@ -840,7 +1236,89 @@ def _server_runtime_env_overrides(
             # env gate above, and runtime_env_overrides are applied AFTER
             # the profile env (apply_profile_env), so this beats turbo's 1.
             overrides["MTPLX_NAX_VERIFY"] = "0"
+    # Model-tuned settings the served family owns (PX.0): prefill chunk and
+    # compiled width, score workspace, cleanup and clear cadences, copy-lane
+    # parameters, first verify reserve. The stamp carries only values that
+    # differ from the engine defaults, so a block that matches them changes
+    # nothing. An operator export wins, and the launch flag
+    # --prefill-chunk-tokens is a request-local override above all of this.
+    # Flash-Next's own prefill width lives there too (2026-09-18): a
+    # 4,096-row chunk granted per request by the prefill admission after its
+    # reclamation (prefill_safety.settle_wide_prefill_chunk), and for forwards of 2,048
+    # rows or more the block-sparse attention lane from 16,384 tokens of
+    # history. Both were measured on an M5 Max, so the block asks for tensor
+    # units and an M1 to M4 keeps today's values.
+    for key, value in _served_family_env_stamp(args).items():
+        if not str(os.environ.get(key) or "").strip():
+            overrides[key] = value
     return overrides
+
+
+def _served_model_family(args: argparse.Namespace) -> str:
+    """The served model's family key for the family settings blocks."""
+
+    if _served_model_type_is_qwen4_exp(args):
+        return "qwen4_exp"
+    try:
+        from mtplx.backends.descriptors import model_family_from_inspection
+
+        return str(
+            model_family_from_inspection(
+                None, model_ref=str(getattr(args, "model", "") or "") or None
+            )
+        )
+    except Exception:
+        return "unknown"
+
+
+def _served_prefill_chunk_default(args: argparse.Namespace) -> int:
+    """The chunk a request runs with when no launch flag or live setting set
+    one: the resolved env (operator export, family stamp or profile), else
+    the served family's block, else the shared 2,048."""
+
+    for key in ("MTPLX_PREFILL_CHUNK_SIZE_DENSE", "MTPLX_PREFILL_CHUNK_SIZE"):
+        raw = str(os.environ.get(key) or "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+    try:
+        from mtplx.backends.family_settings import resolved_value
+
+        family = getattr(args, "_served_model_family_cache", None) or _served_model_family(args)
+        value = resolved_value(family, "prefill_chunk_tokens")
+        if isinstance(value, int) and value > 0:
+            return value
+    except Exception:
+        pass
+    return 2048
+
+
+def _served_prefill_chunk_auto(args: argparse.Namespace) -> int:
+    """The chunk an unpinned long request plans with: the family's wide chunk
+    where one is stamped (granted per request against live memory, falling back
+    to the served default), else the served default."""
+
+    default = _served_prefill_chunk_default(args)
+    try:
+        from mtplx.generation import _prefill_chunk_env_is_pinned
+
+        wide = int(os.environ.get("MTPLX_QWEN4_PREFILL_WIDE_CHUNK") or 0)
+        if wide > default and not _prefill_chunk_env_is_pinned():
+            return wide
+    except (ImportError, ValueError):
+        pass
+    return default
+
+
+def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
+    try:
+        from mtplx.backends.family_settings import TENSOR_UNIT_GPU, family_env_stamp
+
+        capabilities = (TENSOR_UNIT_GPU,) if _qwen4_tensor_unit_gpu() else ()
+        return dict(
+            family_env_stamp(_served_model_family(args), capabilities=capabilities)
+        )
+    except Exception:
+        return {}
 
 
 def _served_model_type_is_qwen4_exp(args: argparse.Namespace) -> bool:
@@ -852,6 +1330,172 @@ def _served_model_type_is_qwen4_exp(args: argparse.Namespace) -> bool:
     mt = str(cfg.get("model_type") or "").lower()
     tmt = str((cfg.get("text_config") or {}).get("model_type") or "").lower()
     return "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt)
+
+
+_QWEN4_PORT_TRUTHY = frozenset({"1", "true", "yes", "on"})
+# Gates of the PR #391 Flash-Next ports, one per ported step.
+_QWEN4_PORT_KEYS = (
+    "MTPLX_QWEN4_BATCHED_TARGET_DISTRIBUTIONS",
+    "MTPLX_QWEN4_FIXED_M4_VERIFY",
+    "MTPLX_QWEN4_M4_STAGE3",
+    "MTPLX_QWEN4_COMPILED_MTP_PREPARE",
+    "MTPLX_QWEN4_RELAXED_DRAFT_TIES",
+    "MTPLX_QSA_M4_FUSED_KV_GATHER",
+    # 2026-09-03 ports from PR #391 by davidtai (see the lane defaults).
+    "MTPLX_QWEN4_M4_ROUTED_DOWN_REDUCE",
+    "MTPLX_QWEN4_M4_ROUTED_DOWN_RESIDUAL_TAIL",
+    "MTPLX_QWEN4_M4_ROUTED_GLU",
+    "MTPLX_QWEN4_ROUTE_KERNEL",
+    "MTPLX_QWEN4_OPDIET",
+    "MTPLX_QWEN4_DRAFT_K20_PRESCATTER",
+    "MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN",
+    "MTPLX_QWEN4_BLOCK_VERIFY",
+    "MTPLX_QWEN4_VERIFY_GLUE",
+    "MTPLX_QWEN4_VERIFY_GLUE_ITEMS",
+    "MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD",
+    "MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY",
+    "MTPLX_SESSION_BANK_SHED_BOUNDARIES",
+    "MTPLX_SESSION_BANK_PROTECTED_TERMINAL",
+    "MTPLX_NGRAM_PREWARM",
+)
+# Every key the fixed-M4 lane defaults may stamp; an explicit operator
+# export (any non-empty value) always beats a stamped value for these.
+_QWEN4_LANE_KEYS = _QWEN4_PORT_KEYS + (
+    "MTPLX_FRSPEC_DRAFT",
+    "MTPLX_FRSPEC_VOCAB",
+    "MTPLX_QSA_GATHER_MAX_ROWS",
+)
+
+
+def _qwen4_tensor_unit_gpu() -> bool:
+    """Whether this GPU has tensor units (generation 17, M5 class).
+
+    Read through the one detector every lane uses (mtplx.nax_detect), so
+    MTPLX_FORCE_GPU_FAMILY_FALLBACK=1 rehearses the path an M1 to M4 takes.
+    Never raises: an unknown GPU keeps the portable defaults.
+    """
+
+    try:
+        from mtplx.nax_detect import nax_available
+
+        return bool(nax_available())
+    except Exception:
+        return False
+
+
+def _qwen4_port_opt_in(overrides: Mapping[str, str], key: str) -> bool:
+    """Resolved state of a Flash-Next lane gate.
+
+    An explicit operator export wins; otherwise the overrides carry the key,
+    stamped by the fixed-M4 lane defaults or by the pack contract's
+    runtime_env_overrides. Unset means the port stays off and the family
+    keeps main's shipped defaults.
+    """
+    raw = os.environ.get(key)
+    if raw is None:
+        raw = overrides.get(key)
+    return raw is not None and str(raw).strip().lower() in _QWEN4_PORT_TRUTHY
+
+
+def _served_model_is_qwen4_fixed_m4(args: argparse.Namespace) -> bool:
+    try:
+        with open(Path(str(args.model)) / "config.json", "rb") as fh:
+            config = json.load(fh)
+    except Exception:
+        return False
+    from mtplx.qwen4_fixed_verify import is_qwen4_fixed_verify_config
+
+    return is_qwen4_fixed_verify_config(config)
+
+
+def _served_model_config(args: argparse.Namespace) -> dict[str, Any] | None:
+    try:
+        with open(Path(str(args.model)) / "config.json", "rb") as fh:
+            config = json.load(fh)
+    except Exception:
+        return None
+    return config if isinstance(config, dict) else None
+
+
+def _served_module_quantization(
+    config: Mapping[str, Any], module: str
+) -> tuple[int, int, str] | None:
+    """(bits, group_size, mode) the loader applies to ``module``.
+
+    A per-module entry replaces the pack-wide values, ``False`` leaves the
+    module unquantized, anything else resolves to the pack-wide values.
+    None when the pack says nothing usable.
+    """
+    quantization = config.get("quantization")
+    if not isinstance(quantization, Mapping):
+        return None
+    entry = quantization.get(module)
+    if entry is False:
+        return None
+    if not isinstance(entry, Mapping):
+        entry = quantization
+    try:
+        bits = int(entry.get("bits"))
+        group_size = int(entry.get("group_size"))
+    except (TypeError, ValueError):
+        return None
+    return bits, group_size, str(entry.get("mode") or "affine")
+
+
+def _served_model_lm_head_is_q8_g64(args: argparse.Namespace) -> bool:
+    """FR-Spec pack predicate.
+
+    The builtin ranked table prunes the native Q8/g64 affine lm_head
+    (frspec_draft.install_frspec_draft_head) and any other head layout
+    fails the model LOAD (draft_lm_head raises), so the default only stamps
+    the lever on packs carrying that head. Catalog receipt 2026-09-02:
+    Optimized-Speed ships lm_head Q8/g64, Bare-Speed ships Q4/g64.
+    """
+    config = _served_model_config(args)
+    if config is None:
+        return False
+    text = config.get("text_config")
+    if isinstance(text, Mapping) and text.get("tie_word_embeddings"):
+        return False
+    return _served_module_quantization(config, "language_model.lm_head") == (
+        8,
+        64,
+        "affine",
+    )
+
+
+# Per-module quantization the M=4 stage-3 combine tail pins for every MoE
+# layer (qwen4_m4_stage3 contracts: router and shared expert Q8/g64, routed
+# experts Q4/g32); the installer raises on any other geometry at model load.
+_QWEN4_STAGE3_MODULE_CONTRACT = (
+    ("mlp.gate", (8, 64, "affine")),
+    ("mlp.shared_expert_gate", (8, 64, "affine")),
+    ("mlp.shared_expert.gate_proj", (8, 64, "affine")),
+    ("mlp.shared_expert.up_proj", (8, 64, "affine")),
+    ("mlp.shared_expert.down_proj", (8, 64, "affine")),
+    ("mlp.switch_mlp.gate_proj", (4, 32, "affine")),
+    ("mlp.switch_mlp.up_proj", (4, 32, "affine")),
+    ("mlp.switch_mlp.down_proj", (4, 32, "affine")),
+)
+
+
+def _served_model_pack_is_stage3_geometry(args: argparse.Namespace) -> bool:
+    """Stage-3 pack predicate over config.json's per-module quantization."""
+    config = _served_model_config(args)
+    if config is None:
+        return False
+    text = config.get("text_config")
+    layers = text.get("num_hidden_layers") if isinstance(text, Mapping) else None
+    if not isinstance(layers, int) or layers <= 0:
+        return False
+    return all(
+        _served_module_quantization(
+            config, f"language_model.model.layers.{index}.{module}"
+        )
+        == expected
+        for index in range(layers)
+        for module, expected in _QWEN4_STAGE3_MODULE_CONTRACT
+    )
 
 
 def _assert_fast_path_env() -> dict[str, dict[str, Any]]:
@@ -983,7 +1627,78 @@ def _memory_budget_bytes(args: argparse.Namespace | None = None) -> int | None:
     return int(parsed)
 
 
-def _default_mlx_cache_limit_bytes(memory_budget: int | None = None) -> int | None:
+# A sixteenth of the machine is a twelfth of its default Metal limit (75% of
+# RAM): the RAM-sized allowances below, expressed against the limit, so an
+# operator who lowers MTPLX_MEMORY_LIMIT_BYTES lowers them with it.
+_ALLOWANCE_LIMIT_DIVISOR = 12
+
+
+_MEMORY_LIMIT_MAX_VALUES = {"max", "all"}
+
+
+def _resolve_memory_limit_env(total_ram_bytes: int | None = None) -> str | None:
+    """MTPLX_MEMORY_LIMIT_BYTES with ``max`` resolved to bytes.
+
+    ``max`` (``--memory-limit max``, issue #548) is everything outside
+    macOS's own reserve: a headless server has no desktop to leave room for.
+    The resolved number is written back to the environment, so every later
+    reader (the Metal caps, the planner, the guard's allowances, the n-gram
+    reader) sees the same plain byte count.
+    """
+
+    raw = os.environ.get("MTPLX_MEMORY_LIMIT_BYTES")
+    if raw is None or str(raw).strip().lower() not in _MEMORY_LIMIT_MAX_VALUES:
+        return raw
+    total = total_ram_bytes if total_ram_bytes else _total_ram_bytes()
+    if not total or total <= 0:
+        # Without the machine's size "max" has no meaning; the default
+        # formula stays in charge rather than a guessed number.
+        return None
+    from mtplx.memory_plan import max_engine_bytes
+
+    resolved = str(int(max_engine_bytes(int(total))))
+    os.environ["MTPLX_MEMORY_LIMIT_BYTES"] = resolved
+    return resolved
+
+
+def apply_memory_limit_setting(value: str | None) -> None:
+    """``--memory-limit``: a size (90G, 96GiB, bytes) or ``max``.
+
+    Mirrored into MTPLX_MEMORY_LIMIT_BYTES, the knob every consumer already
+    reads (the app writes the same variable from its Memory setting), so
+    ``mtplx serve``, ``mtplx start`` and the app resolve one limit.
+    """
+
+    if value is None or not str(value).strip():
+        return
+    text = str(value).strip()
+    if text.lower() not in _MEMORY_LIMIT_MAX_VALUES:
+        parsed = _parse_byte_limit(text)
+        if parsed is None or parsed <= 0:
+            raise ValueError(
+                f"--memory-limit {value!r}: expected a size such as 90G or 'max'"
+            )
+        text = str(int(parsed))
+    os.environ["MTPLX_MEMORY_LIMIT_BYTES"] = text
+    _resolve_memory_limit_env()
+
+
+def _explicit_memory_limit_bytes() -> int | None:
+    """MTPLX_MEMORY_LIMIT_BYTES as bytes when the operator set it, else None."""
+
+    raw = _resolve_memory_limit_env()
+    if not raw or not str(raw).strip():
+        return None
+    try:
+        value = _parse_metal_memory_size_bytes(raw, 0)
+    except (TypeError, ValueError):
+        return None
+    return int(value) if value > 0 else None
+
+
+def _default_mlx_cache_limit_bytes(
+    memory_budget: int | None = None, explicit_limit: int | None = None
+) -> int | None:
     """RAM-tiered default for the MLX allocator's freed-buffer cache.
 
     MLX's own cache limit tracks the memory limit (~0.75x RAM high-water),
@@ -994,19 +1709,36 @@ def _default_mlx_cache_limit_bytes(memory_budget: int | None = None) -> int | No
     prefill spikes still allocate whatever they need — so the bound trades a
     little reuse at the tail for a flat resident footprint. Tiers keep
     several GiB of hot-loop reuse on every box.
+
+    An explicit MTPLX_MEMORY_LIMIT_BYTES (``explicit_limit``) bounds it too,
+    at a twelfth of the limit: the tiers are a twelfth of each machine's
+    default limit, and a lowered limit left the cache at its RAM tier (8 GiB
+    of pooled buffers under a 48 GiB limit on a 128 GB Mac; the review of
+    9c96dd9c).
     """
+
+    def bounded(value: int) -> int:
+        if explicit_limit is None or int(explicit_limit) <= 0:
+            return int(value)
+        return min(
+            int(value),
+            max(1 * 1024**3, int(explicit_limit) // _ALLOWANCE_LIMIT_DIVISOR),
+        )
+
     if memory_budget is not None:
-        return max(1 * 1024**3, min(8 * 1024**3, memory_budget // 8))
+        return bounded(max(1 * 1024**3, min(8 * 1024**3, memory_budget // 8)))
     total = _total_ram_bytes()
     if total is None:
+        if explicit_limit:
+            return bounded(8 * 1024**3)
         return None  # unknown machine: leave MLX defaults untouched
     if total <= 36 * 1024**3:
-        return 2 * 1024**3
+        return bounded(2 * 1024**3)
     if total <= 72 * 1024**3:
-        return 4 * 1024**3
+        return bounded(4 * 1024**3)
     if total <= 100 * 1024**3:
-        return 6 * 1024**3
-    return 8 * 1024**3
+        return bounded(6 * 1024**3)
+    return bounded(8 * 1024**3)
 
 
 def _configure_mlx_cache_limit(args: argparse.Namespace) -> dict[str, Any]:
@@ -1017,8 +1749,11 @@ def _configure_mlx_cache_limit(args: argparse.Namespace) -> dict[str, Any]:
     requested = _parse_byte_limit(raw)
     if requested is None:
         budget = _memory_budget_bytes(args)
-        requested = _default_mlx_cache_limit_bytes(budget)
+        explicit_limit = _explicit_memory_limit_bytes()
+        requested = _default_mlx_cache_limit_bytes(budget, explicit_limit)
         source = "memory_budget" if budget is not None else "ram_tier_default"
+        if explicit_limit is not None:
+            source += "_bounded_by_memory_limit"
         if requested is None:
             return {"requested": raw, "configured": False, "source": source}
     import mlx.core as mx
@@ -1075,11 +1810,14 @@ class ChatCompletionRequest(BaseModel):
     response_format: Any = None
     metadata: dict[str, Any] | None = None
     user: str | None = None
-    # Declared so a logprobs request fails loudly (400) instead of being
-    # silently swallowed by extra="allow" — clients were reading absent
-    # logprobs as "model returned none" rather than "server ignored me".
+    # Declared so logprobs are never silently swallowed by extra="allow".
+    # Served for the first generated token only (max_tokens 1, non-stream);
+    # every other shape is a loud 400.
     logprobs: Any = None
     top_logprobs: int | None = None
+    # Internal adapter control: Responses clients must never receive the
+    # browser-facing MTPLX TPS footer as model output.
+    suppress_stats_footer: bool = False
 
 
 @dataclass
@@ -1304,10 +2042,12 @@ class MTPLXSettingsUpdate(BaseModel):
     enable_thinking: bool | None = None
     reasoning_parser: str | None = None
     reasoning_effort: str | None = None
-    prefill_chunk_tokens: int | None = None
+    # A pinned chunk in rows, or 0 / "auto" to hand it back to the engine.
+    prefill_chunk_tokens: int | str | None = None
     draft_temperature: float | None = None
     draft_top_p: float | None = None
     draft_top_k: int | None = None
+    adaptive_policy: str | None = None
 
 
 class FanModeRequest(BaseModel):
@@ -1341,7 +2081,8 @@ class CompletionRequest(BaseModel):
     stream: bool = False
     # Prompt scoring (echo + logprobs + max_tokens 0): one teacher-forced
     # pass returning per-position top-K logprobs — the lane KL-divergence
-    # harnesses consume. Decode-time logprobs remain unsupported.
+    # harnesses consume. Without echo, logprobs covers the first generated
+    # token only and requires max_tokens 1.
     echo: bool = False
     logprobs: int | None = None
 
@@ -1407,6 +2148,100 @@ def _startup_line(text: str = "") -> None:
     _safe_stdout_print(text)
 
 
+def _apply_ngram_prewarm_choice(args: Any) -> str:
+    """Resolve --ngram-prewarm / MTPLX_NGRAM_PREWARM; return what decided.
+
+    ``None`` (the flag was not given) leaves the environment alone, so a
+    shell-set value or the on-by-default still decides.  Never fatal: a model
+    without a streamed n-gram sidecar simply never reads the key.
+    """
+
+    try:
+        from mtplx.ple_row_gather import apply_prewarm_choice
+
+        order = getattr(args, "ngram_prewarm_order", None)
+        if order:
+            os.environ["MTPLX_NGRAM_PREWARM_ORDER"] = str(order)
+        return apply_prewarm_choice(getattr(args, "ngram_prewarm", None))
+    except Exception as error:  # a startup knob must not break startup
+        return f"unavailable: {error!r}"
+
+
+def _publish_ngram_prewarm_reservation(args: Any) -> dict[str, Any]:
+    """Tell the pre-read how much memory the KV cache is about to want.
+
+    The server's own MemoryPlan is the authority, but it is built ~350 lines
+    after the model load and the pre-read happens INSIDE that load, so the
+    number cannot be read from it.  What is available here is every input the
+    plan derives it from -- `mtplx.memory_plan` is runtime-free and reads
+    bytes/token straight out of config.json -- so this is the same arithmetic
+    on the same inputs, published before the load rather than a second policy.
+
+    Unknown inputs publish zero and say so; the pre-read then leans on its
+    documented margin instead of an invented number.
+    """
+
+    try:
+        from mtplx.ple_row_gather import (
+            estimate_engine_growth_bytes,
+            estimate_kv_reservation_bytes,
+            set_prewarm_reservation,
+        )
+
+        tokens = int(getattr(args, "context_window", 0) or 0)
+        if tokens <= 0:
+            from mtplx.generation import _dense_decode_max_context
+
+            tokens = int(_dense_decode_max_context() or 0)
+        reserved, source = estimate_kv_reservation_bytes(
+            getattr(args, "model", None), tokens
+        )
+        # The KV estimate undercounts what the engine takes on a long prompt
+        # (bank, indexer promotion, prefill scratch): reserve its whole growth
+        # to the budget when that is larger (2026-09-03 crash receipt).
+        growth, growth_source = estimate_engine_growth_bytes(
+            getattr(args, "model", None)
+        )
+        if int(growth) > int(reserved):
+            reserved, source = int(growth), growth_source
+        set_prewarm_reservation(reserved, source)
+        return {"bytes": int(reserved), "source": source, "tokens": tokens}
+    except Exception as error:  # a startup knob must not break startup
+        return {"bytes": 0, "source": f"unavailable: {error!r}", "tokens": 0}
+
+
+def _ngram_prewarm_health_payload() -> dict[str, Any]:
+    """What the n-gram table pre-read actually did, for ``/health``.
+
+    Read from the module-level receipt `mtplx.ple_row_gather` publishes, not
+    by walking the runtime down to the sidecar: that walk is family-specific
+    and five getattrs deep, and it is exactly the shape of walk that made the
+    PLE prefill lookahead silently inert on 2026-09-01.
+    """
+
+    try:
+        from mtplx.ple_row_gather import last_prewarm
+
+        receipt = last_prewarm()
+    except Exception as error:
+        return {"enabled": None, "reason": repr(error)}
+    return {
+        "enabled": receipt.get("enabled"),
+        "mode": receipt.get("mode"),
+        "order": receipt.get("order"),
+        "table_bytes": receipt.get("table_bytes"),
+        "budget_bytes": receipt.get("budget_bytes"),
+        "warmed_bytes": receipt.get("warmed_bytes", receipt.get("bytes")),
+        "seconds": receipt.get("seconds"),
+        "gib_per_s": receipt.get("gib_per_s"),
+        "free_bytes": receipt.get("free_bytes"),
+        "reserved_bytes": receipt.get("reserved_bytes"),
+        "margin_bytes": receipt.get("margin_bytes"),
+        "source": receipt.get("source"),
+        "skipped_reason": receipt.get("skipped_reason"),
+    }
+
+
 def _laguna_fused_startup_line(runtime: Any) -> str | None:
     """Engagement receipt for the env-gated fused stack (grep: [laguna-fused])."""
 
@@ -1443,9 +2278,66 @@ def _startup_chat_url(args: argparse.Namespace) -> str:
 
 
 _BROWSER_AUTH_PATH = "/mtplx/browser-auth"
+_BROWSER_AUTH_TICKET_PATH = "/mtplx/browser-auth/ticket"
 _BROWSER_AUTH_QUERY_PARAM = "mtplx_api_key"
+_BROWSER_AUTH_TICKET_QUERY_PARAM = "ticket"
 _BROWSER_AUTH_COOKIE = "mtplx_browser_api_key"
 _BROWSER_AUTH_COOKIE_MAX_AGE_SECONDS = 12 * 60 * 60
+_BROWSER_AUTH_TICKET_TTL_SECONDS = 60
+
+
+class _BrowserAuthTickets:
+    """Single-use, short-lived sign-in tickets held in process memory.
+
+    A client that already holds the API key (the native app, a terminal
+    user) mints a ticket over an authenticated call and opens
+    ``/mtplx/browser-auth?ticket=...`` in the browser, so the key itself
+    never travels in a URL that lands in browser history or proxy logs.
+    """
+
+    def __init__(self, *, ttl_s: float = _BROWSER_AUTH_TICKET_TTL_SECONDS) -> None:
+        self._ttl_s = float(ttl_s)
+        self._lock = Lock()
+        self._expiry_by_ticket: dict[str, float] = {}
+
+    def mint(self, *, now: float | None = None) -> str:
+        now = time.monotonic() if now is None else now
+        ticket = secrets.token_urlsafe(32)
+        with self._lock:
+            self._sweep(now)
+            self._expiry_by_ticket[ticket] = now + self._ttl_s
+        return ticket
+
+    def consume(self, ticket: str | None, *, now: float | None = None) -> bool:
+        """Redeem ``ticket`` exactly once; unknown, used, or expired is False."""
+
+        if not ticket:
+            return False
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            self._sweep(now)
+            return self._expiry_by_ticket.pop(ticket, None) is not None
+
+    def _sweep(self, now: float) -> None:
+        expired = [t for t, deadline in self._expiry_by_ticket.items() if deadline <= now]
+        for ticket in expired:
+            del self._expiry_by_ticket[ticket]
+
+
+def _set_browser_auth_cookie(response: Response, request: Request, api_key: str) -> None:
+    # `secure` follows the scheme the browser actually used: an https
+    # deployment never sends the key back over plain http, while the
+    # default http://127.0.0.1 install still works (a Secure cookie set
+    # over plain http is dropped by browsers).
+    response.set_cookie(
+        _BROWSER_AUTH_COOKIE,
+        api_key,
+        max_age=_BROWSER_AUTH_COOKIE_MAX_AGE_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=request.url.scheme == "https",
+        path="/",
+    )
 
 
 def _safe_browser_auth_next_path(value: Any) -> str:
@@ -1619,6 +2511,41 @@ def _open_browser_later(url: str, *, delay_s: float = 1.0) -> None:
     timer = Timer(delay_s, open_url)
     timer.daemon = True
     timer.start()
+
+
+def _sync_launched_client_window(state: Any) -> None:
+    """Give the client this server opens the window it serves.
+
+    ``mtplx start pi`` and ``mtplx start opencode`` write the client's config
+    before the model loads, with only a guess at the window (the model's own
+    or ``--context-window``). Right before the client opens, its MTPLX entry
+    takes ``served_execution_window``, the value the app configures both
+    clients from once its daemon answers.
+    """
+
+    from mtplx.jsonc import InvalidConfigFile
+
+    args = state.args
+    window = int(served_execution_window(state).get("tokens") or 0)
+    if window <= 0:
+        return
+    model_id = str(args.model_id)
+    try:
+        if args.launch_pi:
+            from mtplx.pi import refresh_pi_models_window
+
+            if refresh_pi_models_window(model_id, window)["written"]:
+                _startup_line(f"Pi window set to the {window:,} tokens this server serves.")
+        if args.launch_opencode:
+            from mtplx.opencode import refresh_opencode_window
+
+            if refresh_opencode_window(model_id, window)["written"]:
+                _startup_line(
+                    f"OpenCode window set to the {window:,} tokens this server serves."
+                )
+    except (InvalidConfigFile, OSError) as exc:
+        # The user's file stays exactly as it was; the client still opens.
+        _startup_line(f"warning: could not set the client window: {exc}")
 
 
 def _open_pi_later(command: str, *, model_id: str, delay_s: float = 1.0) -> None:
@@ -1828,17 +2755,35 @@ def _set_metal_memory_limit(mx: Any, name: str, value: int) -> str:
     raise AttributeError(f"MLX memory cap API {name} is unavailable")
 
 
+def _system_wired_limit_bytes(mx: Any) -> int | None:
+    """The largest wired limit macOS allows (``iogpu.wired_limit_mb``).
+
+    MLX reports it as the GPU's ``max_recommended_working_set_size`` and
+    ``set_wired_limit`` raises above it. None when MLX cannot say.
+    """
+    device_info = getattr(mx, "device_info", None) or getattr(
+        getattr(mx, "metal", None), "device_info", None
+    )
+    if not callable(device_info):
+        return None
+    try:
+        value = device_info().get("max_recommended_working_set_size")
+    except Exception:
+        return None
+    return int(value) if isinstance(value, int) and value > 0 else None
+
+
 def _metal_system_reserve_bytes(total_ram_bytes: int) -> int:
     """Unwired headroom macOS keeps outside the allocator caps.
 
-    16 GiB is right on 128 GB+ machines, but as a flat constant it
-    refused the 96 GB class by exactly the release notes' own margin
-    (issue #400: 77.3 GiB weights + 6 GiB floor margin + 16 GiB = 99.3
-    > 96, while the same pack ships healthy there with ~16 GiB left
-    unwired). Scale to RAM/8 below 128 GB, floored at 8 GiB — macOS's
-    own practical working floor — and keep 128 GB+ behavior unchanged.
+    The rule lives in ``memory_plan.system_reserve_bytes`` (pure
+    arithmetic) so the caps, the planner and the planner replay in the
+    tests read one number: RAM/8 below 128 GB, floored at 8 GiB, 16 GiB
+    from 128 GB up (issue #400).
     """
-    return int(min(16 * 1024**3, max(8 * 1024**3, total_ram_bytes // 8)))
+    from mtplx.memory_plan import system_reserve_bytes
+
+    return system_reserve_bytes(int(total_ram_bytes))
 
 
 def _resident_floor_margin_bytes(total_ram_bytes: int | None) -> int:
@@ -1862,18 +2807,22 @@ def _apply_metal_memory_caps(
     total_ram_bytes: int | None = None,
     minimum_resident_bytes: int | None = None,
 ) -> dict[str, Any]:
-    """Pin MLX Metal allocator caps at startup to avoid wired-memory swap-out
-    pathologies under sustained long-context inference.
+    """Set MLX allocation and wired-residency budgets at startup.
 
     On Apple Silicon, MLX's Metal allocator can grow the wired pool past safe
     headroom under back-to-back >30 K-token requests. When the OS starts
     swapping, decode collapses ~10x (50 t/s -> 2.5 t/s) and the kernel may kill
-    the process. Setting both caps at startup keeps the allocator inside a
-    fixed budget; ``clear_cache`` periodically drops idle pool memory.
+    the process. The allocation limit is MLX's working-set guideline, not an
+    instantaneous hard ceiling: a single operation can exceed it. Admission
+    and request pressure guards remain necessary. ``clear_cache`` releases
+    unused allocator buffers; it does not clear the session bank.
 
-    Operators can override via env:
-      MTPLX_MEMORY_LIMIT_BYTES   - hard cap, default 75% of total RAM,
-                                   capped at 192 GiB on very large Macs
+    Operators can override via env (or ``--memory-limit``):
+      MTPLX_MEMORY_LIMIT_BYTES   - allocation budget, default 75% of total RAM,
+                                   at most RAM - 38 GiB from 128 GB up (a
+                                   desktop's other apps; memory_plan) and
+                                   192 GiB on very large Macs; "max" is
+                                   everything outside macOS's reserve (#548)
       MTPLX_WIRED_LIMIT_BYTES    - wired (resident) cap, default 60% of total
                                    RAM, capped at 160 GiB on very large Macs
 
@@ -1897,7 +2846,7 @@ def _apply_metal_memory_caps(
     else:
         total_ram = int(total_ram_bytes)
         total_ram_source = "explicit"
-    mem_raw = os.environ.get("MTPLX_MEMORY_LIMIT_BYTES")
+    mem_raw = _resolve_memory_limit_env(total_ram)
     wired_raw = os.environ.get("MTPLX_WIRED_LIMIT_BYTES")
     if total_ram is None or total_ram <= 0:
         if not mem_raw and not wired_raw:
@@ -1907,13 +2856,13 @@ def _apply_metal_memory_caps(
     else:
         # Percentage-only caps scale badly on 512 GiB M3 Ultra systems: 75% /
         # 60% permits hundreds of GiB of allocator high-water before MLX is
-        # forced to release pressure. Keep the old behavior on 64-128 GiB Macs,
-        # but bound the default resident budget on large unified-memory boxes.
-        default_mem = min(
-            total_ram,
-            max(8 * 1024**3, int(total_ram * 0.75)),
-            192 * 1024**3,
-        )
+        # forced to release pressure. One rule with the planner
+        # (memory_plan.usable_engine_bytes): 75%, bounded on large
+        # unified-memory boxes, and leaving a desktop's apps room from
+        # 128 GB up.
+        from mtplx.memory_plan import usable_engine_bytes
+
+        default_mem = usable_engine_bytes(total_ram)
         default_wired = min(
             default_mem,
             max(4 * 1024**3, int(total_ram * 0.60)),
@@ -1933,6 +2882,7 @@ def _apply_metal_memory_caps(
             }
     mem_limit = _parse_metal_memory_size_bytes(mem_raw, default_mem)
     wired_limit = _parse_metal_memory_size_bytes(wired_raw, default_wired)
+    mem_source = "env" if mem_raw else "default"
     if resident_floor:
         if (mem_raw and mem_limit < resident_floor) or (
             wired_raw and wired_limit < resident_floor
@@ -1946,6 +2896,20 @@ def _apply_metal_memory_caps(
                 "memory_limit_bytes": int(mem_limit),
                 "wired_limit_bytes": int(wired_limit),
             }
+        if not mem_raw and total_ram is not None and total_ram > 0:
+            # A floor above the 75% rule lifts the limit to the machine's
+            # whole engine envelope, not to the bare floor: a limit that
+            # equals the weights leaves the admission line (0.97 of it)
+            # under the resident set, so the pressure guard and the
+            # fixed-M4 memory gate fire on every request (96 GB Flash-Next).
+            from mtplx.memory_plan import engine_envelope_bytes
+
+            lifted = engine_envelope_bytes(
+                total_ram, resident_floor_bytes=resident_floor
+            )
+            if lifted > mem_limit:
+                mem_limit = lifted
+                mem_source = "resident_floor"
         mem_limit = max(mem_limit, resident_floor)
         wired_limit = max(wired_limit, resident_floor)
 
@@ -1959,6 +2923,14 @@ def _apply_metal_memory_caps(
     if wired_limit > mem_limit:
         wired_limit = mem_limit
         applied["wired_limit_clamped_to_memory_limit"] = True
+    system_wired = _system_wired_limit_bytes(mx)
+    if system_wired is not None and wired_limit > system_wired:
+        # A refused wired limit wires nothing and leaves the keepalive off
+        # (Flash-Next Speed on a stock 96 GB Mac asks for 80.3 GiB of about
+        # 72); wire what macOS allows instead.
+        applied["wired_limit_requested_bytes"] = int(wired_limit)
+        applied["system_wired_limit_bytes"] = system_wired
+        wired_limit = system_wired
     # Prefer the new top-level mx.set_memory_limit / mx.set_wired_limit; fall
     # back to the deprecated mx.metal.* names if running on an older MLX.
     try:
@@ -1966,6 +2938,11 @@ def _apply_metal_memory_caps(
             mx, "set_memory_limit", int(mem_limit)
         )
         applied["memory_limit_bytes"] = int(mem_limit)
+        # "env": the operator set MTPLX_MEMORY_LIMIT_BYTES; the memory plan
+        # then takes it as the engine budget both ways (#443).
+        # "resident_floor": the family's wired floor lifted the limit to
+        # the machine envelope; the plan derives the same number itself.
+        applied["memory_limit_source"] = mem_source
     except Exception as exc:
         applied["memory_limit_error"] = str(exc)
     try:
@@ -1979,6 +2956,113 @@ def _apply_metal_memory_caps(
         applied["applied"] = False
         applied["reason"] = "cap_api_unavailable"
     return applied
+
+
+# --- GPU residency keepalive -------------------------------------------------
+#
+# macOS drops an idle process's Metal residency about 2.5 s after its last
+# command buffer and re-establishes it lazily on the next submit, at ~9 ms per
+# GiB (2026-09-03, M5 Max 128 GB: an 8 GiB working set touched in 15 ms warm,
+# 85-95 ms after >=3 s idle; the 77 GiB Flash-Next weights turned every
+# prefill that followed >2.5 s of quiet into a ~0.75-1.0 s TTFT — the app's
+# "hi" measured 1.17 s on the server, 0.08 s back-to-back). That is every chat
+# turn and every agent tool-call round trip. A separate process keeping the
+# GPU busy does NOT help (the state is per-process); the process's own queue
+# must submit. With a wired limit set, MLX keeps the weights in a residency
+# set attached to the queue, and a trivially small kernel every second holds
+# the whole set resident (8 GiB test: 18.7 ms after 6 s idle with a beat vs
+# 87 ms without). Without a wired limit eviction is per-page and a small
+# kernel holds nothing, so the beat is only armed when the caps applied one.
+#
+# The scheduler owns the mechanism (owner-thread beat between items, only
+# while a foreground request completed within the attentive window); this
+# section is the policy: whether, how often, and for how long.
+
+_GPU_KEEPALIVE_INTERVAL_DEFAULT_S = 1.0
+_GPU_KEEPALIVE_ATTENTIVE_DEFAULT_S = 600.0
+
+
+def _gpu_keepalive_enabled() -> bool:
+    raw = str(os.environ.get("MTPLX_GPU_KEEPALIVE", "1")).strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def _gpu_keepalive_interval_s() -> float:
+    raw = str(os.environ.get("MTPLX_GPU_KEEPALIVE_INTERVAL_S", "")).strip()
+    try:
+        value = float(raw) if raw else _GPU_KEEPALIVE_INTERVAL_DEFAULT_S
+    except ValueError:
+        value = _GPU_KEEPALIVE_INTERVAL_DEFAULT_S
+    # Below 2 s of quiet the residency survives; above ~2.5 s it does not.
+    return min(2.0, max(0.25, value))
+
+
+def _gpu_keepalive_attentive_s() -> float:
+    raw = str(os.environ.get("MTPLX_GPU_KEEPALIVE_ATTENTIVE_S", "")).strip()
+    try:
+        value = float(raw) if raw else _GPU_KEEPALIVE_ATTENTIVE_DEFAULT_S
+    except ValueError:
+        value = _GPU_KEEPALIVE_ATTENTIVE_DEFAULT_S
+    return max(0.0, value)
+
+
+def _make_gpu_residency_touch() -> Callable[[], None]:
+    """One tiny kernel on the model's (default GPU) stream: its only job is to
+    put a command buffer on the queue the residency set is attached to."""
+    import mlx.core as mx
+
+    probe = mx.ones((64, 64), dtype=mx.float32)
+    mx.eval(probe)
+
+    def touch() -> None:
+        mx.eval(mx.matmul(probe, probe))
+
+    return touch
+
+
+def _arm_gpu_keepalive(state: "ServerState") -> dict[str, Any]:
+    """Decide and arm the residency keepalive; the receipt rides /health."""
+    receipt: dict[str, Any] = {
+        "enabled": False,
+        "interval_s": _gpu_keepalive_interval_s(),
+        "attentive_s": _gpu_keepalive_attentive_s(),
+    }
+    if not _gpu_keepalive_enabled():
+        receipt["reason"] = "disabled_by_env"
+        return receipt
+    caps = getattr(state, "metal_memory_caps", None) or {}
+    wired = caps.get("wired_limit_bytes")
+    if not (caps.get("applied") and isinstance(wired, int) and wired > 0):
+        receipt["reason"] = "no_wired_limit"
+        return receipt
+    scheduler = getattr(state, "model_scheduler", None)
+    if scheduler is None or not hasattr(scheduler, "arm_idle_keepalive"):
+        receipt["reason"] = "scheduler_unsupported"
+        return receipt
+    try:
+        touch = _make_gpu_residency_touch()
+    except Exception as exc:
+        receipt["reason"] = f"touch_unavailable:{type(exc).__name__}"
+        return receipt
+    scheduler.arm_idle_keepalive(
+        touch,
+        interval_s=receipt["interval_s"],
+        attentive_s=receipt["attentive_s"],
+    )
+    receipt["enabled"] = True
+    receipt["wired_limit_bytes"] = int(wired)
+    return receipt
+
+
+def _gpu_keepalive_health(state: "ServerState") -> dict[str, Any]:
+    payload = dict(getattr(state, "gpu_keepalive", None) or {"enabled": False})
+    scheduler = getattr(state, "model_scheduler", None)
+    if scheduler is not None and hasattr(scheduler, "keepalive_state"):
+        try:
+            payload.update(scheduler.keepalive_state())
+        except Exception:
+            pass
+    return payload
 
 
 def _validate_backend_context_memory_budget(
@@ -2049,6 +3133,19 @@ def apply_memory_caps_preflight(
     return outcome
 
 
+def _allow_swap_enabled(args: Any) -> bool:
+    """--allow-swap on the command line, or MTPLX_ALLOW_SWAP=1 in the env.
+
+    The env form exists for launchers that do not expose serve flags (the
+    desktop app, ``mtplx start``): the daemon inherits its environment.
+    """
+
+    if bool(getattr(args, "allow_swap", False)):
+        return True
+    raw = os.environ.get("MTPLX_ALLOW_SWAP", "")
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _select_backend_context_window(
     backend: BackendDescriptor,
     *,
@@ -2081,6 +3178,23 @@ def _select_backend_context_window(
             requested_value if requested_value > 0 else int(default_value),
         ),
     )
+
+
+def _machine_fit_for_default_window(fit_plan: Any) -> int:
+    """The machine fit that shapes the DEFAULT serving window (0 = no clamp).
+
+    A plan that says "model does not fit" carries the floor window as its
+    fit. Passing 0 there (the pre-2.12.0 behavior) meant "no clamp", so the
+    worse the fit, the larger the window: the 27B on a 16 or 24 GB Mac and
+    Flash-Next on 96 GB were served the full 262,144-token model maximum
+    under a MODEL DOES NOT FIT banner. The floor is the honest default; an
+    explicit --context-window still wins and --allow-swap still lifts the
+    fit (both handled by the caller).
+    """
+
+    if fit_plan is None or not bool(getattr(fit_plan, "available", False)):
+        return 0
+    return max(0, int(getattr(fit_plan, "context_window_fit", 0) or 0))
 
 
 def _validate_mtp_batch_settings(args: argparse.Namespace) -> None:
@@ -2263,11 +3377,18 @@ class ServerState:
         from mtplx.retrieval import registry_from_args
 
         self.retrieval = registry_from_args(args)
+        # Same contract as the chat model: a reference that does not resolve
+        # refuses the launch. Before this, a mistyped or unpulled
+        # --embedding-model booted a daemon that printed "MTPLX is ready",
+        # listed the model on /v1/models, and then raised FileNotFoundError
+        # out of the loader on the first request (HTTP 500 with a traceback).
+        _refuse_unresolvable_retrieval_models(self.retrieval)
         self.started_at_s = time.time()
         self.lock = Lock()
         self.foreground_lock = Lock()
         self.foreground_active = 0
         self.model_scheduler = ModelWorkScheduler(name="mtplx-model")
+        _wire_owner_idle_pool_return(self, self.model_scheduler)
         # Compatibility shim for older tests/helpers that expect an executor
         # with submit()/shutdown(). New serving code uses model_scheduler
         # explicitly for foreground-vs-idle admission.
@@ -2294,17 +3415,12 @@ class ServerState:
             resident_floor_label = "Laguna-S-2.1"
         elif _served_model_type_is_qwen4_exp(args):
             # The default wired cap (60% of RAM) sits BELOW this family's
-            # working set once the n-gram table goes RAM-resident: on a 128G
-            # M5 Max the cap landed at ~82G against a ~99G resident set and
+            # working set: on a 128G M5 Max the cap landed at ~82G against a
+            # ~99G resident set (the n-gram table was then resident) and
             # Metal's forced eviction collapsed serve decode to 8.5 tok/s
-            # (2026-08-27 battery receipt). Floor = pack weight files
-            # (+ the table when the resident policy arms) + working margin.
+            # (2026-08-27 battery receipt). Floor = pack weight files +
+            # working margin; the n-gram table streams from SSD, never wired.
             try:
-                from mtplx.memory_plan import (
-                    NGRAM_TABLE_FILENAME,
-                    ngram_table_resident_policy,
-                )
-
                 model_dir = Path(str(getattr(args, "model", "") or ""))
                 floor = 0
                 for f in model_dir.glob("model*.safetensors"):
@@ -2312,9 +3428,6 @@ class ServerState:
                 mtp_f = model_dir / "mtp.safetensors"
                 if mtp_f.exists():
                     floor += mtp_f.stat().st_size
-                table_f = model_dir / NGRAM_TABLE_FILENAME
-                if table_f.exists() and ngram_table_resident_policy():
-                    floor += table_f.stat().st_size
                 if floor:
                     ram_bytes, _ = _detect_total_ram_bytes_for_metal_caps()
                     minimum_resident_bytes = floor + _resident_floor_margin_bytes(
@@ -2400,7 +3513,9 @@ class ServerState:
                         "MTPLX profile env is incomplete: "
                         + json.dumps(bad_profile_env, sort_keys=True)
                     )
-            self.fast_path_env_status = _fast_path_env_status()
+            self.fast_path_env_status = _fast_path_env_status(
+                runtime_env_overrides=self.runtime_env_overrides
+            )
         _startup_line("[4/6] Checking local acceleration runtime")
         _startup_line("      This may take a few seconds.")
         self.mlx_runtime_status = _mlx_runtime_status()
@@ -2410,6 +3525,13 @@ class ServerState:
             # CLI flag is the public surface, the env is the plumbing.
             os.environ["MTPLX_MEMORY_BUDGET"] = str(int(self.memory_budget_bytes))
         self.mlx_cache_limit_status = _configure_mlx_cache_limit(args)
+        # The n-gram table pre-read: the CLI flag is the public surface, the
+        # env is the plumbing (same contract as MTPLX_MEMORY_BUDGET above).
+        # Stamped AFTER apply_profile_env so an explicit --ngram-prewarm /
+        # --no-ngram-prewarm also wins over a model contract's override, and
+        # BEFORE the load below, which is what performs the read.
+        self.ngram_prewarm_source = _apply_ngram_prewarm_choice(args)
+        self.ngram_prewarm_reservation = _publish_ngram_prewarm_reservation(args)
         _startup_line("[4/6] Runtime checks complete")
         started = time.perf_counter()
         _startup_line(f"[5/6] Loading model weights: {args.model}")
@@ -2448,6 +3570,12 @@ class ServerState:
             load_heartbeat.set()
         self.load_time_s = time.perf_counter() - started
         _startup_line(f"[5/6] Model loaded in {self.load_time_s:.1f}s")
+        # The fixed-M4 lane's per-request memory gate measures against the
+        # same allocator ceiling the prefill admission shed uses
+        # (generation._metal_memory_limit_bytes).
+        pinned_limit = self.metal_memory_caps.get("memory_limit_bytes")
+        if isinstance(pinned_limit, int) and pinned_limit > 0:
+            self.runtime.metal_memory_limit_bytes = int(pinned_limit)
         self.backend_descriptor = descriptor_from_runtime(self.runtime, args)
         args.backend_id = self.backend_descriptor.backend_id
         if self.backend_descriptor.uses_draft_lm_head:
@@ -2608,6 +3736,16 @@ class ServerState:
             args.model,
         )
         requested_context_window = int(getattr(args, "context_window", None) or 0)
+        # --allow-swap / MTPLX_ALLOW_SWAP (#427): the operator accepts swap
+        # past the machine fit. The fit stops shaping the default window
+        # and stops refusing prompts; the plan still reports the
+        # overcommit honestly and the pressure guard keeps shedding.
+        self.allow_swap = _allow_swap_enabled(args)
+        if self.allow_swap:
+            # The paged KV cache admits its own growth against the same line
+            # (cache_state._admit_paged_growth); env is the plumbing because
+            # cache_state has no server handle, as for the context window.
+            os.environ["MTPLX_ALLOW_SWAP"] = "1"
         # Machine memory plan (issue #305): weights are a disk scan, RAM a
         # sysctl, so the machine's largest safe window is knowable BEFORE
         # any request — and it shapes the default window below. Five
@@ -2619,31 +3757,22 @@ class ServerState:
         from mtplx.memory_plan import (
             describe_plan as _describe_memory_plan,
             detect_total_ram_bytes as _plan_detect_total_ram,
+            measured_on_tight_machine as _plan_measured_on_tight_machine,
             plan_memory as _plan_memory,
         )
 
         _plan_weights_bytes = _model_weights_bytes(
             getattr(self.runtime, "model_path", None)
         )
-        # Flash-Next n-gram sidecar: a commitment ONLY when the resident
-        # policy arms (it is then materialized into MLX memory at load);
-        # streamed mode reads reclaimable file-backed pages, so the plan
-        # carries it as a note instead of shrinking the window and the
-        # bank by 30G (the false MODEL-DOES-NOT-FIT chain, 2026-08-28).
+        # Flash-Next n-gram sidecar: it streams from reclaimable file-backed
+        # pages, so the plan carries it as a note instead of shrinking the
+        # window and the bank by 30G (the false MODEL-DOES-NOT-FIT chain,
+        # 2026-08-28).
         from mtplx.engine_session import ngram_table_bytes as _ngram_table_bytes
-        from mtplx.memory_plan import (
-            ngram_table_resident_policy as _ngram_table_resident,
-        )
 
-        _plan_table_bytes = _ngram_table_bytes(
+        _plan_table_streamed_bytes = _ngram_table_bytes(
             getattr(self.runtime, "model_path", None)
         )
-        _plan_table_streamed_bytes = 0
-        if _plan_table_bytes:
-            if _ngram_table_resident():
-                _plan_weights_bytes = (_plan_weights_bytes or 0) + _plan_table_bytes
-            else:
-                _plan_table_streamed_bytes = _plan_table_bytes
         # env override > model-config-derived geometry > flagship default
         _plan_kv_bytes_per_token = 0
         try:
@@ -2661,6 +3790,11 @@ class ServerState:
                 )
             except (OSError, ValueError):
                 _plan_model_config = None
+        _plan_contract = (
+            load_runtime_contract(_plan_model_path)[0]
+            if _plan_model_path is not None
+            else None
+        )
         if _plan_kv_bytes_per_token <= 0:
             from mtplx.memory_plan import (
                 dense_kv_bytes_per_token_from_config as _plan_kv_from_config,
@@ -2670,11 +3804,16 @@ class ServerState:
                 _plan_kv_from_config(_plan_model_config) or 65536
             )
         _plan_metal_limit: int | None = None
+        _plan_metal_explicit = False
         _caps = getattr(self, "metal_memory_caps", None)
         if isinstance(_caps, dict):
             _cap_value = _caps.get("memory_limit_bytes")
             if isinstance(_cap_value, int) and _cap_value > 0:
                 _plan_metal_limit = _cap_value
+                _plan_metal_explicit = _caps.get("memory_limit_source") == "env"
+        from mtplx.memory_plan import (
+            mtp_history_bytes_per_token_from_config as _plan_mtp_history_from_config,
+        )
         from mtplx.memory_plan import (
             qsa_aux_bytes_per_token_from_config as _plan_aux_from_config,
         )
@@ -2709,24 +3848,47 @@ class ServerState:
             "model_max_context": int(self.model_context_window_max),
             "memory_budget_bytes": self.memory_budget_bytes,
             "usable_bytes_override": _plan_metal_limit,
+            "usable_bytes_explicit": _plan_metal_explicit,
             # Family terms the KV number misses (QSA streams + MTP-head KV,
             # and the context-linear QSA prefill transient) — issue #393:
             # without them a 262K window was admitted on 128 GB with 2.4x
             # phantom headroom and died at 119 GB with no 507.
             "aux_bytes_per_token": _plan_aux_from_config(_plan_model_config),
+            # The MTP head's committed history of a non-QSA MTP family: the
+            # admission prices it; the fit does not count it yet.
+            "mtp_history_bytes_per_token": (
+                _plan_mtp_history_from_config(_plan_model_config)
+                if bool(getattr(self.runtime, "mtp_enabled", False))
+                else 0
+            ),
             "prefill_transient_bytes_per_token": _plan_transient_per_token,
+            # The family's wired floor (Flash-Next, Laguna): above the 75%
+            # rule it defines the envelope, so the plan, the Metal limit and
+            # the fixed-M4 memory gate read one number.
+            "resident_floor_bytes": (
+                _caps.get("minimum_resident_bytes")
+                if isinstance(_caps, dict)
+                else None
+            ),
+            # A pack heavier than the one the tight-machine margin was
+            # measured on is admitted tight only with its own measured peaks.
+            "tight_machine_measured": _plan_measured_on_tight_machine(
+                getattr(_plan_contract, "raw", None), _plan_weights_bytes
+            ),
         }
         _fit_plan = _plan_memory(**_plan_inputs)
-        _machine_fit = (
-            int(_fit_plan.context_window_fit)
-            if _fit_plan.available and _fit_plan.model_fits
-            else 0
-        )
+        _machine_fit = _machine_fit_for_default_window(_fit_plan)
+        if _fit_plan.available and not _fit_plan.model_fits and not self.allow_swap:
+            _startup_line(
+                "[5/6] Memory plan: the model does not fit this Mac, so the "
+                f"default context window is the {_machine_fit}-token floor; "
+                "--context-window or --allow-swap overrides it"
+            )
         self.context_window = _select_backend_context_window(
             self.backend_descriptor,
             model_max=int(self.model_context_window_max),
             requested=requested_context_window,
-            machine_fit=_machine_fit,
+            machine_fit=0 if self.allow_swap else _machine_fit,
         )
         if (
             scheduler_config.mode == SchedulerMode.MTP_BATCH
@@ -2750,7 +3912,9 @@ class ServerState:
         )
 
         _plan_inputs["requested_context"] = (
-            int(self.context_window) if requested_context_window > 0 else None
+            int(self.context_window)
+            if requested_context_window > 0 or self.allow_swap
+            else None
         )
         _plan_inputs["dense_decode_ceiling"] = int(_dense_decode_ceiling())
         self.memory_plan = _plan_memory(**_plan_inputs)
@@ -2760,6 +3924,12 @@ class ServerState:
             )
             for _plan_note in self.memory_plan.notes:
                 _startup_line(f"[5/6] Memory plan: {_plan_note}")
+            if self.allow_swap and self.memory_plan.context_overcommitted:
+                _startup_line(
+                    "[5/6] Memory plan: --allow-swap: prompts past the fit of "
+                    f"{self.memory_plan.context_window_fit} tokens are admitted; "
+                    "expect swap and slow decode there"
+                )
         else:
             # A detector whose failure path is "quietly use the default"
             # is how the app-daemon PATH bug shipped (mistakes ledger);
@@ -2767,6 +3937,29 @@ class ServerState:
             _startup_line(
                 "[5/6] Memory plan unavailable "
                 f"({self.memory_plan.unavailable_reason}); legacy budgets apply"
+            )
+        # Weights are mapped and the Metal caps (residency set) are in place:
+        # keep that working set resident between turns.
+        self.gpu_keepalive = _arm_gpu_keepalive(self)
+        if self.gpu_keepalive.get("enabled"):
+            _startup_line(
+                "[5/6] GPU residency keepalive: every "
+                f"{self.gpu_keepalive['interval_s']:g}s for "
+                f"{self.gpu_keepalive['attentive_s']:g}s after each request"
+            )
+        else:
+            _startup_line(
+                "[5/6] GPU residency keepalive off "
+                f"({self.gpu_keepalive.get('reason', 'unknown')})"
+            )
+        requested_wired = self.metal_memory_caps.get("wired_limit_requested_bytes")
+        if requested_wired:
+            _startup_line(
+                "[5/6] Wired memory: macOS allows "
+                f"{self.metal_memory_caps['system_wired_limit_bytes'] / 1024**3:.1f}"
+                f" GiB of the {requested_wired / 1024**3:.1f} GiB this model asks "
+                "for; the rest can be paged out while idle. To wire it all: "
+                f"sudo sysctl iogpu.wired_limit_mb={math.ceil(requested_wired / 1024**2)}"
             )
         self.session_bank_cold_tier = _session_bank_cold_tier_from_args(args)
         self.sessions = EngineSessionManager(
@@ -2792,8 +3985,16 @@ class ServerState:
                         job,
                         batch_key="ssd.cold_enqueue",
                         coalesce_key=getattr(job, "coalesce_key", None),
+                        # A count, or the bank's callable: what the job holds
+                        # once the bank itself no longer holds the entry.
+                        pinned_bytes=getattr(job, "pinned_bytes", 0) or 0,
                     )
                 )
+                # The memory guard's idle-session release cancels a released
+                # session's queued encode by the same key the dispatch used,
+                # so the arrays that job pins are freed with the entries.
+                if callable(getattr(_scheduler, "cancel_idle_persistence", None)):
+                    _bank.cold_enqueue_cancel = _scheduler.cancel_idle_persistence
             else:
                 _bank.cold_enqueue_dispatch = lambda job: (
                     _scheduler.submit_idle_postcommit(job, batch_key="ssd.cold_enqueue")
@@ -2832,6 +4033,12 @@ class ServerState:
         self.args.fan_mode = self.fan_mode
         from mtplx.thermal import SmartFanController
 
+        # Read side of the owner progress heartbeat for the fan activity probe
+        # (#201). Separate instance from the per-stream watchdogs so its
+        # baseline is never stolen by a concurrent stream poll.
+        self._fan_stall_probe = _OwnerStallProbe(
+            deadline_s=FOREGROUND_STALL_DEADLINE_S
+        )
         self.smart_fans = SmartFanController(
             log=lambda line: LOGGER.info("%s", line),
             activity_probe=self._smart_fan_activity_probe,
@@ -2842,6 +4049,33 @@ class ServerState:
         # surface as user requests.
         self.dashboard = DashboardState()
         self.ar_batch_service = _BatchedARGenerationService(self)
+        self.ar_batch_unavailable_reason: str | None = None
+        if scheduler_config.mode in {
+            SchedulerMode.AR_BATCH,
+            SchedulerMode.MTP_COHORT_EXPERIMENTAL,
+        }:
+            # MTPLX_AR_BATCH_CACHE_PROBE=0 is the operator belt: skip the
+            # probe and let the lane try to batch anyway.
+            if os.environ.get("MTPLX_AR_BATCH_CACHE_PROBE", "1").strip().lower() in {
+                "0",
+                "off",
+                "false",
+                "no",
+            }:
+                _startup_line(
+                    "[5/6] Scheduler: ar_batch cache-family probe skipped "
+                    "(MTPLX_AR_BATCH_CACHE_PROBE=0)"
+                )
+            else:
+                self.ar_batch_unavailable_reason = _ar_batch_unavailable_reason(
+                    self.runtime
+                )
+            if self.ar_batch_unavailable_reason:
+                _startup_line(
+                    f"[5/6] Scheduler: --scheduler-mode {scheduler_config.mode.value} "
+                    f"requested but {self.ar_batch_unavailable_reason}; "
+                    "concurrent requests serve one at a time on the solo lane"
+                )
         self.mtp_batch_service = (
             MTPBatchGenerationService(
                 self,
@@ -2868,8 +4102,21 @@ class ServerState:
         queues and the executing item of either lane (foreground + idle
         postcommit), and a short recency window so back-to-back agent turns
         never look idle between requests.
+
+        A registered foreground request is only busy while the owner thread is
+        actually ADVANCING. A wedged request stays registered forever, and
+        treating presence as progress is what let a single parked request pin
+        both fans at max for ~15 h (2026-08-18). The owner progress heartbeat
+        ticks many times per second under any healthy prefill or decode, so a
+        reading frozen past FOREGROUND_STALL_DEADLINE_S means parked, not slow.
+        Reporting idle here does not cancel anything. It only stops claiming
+        the fans, letting the SmartFanController stale-lease reconciler (#201)
+        run its normal restore.
         """
         if self.has_foreground():
+            stall_probe = getattr(self, "_fan_stall_probe", None)
+            if stall_probe is not None and stall_probe.observe() is not None:
+                return False
             return True
         scheduler = getattr(self, "model_scheduler", None)
         if scheduler is not None and hasattr(scheduler, "any_pending_or_active"):
@@ -2884,8 +4131,21 @@ class ServerState:
 
     def begin_foreground(self) -> None:
         with self.foreground_lock:
+            was_idle = self.foreground_active == 0
             self.foreground_active += 1
             self.last_request_started_at = time.time()
+            # Rearm the fan activity probe on the idle -> active edge only.
+            # The probe is a single long-lived instance that is READ only
+            # while foreground work exists, so after a quiet window its
+            # frozen-since baseline is hours old and the next request would
+            # be classified wedged on its FIRST poll, collapsing the
+            # documented FOREGROUND_STALL_DEADLINE_S + stale-lease budget.
+            # Never rearm for additional concurrent requests: a steady
+            # arrival stream would otherwise hide a genuinely wedged owner.
+            if was_idle:
+                probe = getattr(self, "_fan_stall_probe", None)
+                if probe is not None:
+                    probe.rearm()
 
     def end_foreground(self) -> None:
         with self.foreground_lock:
@@ -2907,6 +4167,7 @@ def _submit_foreground_model_work(
     batch_key: str | None = None,
     **kwargs: Any,
 ) -> Any:
+    fn = _with_kv_attention_scope(fn)
     scheduler = getattr(state, "model_scheduler", None)
     if scheduler is not None and hasattr(scheduler, "submit_foreground"):
         return scheduler.submit_foreground(fn, *args, batch_key=batch_key, **kwargs)
@@ -2914,6 +4175,23 @@ def _submit_foreground_model_work(
     if executor is None:
         raise RuntimeError("state has no model work executor")
     return executor.submit(fn, *args, **kwargs)
+
+
+def _with_kv_attention_scope(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Run one model-work item with a KV attention record of its own.
+
+    The record says which cache and attention route served a request's last
+    full-attention call when that request fails with non-finite logits; a
+    fresh one per item keeps a request from reporting another's (issue #526).
+    """
+
+    from mtplx.attention_context import kv_attention_request_scope
+
+    def run(*args: Any, **kwargs: Any) -> Any:
+        with kv_attention_request_scope():
+            return fn(*args, **kwargs)
+
+    return run
 
 
 def _session_bank_cold_tier_from_args(args: argparse.Namespace) -> Any | None:
@@ -2944,12 +4222,68 @@ def _session_bank_cold_tier_from_args(args: argparse.Namespace) -> Any | None:
         )
         or DEFAULT_COLD_TIER_MIN_PREFIX_TOKENS
     )
+    console = bool(getattr(args, "server_console", False))
+
+    def _reconcile_event(summary: dict[str, Any]) -> None:
+        # One line per daemon start (#493): what the store held and what the
+        # opening reconciliation reclaimed. Same stdout event stream as
+        # mtplx_openai_generation, so the app's daemon log carries it.
+        if console:
+            return
+        _safe_stdout_print(
+            json.dumps({"event": "mtplx_ssd_session_cache_reconcile", **summary}),
+            flush=True,
+        )
+
     return SessionBankColdTier(
         base_dir=cache_dir,
         mode=mode,
         max_bytes=max_bytes,
         min_prefix_tokens=min_prefix_tokens,
+        reconcile_listener=_reconcile_event,
     )
+
+
+def _owner_settled_eval(*values: Any) -> None:
+    """Settle model-owner work AND prove the owner is alive (#86, #295).
+
+    The AR batch pump drives ``mlx_lm``'s ``BatchGenerator``, whose prefill
+    happens inside the library; the only heartbeat this lane had was
+    ``record_batch_step``, which fires solely when a decode step produced
+    generation responses. A long shared-prefix prefill or a prefill-only pump
+    cycle therefore ticked nothing, and both the #86 stream stall watchdog
+    and the smart-fan activity probe read "alive" as "the owner heartbeat is
+    advancing", so a healthy width-8 prefill that outlasted their deadlines
+    read as a wedge. Deliberately used only on the owner thread: ticking from
+    a request thread would forge owner liveness and blind both readers.
+    """
+
+    import mlx.core as mx
+
+    mx.eval(*values)
+    progress_heartbeat.tick()
+
+
+def _owner_settled_pump_step(
+    prompt_responses: Any, generation_responses: Any
+) -> None:
+    """Tick owner progress for ONE ``BatchGenerator`` step, only if it ran.
+
+    The library settles its own step values before returning, so there is
+    nothing left for us to ``mx.eval`` — the heartbeat tick is the whole
+    payload, and that makes an unconditional tick pure fabrication.
+    ``next()`` can hand back two empty lists (a transient library step, or a
+    pump whose ``_active`` map has desynchronised from the generator); ticking
+    there lets the pump spin forever while continuously resetting both the
+    #86 stream stall watchdog and the fan activity probe: streams starve,
+    nothing ever aborts, and the fan leases stay pinned. A prompt response (a
+    settled prefill chunk) or a generation response (a settled decode step) is
+    the only proof a step actually completed.
+    """
+
+    if not prompt_responses and not generation_responses:
+        return
+    progress_heartbeat.tick()
 
 
 class _BatchedARJob:
@@ -3220,6 +4554,18 @@ class _BatchedARGenerationService:
     def _prepare_session_bank_restore(self, job: _BatchedARJob) -> bool:
         if job.session_bank is None or len(job.prompt_ids) < 2:
             return False
+        # BatchGenerator cannot insert a full-prefix cache (below). Look
+        # before restoring: a one-copy lease taken only to be refused would
+        # drop the conversation's only copy.
+        longest = getattr(job.session_bank, "longest_prefix", None)
+        covering = longest(job.prompt_ids) if callable(longest) else None
+        if (
+            covering is not None
+            and getattr(covering, "live_ref_only", False)
+            and int(covering.prefix_len) >= len(job.prompt_ids)
+        ):
+            job.cache_miss_reason = "ar_batch_full_prefix_not_insertable"
+            return False
         started = time.perf_counter()
         try:
             restored = job.session_bank.restore(
@@ -3336,11 +4682,11 @@ class _BatchedARGenerationService:
                     cache=cache,
                     return_hidden=False,
                 )
-            mx.eval(logits, [entry.state for entry in cache])
+            _owner_settled_eval(logits, [entry.state for entry in cache])
             prefill_s = time.perf_counter() - prefill_started
             snapshot_started = time.perf_counter()
             snapshot = snapshot_cache(cache)
-            mx.eval(snapshot.states, snapshot.meta_states)
+            _owner_settled_eval(snapshot.states, snapshot.meta_states)
             snapshot_s = time.perf_counter() - snapshot_started
         except Exception as exc:
             for job in candidates:
@@ -3753,7 +5099,6 @@ class _BatchedARGenerationService:
                 job.future.set_exception(exc)
 
     def _pump(self) -> None:
-        import mlx.core as mx
         from mlx_lm.generate import BatchGenerator
 
         config = _scheduler_config_from_args(self.state.args)
@@ -3882,7 +5227,7 @@ class _BatchedARGenerationService:
                             self._active.pop(uid, None)
                         self._commit_finished_row(job, response)
                         self._complete_job(job, finish_reason=str(finish_reason))
-                mx.eval([])
+                _owner_settled_pump_step(prompt_responses, generation_responses)
         except BaseException as exc:
             self._fail_all(exc)
             raise
@@ -4011,6 +5356,114 @@ def _request_is_browser_auth_bootstrap(
     return bool(candidate and secrets.compare_digest(candidate, configured_api_key))
 
 
+def _request_is_dashboard_bundle(method: str, path: str) -> bool:
+    """The dashboard SPA bundle: ``/dashboard``, its index, and ``assets/``.
+
+    Public static content with no secrets in it. It is served without a
+    key (and without a rate-limit charge) so the page can load and render
+    its own sign-in when the API answers 401. Every JSON route, including
+    everything under ``/mtplx``, ``/v1``, and ``/admin``, keeps the gate.
+    """
+
+    return method in {"GET", "HEAD"} and (path == "/dashboard" or path.startswith("/dashboard/"))
+
+
+# Cross-origin browser pages never reach these, not even from an origin the
+# operator allowlisted with --cors-origin: they change or expose server
+# state that only the operator's own pages (and non-browser clients) own.
+_SAME_ORIGIN_ONLY_ROOTS = ("/admin", _BROWSER_AUTH_PATH)
+
+
+def _path_is_same_origin_only(path: str) -> bool:
+    return any(path == root or path.startswith(root + "/") for root in _SAME_ORIGIN_ONLY_ROOTS)
+
+
+_ORIGIN_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*$")
+
+
+def _origin_default_port(scheme: str) -> int:
+    """80 and 443 for the web schemes; 0 (no port) for app schemes such as tauri://."""
+
+    if scheme == "https":
+        return 443
+    if scheme == "http":
+        return 80
+    return 0
+
+
+def _normalize_origin(value: str) -> tuple[str, str, int]:
+    """Return (scheme, host, port) for an origin string, or raise ValueError.
+
+    Any RFC 3986 scheme is an origin scheme (RFC 6454): desktop web views
+    present ``tauri://localhost``, ``app://obsidian.md`` or
+    ``capacitor://localhost``, and an operator must be able to allowlist
+    them. A wildcard, a bare host, a path, a query, or credentials are
+    still refused.
+    """
+
+    text = str(value or "").strip().rstrip("/")
+    parts = urllib.parse.urlsplit(text)
+    scheme = (parts.scheme or "").lower()
+    if not _ORIGIN_SCHEME_RE.match(scheme) or not parts.hostname:
+        raise ValueError(f"not an origin (expected scheme://host[:port]): {value!r}")
+    if parts.path or parts.query or parts.fragment or parts.username or parts.password:
+        raise ValueError(f"an origin has no path, query, or credentials: {value!r}")
+    port = parts.port if parts.port is not None else _origin_default_port(scheme)
+    return scheme, parts.hostname.lower(), int(port)
+
+
+def _parse_cors_origins(values: Iterable[str] | None, env_value: str | None = None) -> tuple[str, ...]:
+    """Merge --cors-origin flags and MTPLX_CORS_ORIGINS into normalized origins."""
+
+    raw: list[str] = [str(v) for v in (values or [])]
+    for item in str(env_value or "").split(","):
+        if item.strip():
+            raw.append(item)
+    normalized: list[str] = []
+    for item in raw:
+        for piece in str(item).split(","):
+            piece = piece.strip()
+            if not piece:
+                continue
+            scheme, host, port = _normalize_origin(piece)
+            default_port = _origin_default_port(scheme)
+            hostname = f"[{host}]" if ":" in host else host
+            origin = f"{scheme}://{hostname}" + ("" if port == default_port else f":{port}")
+            if origin not in normalized:
+                normalized.append(origin)
+    return tuple(normalized)
+
+
+def _request_origin_is_own(origin: str, *, scheme: str, host_header: str | None) -> bool:
+    """True when ``Origin`` names the very origin the client used to reach us.
+
+    The comparison is against the request's own Host and scheme rather
+    than a fixed list, so localhost, 127.0.0.1, [::1], a LAN bind, and a
+    TLS proxy that preserves Host all count as same-origin.
+    """
+
+    if not host_header:
+        return False
+    try:
+        return _normalize_origin(origin) == _normalize_origin(f"{scheme}://{host_header.strip()}")
+    except ValueError:
+        return False
+
+
+def _origin_is_allowlisted(origin: str, allowlist: Iterable[str]) -> bool:
+    try:
+        wanted = _normalize_origin(origin)
+    except ValueError:
+        return False
+    for allowed in allowlist:
+        try:
+            if _normalize_origin(allowed) == wanted:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _rate_limit_key(request: Request) -> str:
     api_key = _request_api_key(request)
     if api_key:
@@ -4102,6 +5555,32 @@ _VISION_IMAGE_MAX_BYTES = 50 * 1024 * 1024
 # vision_start + image_pad + vision_end; the single pad is expanded to
 # the per-image grid count after templating.
 _VISION_PLACEHOLDER = "<|vision_start|><|image_pad|><|vision_end|>"
+_VISION_CONTROL_LITERALS = ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>")
+
+
+def _escape_vision_control_text(text: str) -> str:
+    """Keep caller-authored image controls readable without creating image slots.
+
+    Only structured image parts supply pixels. Escaping an unbound literal
+    preserves its name and position; it cannot recover an omitted image.
+    """
+    for token in _VISION_CONTROL_LITERALS:
+        text = text.replace(token, token.replace("|", "\\|"))
+    return text
+
+
+def _escape_vision_control_value(value: Any) -> Any:
+    """Escape image controls in every key and string of a JSON value."""
+    if isinstance(value, str):
+        return _escape_vision_control_text(value)
+    if isinstance(value, dict):
+        return {
+            _escape_vision_control_value(key): _escape_vision_control_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_escape_vision_control_value(item) for item in value]
+    return value
 
 
 def _server_vision_spec(state: Any) -> Any | None:
@@ -4145,8 +5624,8 @@ def _vision_extract_and_flatten(
     """Replace image content parts with the vision placeholder text.
 
     Returns the flattened messages plus the raw image payloads in prompt
-    order. Messages without image parts pass through untouched so the
-    text-only path stays byte-identical.
+    order. Reserved image-control literals in caller text are escaped before
+    inserting the real placeholders. Other text stays byte-identical.
     """
 
     images: list[bytes] = []
@@ -4157,24 +5636,39 @@ def _vision_extract_and_flatten(
             message.get("content") if is_mapping else getattr(message, "content", None)
         )
         if not isinstance(content, list):
+            if isinstance(content, str):
+                text = _escape_vision_control_text(content)
+                if text != content:
+                    updated = (
+                        dict(message, content=text) if is_mapping
+                        else message.model_copy(update={"content": text})
+                    )
+                    flattened.append(updated)
+                    continue
             flattened.append(message)
             continue
         parts: list[str] = []
+        text_parts: list[str] = []
         for item in content:
             if isinstance(item, str):
-                parts.append(item)
+                text_parts.append(item)
                 continue
             if not isinstance(item, dict):
-                parts.append(str(item))
+                text_parts.append(str(item))
                 continue
             item_type = str(item.get("type") or "")
             if item_type == "image_url" or "image_url" in item:
                 image_url = item.get("image_url")
                 url = image_url.get("url") if isinstance(image_url, dict) else image_url
                 images.append(_image_bytes_from_url(str(url or "")))
+                # Adjacent text parts may split a literal across their seam.
+                # Escape the joined text before adding this image's control.
+                parts.append(_escape_vision_control_text("".join(text_parts)))
+                text_parts.clear()
                 parts.append(_VISION_PLACEHOLDER)
             elif item_type == "text" or "text" in item:
-                parts.append(str(item.get("text", "")))
+                text_parts.append(str(item.get("text", "")))
+        parts.append(_escape_vision_control_text("".join(text_parts)))
         text = "".join(parts)
         if is_mapping:
             updated = dict(message)
@@ -4206,6 +5700,37 @@ def _expand_image_pads(
     return expanded
 
 
+def _expanded_position(
+    expanded_ids: Sequence[int],
+    *,
+    image_pad_id: int,
+    pad_counts: Sequence[int],
+    text_position: int,
+) -> int | None:
+    """Where the boundary ``text_position`` tokens into the encode (each image
+    one placeholder) lands in the ids ``_expand_image_pads`` made of it (each
+    image its rows). None when no such boundary exists."""
+
+    text = 0
+    image = 0
+    row = 0
+    for position, token in enumerate(expanded_ids):
+        if row == 0 and text == text_position:
+            return position
+        if int(token) != image_pad_id:
+            text += 1
+            continue
+        if image >= len(pad_counts):
+            return None
+        if row == 0:
+            text += 1
+        row += 1
+        if row >= int(pad_counts[image]):
+            image += 1
+            row = 0
+    return len(expanded_ids) if row == 0 and text == text_position else None
+
+
 # Tower OUTPUT cache, keyed by image content digest. Agent clients (OpenCode,
 # Claude Code) resend the identical image with every follow-up turn; without
 # this, each turn re-preprocesses and re-forwards the tower for pixels that
@@ -4215,6 +5740,36 @@ _VISION_EMBED_CACHE: (
     "OrderedDict[tuple[str, int], tuple[Any, int, tuple[int, int, int]]]"
 ) = OrderedDict()
 _VISION_EMBED_CACHE_MAX_ROWS = 32768
+# The cache is read on the request path and on the model-owner thread's
+# generation-final commit; mutations of the OrderedDict are serialized here.
+# The tower forward itself never runs under this lock.
+_VISION_EMBED_CACHE_LOCK = threading.Lock()
+
+
+def _vision_embed_cache_evict_locked(pinned: frozenset[tuple[str, int]]) -> None:
+    """Trim the row-budgeted LRU, never evicting a pinned key.
+
+    Issue #487: an agent history whose screenshots together exceed the row
+    budget scanned the LRU sequentially -- the request embedded images
+    1..K and evicted the oldest ones on the way, so the generation-final
+    commit (which walks the same images in the same order) missed on
+    every one of them and re-ran the tower K times on the model-owner
+    thread; the commit that normally takes 0.2 s took 20-25 s. The
+    images of the prompt being materialized are pinned for the pass, so
+    a prompt is never evicted by itself and its commit hits 100%. The
+    cache may exceed the budget by at most one prompt's rows, which are
+    resident in that prompt's KV anyway.
+    """
+    cached_rows = sum(entry[1] for entry in _VISION_EMBED_CACHE.values())
+    if cached_rows <= _VISION_EMBED_CACHE_MAX_ROWS:
+        return
+    for key in list(_VISION_EMBED_CACHE.keys()):
+        if cached_rows <= _VISION_EMBED_CACHE_MAX_ROWS or len(_VISION_EMBED_CACHE) <= 1:
+            return
+        if key in pinned:
+            continue
+        evicted = _VISION_EMBED_CACHE.pop(key)
+        cached_rows -= evicted[1]
 
 
 def _vision_embed_cache_enabled() -> bool:
@@ -4241,6 +5796,239 @@ def _vision_session_cache_enabled() -> bool:
     }
 
 
+def _vision_session_restore_enabled() -> bool:
+    """Session resolution and the committed-id splice for image requests
+    (default on).
+
+    An image request used to skip both, so its raw re-encode parted from the
+    session's committed ids at the first assistant turn and the whole text
+    history was prefilled again (2026-09-18 Pi receipt: an image attached
+    at token 158,043 restored a 5,984-token entry and re-prefilled 154,899
+    tokens, 184 s). Both now run on the TEXT ids, before the image pads are
+    expanded. Off restores that skip exactly."""
+
+    return os.environ.get("MTPLX_VISION_SESSION_RESTORE", "1").strip().lower() not in {
+        "0",
+        "off",
+        "false",
+        "no",
+    }
+
+
+# Session sources a vision request may still swap for the lineage of its
+# pixel-keyed bank entry (_vision_bank_session_id), once the pads are expanded.
+_VISION_LINEAGE_OVERRIDE_SOURCES = frozenset(
+    {"new", "longest_prefix", "pending_postcommit_near_prefix", "common_prefix_reuse"}
+)
+
+
+def _image_prompt_view(splice: Any) -> Callable[[Sequence[int]], list[int] | None] | None:
+    """The view the committed-token repair compares an image request in.
+
+    An image session commits the content-keyed view of what it was served
+    (``vision.splice.vision_bank_key_ids``, the view the session bank keys
+    it by): every image row becomes a stand-in for its image's bytes, row,
+    grid and position scheme, so rows of other pixels can never match. The
+    repair encodes messages to TEXT ids, one placeholder per image; the view
+    expands each placeholder to this request's rows and keys them, and
+    returns None for ids whose placeholders are not this request's images.
+    None as a whole when the splice carries no content identity (such a
+    request bypasses the session anyway, see ``vision_cache_keying``).
+    """
+
+    if (
+        splice is None
+        or not getattr(splice, "image_digests", None)
+        or not getattr(splice, "pad_counts", None)
+    ):
+        return None
+    from mtplx.vision.splice import vision_bank_key_ids
+
+    pad_id = int(splice.image_pad_token_id)
+    pad_counts = [int(count) for count in splice.pad_counts]
+
+    def keyed(text_ids: Sequence[int]) -> list[int] | None:
+        try:
+            expanded = _expand_image_pads(
+                [int(token) for token in text_ids],
+                image_pad_id=pad_id,
+                pad_counts=pad_counts,
+            )
+        except ValueError:
+            return None
+        return vision_bank_key_ids(expanded, splice)
+
+    return keyed
+
+
+def _decodable_ids(state: Any, token_ids: Sequence[int]) -> list[int]:
+    """Ids a tokenizer can decode. An image session's committed stream holds
+    its image rows as content-keyed stand-ins, which decode as the image pad
+    they stand for."""
+
+    from mtplx.vision.splice import is_image_key, unkeyed_ids
+
+    pad_id = getattr(_server_vision_spec(state), "image_token_id", None)
+    if pad_id is None:
+        return [int(token) for token in token_ids if not is_image_key(token)]
+    return unkeyed_ids(token_ids, int(pad_id))
+
+
+def _vision_session_frontier_enabled() -> bool:
+    """Image turns advance their session's committed stream (in the keyed
+    view, see ``_session_frontier_ids``) only while both vision session
+    switches are on; either one off keeps the frontier where the last text
+    turn left it, as before."""
+
+    return _vision_session_cache_enabled() and _vision_session_restore_enabled()
+
+
+def _session_frontier_ids(token_ids: Sequence[int], splice: Any) -> list[int] | None:
+    """The ids a session commits for ids it served.
+
+    A text turn commits its ids. An image turn commits the content-keyed
+    view the session bank keys it by (``vision.splice.vision_bank_key_ids``):
+    each image row becomes a stand-in for its image's bytes, row, grid and
+    position scheme. Image turns used to skip the commit altogether (the
+    2026-08-17 fix of the pillar alias leg): the stream held raw ids, every
+    image row shares the pad id, so a later request with other pixels behind
+    the same ids matched the frontier and adopted this conversation's KV. No
+    text id and no raw pad id ever equals a stand-in, so in the keyed view a
+    request can match past an image only when it carries the same image at
+    the same place, which is also when that KV is its own.
+
+    None (skip the commit, as before) when the splice carries no content
+    identity or its pad layout does not match the ids, or when a vision
+    session switch is off.
+    """
+
+    ids = [int(token) for token in token_ids]
+    if splice is None:
+        return ids
+    if not _vision_session_frontier_enabled():
+        return None
+    from mtplx.vision.splice import vision_bank_key_ids
+
+    return vision_bank_key_ids(ids, splice)
+
+
+def _vision_canonicalization_refusal(
+    raw_keyed: Sequence[int],
+    canonical_keyed: Sequence[int],
+    committed: Sequence[int],
+    image_pad_token_id: int | None,
+) -> str | None:
+    """Why a repaired image prompt may not be served (None: it may).
+
+    All three sequences are content-keyed views: the raw encode, the repaired
+    one and the session's committed stream. The repair (the committed think
+    and body substitution, the committed-id splice) may re-express any stretch
+    before the first image the committed stream does not hold, where the
+    session's turns were generated from these very pixels. That image and
+    everything after it stay the raw encode's, token for token (a stream that
+    holds no image makes this the first image, the rule of 2026-09-18), and
+    every image before it comes back byte-identical: the same rows, in order,
+    each as one run. The splice only copies an image row that both sides
+    hold, so this is what it produces; the check keeps the substitution, which
+    re-renders whole turns, to the same.
+    """
+
+    if image_pad_token_id is None:
+        return "image_pad_token_unknown"
+    from mtplx.vision.splice import image_key_runs
+
+    raw_runs = image_key_runs(raw_keyed)
+    if not raw_runs:
+        return "image_placeholder_missing"
+    if int(image_pad_token_id) in canonical_keyed:
+        return "canonicalization_added_image_placeholder"
+    held = [tuple(committed[start:end]) for start, end in image_key_runs(committed)]
+    shared = 0
+    for (start, end), image in zip(raw_runs, held):
+        if tuple(raw_keyed[start:end]) != image:
+            break
+        shared += 1
+    limit = raw_runs[shared][0] if shared < len(raw_runs) else len(raw_keyed)
+    tail = [int(token) for token in raw_keyed[limit:]]
+    head_len = len(canonical_keyed) - len(tail)
+    if head_len < 0 or [int(t) for t in canonical_keyed[head_len:]] != tail:
+        return "canonicalization_crossed_an_image_not_in_the_session"
+    head = canonical_keyed[:head_len]
+    if [tuple(head[start:end]) for start, end in image_key_runs(head)] != [
+        tuple(raw_keyed[start:end]) for start, end in raw_runs[:shared]
+    ]:
+        return "canonicalization_changed_an_image"
+    return None
+
+
+def _vision_gate_canonicalization(
+    state: Any,
+    *,
+    raw_keyed: Sequence[int],
+    canonicalized: tuple[list[Any], list[int]] | None,
+    splice: Any,
+    canon_observability: dict[str, Any],
+    template_observability: dict[str, Any],
+    receipt: dict[str, Any],
+    session_id: str | None,
+) -> tuple[list[Any], list[int], Any] | None:
+    """Serve or refuse an image request's repaired prompt, and fill its
+    ``request_vision_session_restore`` receipt.
+
+    ``canonicalized`` is what ``_maybe_canonicalize_committed_reasoning``
+    returned in the keyed view. When it is served this returns the messages,
+    the ids the model reads (the keyed rows back to the pad) and the splice
+    positioned for those ids; None leaves the raw encode standing.
+    ``canon_observability`` is the copy of ``template_observability`` the
+    committed-reasoning gate wrote into. It is adopted when the repaired
+    encode is served (or the gate stood aside by itself); on a refusal the raw
+    encode's observability stands and only the gate's record is kept, marked
+    not applied. The receipt also says what the session holds and how far the
+    served ids run along it, so with first_image_pad_position and
+    cached_tokens one request line reads "held N, shares M, restored K".
+    """
+
+    from mtplx.vision.splice import unkeyed_ids, vision_bank_key_ids
+
+    committed: Sequence[int] = ()
+    peek = getattr(getattr(state, "sessions", None), "peek", None)
+    if session_id is not None and callable(peek):
+        committed = tuple(getattr(peek(session_id), "committed_token_ids", ()) or ())
+    pad_id = getattr(_server_vision_spec(state), "image_token_id", None)
+    served: tuple[list[Any], list[int], Any] | None = None
+    refusal: str | None = None
+    if canonicalized is not None:
+        messages, keyed = canonicalized
+        refusal = _vision_canonicalization_refusal(raw_keyed, keyed, committed, pad_id)
+        if refusal is None:
+            served_ids = unkeyed_ids(keyed, int(pad_id))
+            served_splice = _vision_splice_for_ids(state, splice, served_ids)
+            # The ids the model reads, keyed with their own positions, must be
+            # exactly the view the repair was judged in.
+            if vision_bank_key_ids(served_ids, served_splice) != [int(t) for t in keyed]:
+                refusal = "image_positions_changed"
+            else:
+                served = (messages, served_ids, served_splice)
+    if refusal is None:
+        template_observability.clear()
+        template_observability.update(canon_observability)
+    else:
+        # Guard, fail-closed: the raw encode stands.
+        template_observability["committed_reasoning_canonicalization"] = {
+            **(canon_observability.get("committed_reasoning_canonicalization") or {}),
+            "applied": False,
+            "refused_reason": refusal,
+        }
+        receipt["refused"] = refusal
+    receipt["canonicalized"] = served is not None
+    served_keyed = canonicalized[1] if served is not None else raw_keyed
+    receipt["session_committed_tokens"] = len(committed)
+    receipt["committed_prefix_tokens"] = int(_common_prefix_len(served_keyed, committed))
+    if not committed and receipt.get("refused") is None:
+        receipt["refused"] = "no_committed_stream"
+    return served
+
+
 def _image_content_digest(raw: bytes) -> int:
     import hashlib
 
@@ -4248,9 +6036,22 @@ def _image_content_digest(raw: bytes) -> int:
 
 
 def _vision_rows_for_image(
-    state: Any, model_dir: Any, preprocessor_config: dict, raw: bytes, digest: int
+    state: Any,
+    model_dir: Any,
+    preprocessor_config: dict,
+    raw: bytes,
+    digest: int,
+    *,
+    pinned: frozenset[tuple[str, int]] | None = None,
+    timing: dict[str, Any] | None = None,
 ) -> tuple[Any, int, tuple[int, int, int]]:
-    """Embedding rows, pad count and (t, h, w) grid for one image (digest LRU)."""
+    """Embedding rows, pad count and (t, h, w) grid for one image (digest LRU).
+
+    ``pinned`` names the cache keys of the prompt currently being
+    materialized; they survive this call's eviction pass (see
+    _vision_embed_cache_evict_locked). ``timing`` (caller-owned) receives
+    hit/miss counts and the tower wall so a slow commit can be attributed.
+    """
 
     from mtplx.vision import load_vision_tower
     from mtplx.vision.processing import (
@@ -4261,10 +6062,15 @@ def _vision_rows_for_image(
 
     cache_key = (str(model_dir), int(digest))
     if _vision_embed_cache_enabled():
-        hit = _VISION_EMBED_CACHE.get(cache_key)
+        with _VISION_EMBED_CACHE_LOCK:
+            hit = _VISION_EMBED_CACHE.get(cache_key)
+            if hit is not None:
+                _VISION_EMBED_CACHE.move_to_end(cache_key)
         if hit is not None:
-            _VISION_EMBED_CACHE.move_to_end(cache_key)
+            if timing is not None:
+                timing["vision_cache_hits"] = int(timing.get("vision_cache_hits", 0)) + 1
             return hit
+    tower_started = time.perf_counter()
     pixel_values, grids = preprocess_images([decode_image(raw)], preprocessor_config)
     pad_count = image_pad_token_count(grids[0])
     grid = tuple(int(x) for x in grids[0])
@@ -4273,19 +6079,26 @@ def _vision_rows_for_image(
     import mlx.core as _mx
 
     _mx.eval(rows)
+    if timing is not None:
+        timing["vision_tower_misses"] = int(timing.get("vision_tower_misses", 0)) + 1
+        timing["vision_tower_s"] = float(timing.get("vision_tower_s", 0.0)) + (
+            time.perf_counter() - tower_started
+        )
     if _vision_embed_cache_enabled():
-        _VISION_EMBED_CACHE[cache_key] = (rows, pad_count, grid)
-        cached_rows = sum(entry[1] for entry in _VISION_EMBED_CACHE.values())
-        while (
-            cached_rows > _VISION_EMBED_CACHE_MAX_ROWS and len(_VISION_EMBED_CACHE) > 1
-        ):
-            _, evicted = _VISION_EMBED_CACHE.popitem(last=False)
-            cached_rows -= evicted[1]
+        with _VISION_EMBED_CACHE_LOCK:
+            _VISION_EMBED_CACHE[cache_key] = (rows, pad_count, grid)
+            _vision_embed_cache_evict_locked(
+                (pinned or frozenset()) | frozenset({cache_key})
+            )
     return rows, pad_count, grid
 
 
 def _materialize_vision_splice(
-    state: Any, images: list[bytes], prompt_ids: list[int]
+    state: Any,
+    images: list[bytes],
+    prompt_ids: list[int],
+    *,
+    timing: dict[str, Any] | None = None,
 ) -> tuple[list[int], Any]:
     """Run the tower (or its digest cache) and return (expanded ids, splice)."""
 
@@ -4301,16 +6114,23 @@ def _materialize_vision_splice(
     preprocessor_config = _json.loads(
         (model_dir / "preprocessor_config.json").read_text(encoding="utf-8")
     )
-    digests: list[int] = []
+    digests: list[int] = [_image_content_digest(raw) for raw in images]
+    # Every image of THIS prompt stays cached for the whole pass (#487):
+    # the eviction that runs after each insert skips these keys.
+    pinned = frozenset((str(model_dir), int(digest)) for digest in digests)
     row_blocks: list[Any] = []
     pad_counts: list[int] = []
     grids: list[tuple[int, int, int]] = []
-    for raw in images:
-        digest = _image_content_digest(raw)
+    for raw, digest in zip(images, digests):
         rows, pad_count, grid = _vision_rows_for_image(
-            state, model_dir, preprocessor_config, raw, digest
+            state,
+            model_dir,
+            preprocessor_config,
+            raw,
+            digest,
+            pinned=pinned,
+            timing=timing,
         )
-        digests.append(digest)
         row_blocks.append(rows)
         pad_counts.append(pad_count)
         grids.append(grid)
@@ -4327,6 +6147,30 @@ def _materialize_vision_splice(
     # Materialize before handing off: the generation worker runs on a
     # different thread, and a pending lazy graph must not cross it.
     _mx.eval(embeddings)
+
+    mrope_table, mrope_delta, dense_mrope = _vision_positions(
+        state, spec, expanded_ids, grids
+    )
+    return expanded_ids, VisionSplice(
+        image_pad_token_id=int(spec.image_token_id),
+        embeddings=embeddings,
+        image_digests=tuple(digests),
+        pad_counts=tuple(pad_counts),
+        image_grids=tuple(grids),
+        mrope_table=mrope_table,
+        mrope_delta=mrope_delta,
+        dense_mrope=dense_mrope,
+    )
+
+
+def _vision_positions(
+    state: Any, spec: Any, expanded_ids: list[int], grids: Sequence[tuple[int, int, int]]
+) -> tuple[Any, int, Any]:
+    """How a request's image tokens are positioned for these expanded ids:
+    ``(mrope_table, mrope_delta, dense_mrope)``, all empty for sequential
+    positions."""
+
+    import mlx.core as _mx
 
     # M-RoPE table for families that rope image tokens at grid positions.
     # Pure function of (expanded ids, grids) — recomputed per request, never
@@ -4349,14 +6193,52 @@ def _materialize_vision_splice(
             mrope_table = _mx.array(table_np)
             _mx.eval(mrope_table)
 
-    return expanded_ids, VisionSplice(
-        image_pad_token_id=int(spec.image_token_id),
-        embeddings=embeddings,
-        image_digests=tuple(digests),
-        pad_counts=tuple(pad_counts),
-        image_grids=tuple(grids),
+    # Dense Qwen3.5 / Qwen3.8 packs: the same table, kept on the host and
+    # armed by generation for the whole request (mtplx.dense_mrope). None for
+    # every other family, for MTPLX_DENSE_MROPE=0, and (counted in the
+    # demotion ledger) when the table cannot be built; the request then keeps
+    # sequential positions. Decided when the request's images are first
+    # materialized: the bank key scheme follows it, and a repaired prompt is
+    # only served under the same scheme (_vision_gate_canonicalization).
+    dense_mrope = None
+    if spec.mrope_section and spec.model_type != "qwen4_exp":
+        from mtplx.dense_mrope import build_request_state
+
+        dense_mrope = build_request_state(
+            getattr(getattr(state, "runtime", None), "model", None),
+            expanded_ids,
+            image_token_id=int(spec.image_token_id),
+            image_grids=grids,
+            spatial_merge_size=int(spec.spatial_merge_size),
+            video_token_id=int(spec.video_token_id),
+        )
+    return mrope_table, mrope_delta, dense_mrope
+
+
+def _vision_splice_for_ids(state: Any, splice: Any, expanded_ids: list[int]) -> Any:
+    """The request's splice for the ids it is served: the same rows, digests
+    and grids, positioned for these ids. A repair that changes the text
+    before an image moves the image, and the position table (Flash-Next) or
+    state (dense Qwen) is a function of the ids. Sequential positions have
+    nothing to rebuild."""
+
+    if (
+        getattr(splice, "mrope_table", None) is None
+        and getattr(splice, "dense_mrope", None) is None
+    ):
+        return replace(splice, cursor=0)
+    mrope_table, mrope_delta, dense_mrope = _vision_positions(
+        state,
+        _server_vision_spec(state),
+        list(expanded_ids),
+        list(splice.image_grids or ()),
+    )
+    return replace(
+        splice,
+        cursor=0,
         mrope_table=mrope_table,
         mrope_delta=mrope_delta,
+        dense_mrope=dense_mrope,
     )
 
 
@@ -4390,6 +6272,72 @@ def _anthropic_content_to_text(content: Any) -> str:
             return str(content.get("text", ""))
         return json.dumps(content, sort_keys=True)
     return str(content)
+
+
+def _anthropic_image_block_to_openai_part(block: Any) -> dict[str, Any] | None:
+    """Translate one Anthropic ``image`` block into an OpenAI ``image_url`` part.
+
+    Returns None for anything that is not a usable image (wrong type, missing
+    source, empty payload) so the caller keeps the historical text rendering
+    for it instead of dropping content.
+    """
+
+    if not isinstance(block, dict) or str(block.get("type") or "") != "image":
+        return None
+    source = block.get("source")
+    if not isinstance(source, dict):
+        return None
+    source_type = str(source.get("type") or "")
+    if source_type == "base64":
+        data = source.get("data")
+        if not isinstance(data, str) or not data:
+            return None
+        media_type = str(source.get("media_type") or "image/png")
+        url = f"data:{media_type};base64,{data}"
+    elif source_type == "url":
+        url = source.get("url")
+        if not isinstance(url, str) or not url:
+            return None
+    else:
+        return None
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def _anthropic_content_to_chat_content(content: Any) -> Any:
+    """Render Anthropic content as ``ChatMessage.content``.
+
+    Content without images renders to exactly the string
+    ``_anthropic_content_to_text`` produces, so the text-only bridge (and
+    its prefix-cache bytes) is untouched. Content carrying ``image`` blocks
+    renders to OpenAI content parts, text runs coalesced between images,
+    which the chat path already understands: ``_vision_extract_and_flatten``
+    lifts the ``image_url`` parts into the vision splice. Before this the
+    bridge fell through to ``json.dumps`` and the model read the base64
+    payload as prose (#441).
+    """
+
+    blocks = _anthropic_content_blocks(content)
+    parts: list[dict[str, Any]] = []
+    text_run: list[str] = []
+    saw_image = False
+
+    def _flush_text() -> None:
+        if text_run:
+            parts.append({"type": "text", "text": "".join(text_run)})
+            text_run.clear()
+
+    for block in blocks:
+        image_part = _anthropic_image_block_to_openai_part(block)
+        if image_part is None:
+            text_run.append(_anthropic_content_to_text([block]))
+            continue
+        saw_image = True
+        _flush_text()
+        parts.append(image_part)
+    if not saw_image:
+        return _anthropic_content_to_text(content)
+    _flush_text()
+    return parts
 
 
 _ANTHROPIC_SERVER_SIDE_TOOL_TYPE_PREFIXES = (
@@ -4490,17 +6438,24 @@ def _anthropic_message_to_chat_messages(
         ]
     if role == "user":
         messages: list[ChatMessage] = []
-        text_parts: list[str] = []
+        # Blocks between tool results render together so an image keeps its
+        # place among the text around it (#441).
+        pending_blocks: list[Any] = []
         for block in _anthropic_content_blocks(message.content):
             if (
                 isinstance(block, dict)
                 and str(block.get("type") or "") == "tool_result"
             ):
-                if text_parts:
+                if pending_blocks:
                     messages.append(
-                        ChatMessage(role="user", content="".join(text_parts))
+                        ChatMessage(
+                            role="user",
+                            content=_anthropic_content_to_chat_content(
+                                pending_blocks
+                            ),
+                        )
                     )
-                    text_parts = []
+                    pending_blocks = []
                 tool_call_id = _anthropic_tool_result_id(block)
                 if not tool_call_id:
                     raise HTTPException(
@@ -4511,19 +6466,25 @@ def _anthropic_message_to_chat_messages(
                     ChatMessage(
                         role="tool",
                         tool_call_id=tool_call_id,
-                        content=_anthropic_content_to_text(block.get("content")),
+                        content=_anthropic_content_to_chat_content(
+                            block.get("content")
+                        ),
                     )
                 )
-            elif isinstance(block, dict):
-                text_parts.append(_anthropic_content_to_text([block]))
             else:
-                text_parts.append(str(block))
-        if text_parts or not messages:
-            messages.append(ChatMessage(role="user", content="".join(text_parts)))
+                pending_blocks.append(block)
+        if pending_blocks or not messages:
+            messages.append(
+                ChatMessage(
+                    role="user",
+                    content=_anthropic_content_to_chat_content(pending_blocks),
+                )
+            )
         return messages
     return [
         ChatMessage(
-            role=role or "user", content=_anthropic_content_to_text(message.content)
+            role=role or "user",
+            content=_anthropic_content_to_chat_content(message.content),
         )
     ]
 
@@ -4759,14 +6720,22 @@ def _anthropic_usage_from_openai_usage(usage: Any) -> dict[str, int]:
     """
 
     data = usage if isinstance(usage, dict) else {}
+    prompt_tokens = max(0, int(data.get("prompt_tokens") or 0))
+    # OpenAI usage.prompt_tokens is the GRAND TOTAL and prompt_tokens_details.cached_tokens is a
+    # SUBSET of it. Anthropic's input_tokens and cache_read_input_tokens are DISJOINT
+    # (total_input = input_tokens + cache_read_input_tokens + cache_creation_input_tokens). Copying
+    # prompt_tokens straight into input_tokens while also reporting cache_read_input_tokens
+    # double-counts the cached prefix on every hit, so clients that sum the disjoint fields — Claude
+    # Code / Pi context and auto-compaction math — overcount by the prefix size and compact
+    # prematurely. Subtract the cached prefix; clamp defensively against malformed upstream usage.
+    cached_tokens = int((data.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+    cached_tokens = min(max(0, cached_tokens), prompt_tokens)
     return {
-        "input_tokens": int(data.get("prompt_tokens") or 0),
+        "input_tokens": prompt_tokens - cached_tokens,
         "output_tokens": int(data.get("completion_tokens") or 0),
         # Anthropic-native mirror of the session-cache prefix hit
         # (#121/#144); Claude Code and Pi read this field directly.
-        "cache_read_input_tokens": int(
-            (data.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
-        ),
+        "cache_read_input_tokens": cached_tokens,
     }
 
 
@@ -4901,12 +6870,43 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
     try:
         async for data in _iter_sse_data(body_iterator):
             if data.startswith(":"):
-                # Keep-alive comment from the inner OpenAI stream (#358):
-                # forward it untranslated. SSE comments are protocol-neutral,
-                # and every other inner frame the translator drops (e.g.
-                # progress chunks) leaves the Anthropic wire silent through
-                # the whole prefill.
-                yield f"{data}\n\n"
+                # Keep-alive comment from the inner OpenAI stream (#358),
+                # which flows only pre-first-token (long prefill). Neither
+                # raw SSE comments nor protocol `ping` events reset Claude
+                # Code's stream watchdog — its bundled SDK loop drops pings
+                # (`if(a.event==="ping")continue`) before the watchdog sees
+                # them, so a prefill longer than the 300s idle window died
+                # client-side with "Stream idle timeout - no chunks
+                # received" (measured live 2026-08-31: 137k–165k-token
+                # MCP-heavy Claude Code first turns on the 27B, killed at
+                # exactly 300.0s under both comment and ping keep-alives).
+                # Only yielded message events reset it, so pre-open the
+                # thinking block and tick it with EMPTY thinking_deltas:
+                # real events on the wire, zero content accumulated, and
+                # the model's own reasoning (which streams first on
+                # thinking-default models) continues seamlessly in the
+                # same block once prefill completes.
+                if active_thinking_index is None and active_text_index is None:
+                    active_thinking_index = next_block_index
+                    next_block_index += 1
+                    opened_any_block = True
+                    yield start_content_block(
+                        active_thinking_index,
+                        {
+                            "type": "thinking",
+                            "thinking": "",
+                            "signature": "mtplx-reasoning",
+                        },
+                    )
+                if active_thinking_index is not None:
+                    yield _anthropic_sse(
+                        "content_block_delta",
+                        {
+                            "type": "content_block_delta",
+                            "index": active_thinking_index,
+                            "delta": {"type": "thinking_delta", "thinking": ""},
+                        },
+                    )
                 continue
             if data == "[DONE]":
                 break
@@ -5767,6 +7767,121 @@ def _tool_fed_degenerate_completion_reason(text: str) -> str | None:
     return None
 
 
+def _tool_fed_retry_parsed_call_guard_enabled() -> bool:
+    """MTPLX_TOOL_FED_RETRY_PARSED_CALL_GUARD: on (default) | 0/off.
+
+    Kill switch for the parsed-call exemption in the tool-fed retry below."""
+    raw = os.environ.get("MTPLX_TOOL_FED_RETRY_PARSED_CALL_GUARD", "1")
+    return str(raw).strip().lower() not in {"0", "false", "off", "no"}
+
+
+def _tool_fed_retry_is_parsed_call(
+    state: Any,
+    text: str,
+    *,
+    retry_reason: str,
+    thinking_enabled: bool,
+    tool_specs: Any,
+) -> bool:
+    """True when an "orphan markup" verdict is really a well-formed call.
+
+    A bare call whose arguments strip to one short token (``count_lines``
+    with ``part=2``, ``read`` with one path) leaves nothing but ``2`` once
+    the tags are removed, so _looks_like_tool_control_payload_only calls it
+    residue. The retry then re-renders the whole transcript with a nudge
+    turn, which moves the scoped-reasoning boundary and re-prefills the
+    history (measured 2026-09-26, Qwen3.6-35B-A3B: +10 to +65 s TTFT per
+    tool turn).
+
+    The tool parser accepting the text is not enough: it recovers what it
+    can and drops the rest, so ``read`` with a closed ``offset`` and an
+    unclosed ``path`` parses as ``read(offset=2)``, and a complete call
+    followed by an unfinished second envelope parses as the first call.
+    Those still get the repair. The markup must also be structurally
+    complete (_tool_fed_call_markup_is_complete).
+    """
+    if retry_reason != "orphan_tool_control_markup":
+        return False
+    if not _tool_fed_retry_parsed_call_guard_enabled():
+        return False
+    reasoning_text, content_text = _tool_extraction_text_parts(
+        state, text, thinking_enabled=thinking_enabled
+    )
+    extraction = omlx_extract_tool_calls_with_thinking(
+        reasoning_text, content_text, state.runtime.tokenizer, tool_specs
+    )
+    if not extraction.tool_calls:
+        return False
+    return _tool_fed_call_markup_is_complete(
+        reasoning_text, content_text, call_count=len(extraction.tool_calls)
+    )
+
+
+_TOOL_CALL_ENVELOPE_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+_TOOL_CALL_FUNCTION_BODY_RE = re.compile(
+    r'\s*<function(?:=[^>\s]+|\s+name="[^"]+")>(.*?)</function>\s*', re.DOTALL
+)
+_TOOL_CALL_INVOKE_BODY_RE = re.compile(
+    r'\s*<invoke\s+name="[^"]+">(.*?)</invoke>\s*', re.DOTALL
+)
+_TOOL_CALL_PARAMETER_RE = re.compile(
+    r'<parameter(?:=[^>\s]+|\s+name="[^"]+")>(.*?)</parameter>', re.DOTALL
+)
+_TOOL_CALL_CONTROL_TAG_RE = re.compile(
+    r"</?\s*(?:tool_call|function|parameter|invoke)\b[^>]*>", re.IGNORECASE
+)
+
+
+def _tool_fed_call_markup_is_complete(
+    reasoning_text: str, content_text: str, *, call_count: int
+) -> bool:
+    """True when the tool markup is whole calls and nothing else.
+
+    The part that holds the calls (the content, or the reasoning when the
+    content is blank) must be nothing but ``<tool_call>`` envelopes, one per
+    parsed call, and each envelope one ``<function=...>`` or
+    ``<invoke name=...>`` block whose parameters are all opened and closed,
+    with no other tool-control tag inside a value, or a JSON object. The
+    other part must hold no tool-control markup. Any other shape (an
+    orphan parameter, an unfinished envelope, a stray tag, text between the
+    envelopes, another tool dialect) is not proven whole, so the repair
+    runs as it did before this check existed.
+    """
+    if content_text.strip():
+        call_text, other_text = content_text, reasoning_text
+    else:
+        call_text, other_text = reasoning_text, content_text
+    if _has_orphan_tool_control_marker(other_text):
+        return False
+    envelopes = [match.group(1) for match in _TOOL_CALL_ENVELOPE_RE.finditer(call_text)]
+    if not envelopes or len(envelopes) != call_count:
+        return False
+    if _TOOL_CALL_ENVELOPE_RE.sub("", call_text).strip():
+        return False
+    return all(_tool_call_payload_is_complete(payload) for payload in envelopes)
+
+
+def _tool_call_payload_is_complete(payload: str) -> bool:
+    stripped = payload.strip()
+    if stripped.startswith("{"):
+        try:
+            return isinstance(json.loads(stripped), dict)
+        except ValueError:
+            return False
+    body = _TOOL_CALL_FUNCTION_BODY_RE.fullmatch(
+        payload
+    ) or _TOOL_CALL_INVOKE_BODY_RE.fullmatch(payload)
+    if body is None:
+        return False
+    parameters = body.group(1)
+    if _TOOL_CALL_PARAMETER_RE.sub("", parameters).strip():
+        return False
+    return not any(
+        _TOOL_CALL_CONTROL_TAG_RE.search(value.group(1))
+        for value in _TOOL_CALL_PARAMETER_RE.finditer(parameters)
+    )
+
+
 def _initial_orphan_tool_control_state(text: str) -> str:
     """Classify the beginning of streamed text for dangling tool-control residue."""
 
@@ -5787,7 +7902,17 @@ def _initial_orphan_tool_control_state(text: str) -> str:
         if any(marker.startswith(lowered) for marker in partial_markers):
             return "hold"
         return "normal"
-    first_line = lowered.splitlines()[0]
+    first_raw = lowered.splitlines(keepends=True)[0]
+    first_line = first_raw.splitlines()[0]
+    if len(first_raw) > len(first_line):
+        # Issue #468: a bare tool-control line carries its ">" on the same
+        # line (the orphan forms matched above never span a line break), so
+        # once the first line is closed nothing that follows can turn it into
+        # a marker. Without this exit a first line that equals, prefixes or
+        # opens a bare name ("value", "valu", "value=abc") stayed in hold and
+        # the whole answer was buffered until finish(): minutes of silence on
+        # a long stream, long enough to trip client stream watchdogs.
+        return "normal"
     for name in (name.lower() for name in _ORPHAN_TOOL_CONTROL_BARE_NAMES):
         if name.startswith(first_line):
             return "hold"
@@ -5972,10 +8097,18 @@ def _canonical_tool_name_for_model_output(
     name: str,
     tools: list[dict[str, Any]],
 ) -> str | None:
+    return _canonical_tool_name_among(name, _tool_names(tools))
+
+
+def _canonical_tool_name_among(name: str, known: Sequence[str]) -> str | None:
+    """Map a tool name as the model spelled it onto a declared tool name.
+
+    Shared by the tool-call parser and the thinking splitter, so both agree
+    on what counts as a call to a declared tool.
+    """
     raw = str(name or "").strip()
     if not raw:
         return None
-    known = _tool_names(tools)
     if raw in known:
         return raw
     casefolded = {tool_name.casefold(): tool_name for tool_name in known}
@@ -6248,20 +8381,61 @@ def _tool_choice_policy_signature(tool_choice: Any) -> str:
     return type(tool_choice).__name__
 
 
+#: Fixed head of the forced-tool-choice sentinel: the transient-suffix
+#: registry keys on the first 48 chars, so the tool-specific tail may vary.
+_MTPLX_FORCED_TOOL_CHOICE_SENTINEL_HEAD = (
+    "MTPLX tool-choice instruction for this turn only (not part of the "
+    "conversation): "
+)
+
+
 def _forced_tool_contract_clause(tool_choice: Any) -> str:
     forced_name = _forced_tool_choice_name(tool_choice)
     if forced_name:
         return (
-            f" This request requires the `{forced_name}` tool call; reason "
+            f"This request requires the `{forced_name}` tool call; reason "
             "internally if needed, then emit that tool call instead of a "
             "normal text answer."
         )
     if _tool_choice_forces_tools(tool_choice):
         return (
-            " This request requires one declared tool call; reason internally "
+            "This request requires one declared tool call; reason internally "
             "if needed, then emit the tool call instead of a normal text answer."
         )
     return ""
+
+
+def _mtplx_forced_tool_choice_text(tool_choice: Any = None) -> str:
+    """Trailing user sentinel carrying a request's forced tool choice.
+
+    With no forced choice it returns the fixed head alone (the registry
+    entry the stable-prefix detector keys on); with one, head + clause.
+    """
+    clause = _forced_tool_contract_clause(tool_choice)
+    return _MTPLX_FORCED_TOOL_CHOICE_SENTINEL_HEAD + clause if clause else (
+        _MTPLX_FORCED_TOOL_CHOICE_SENTINEL_HEAD
+    )
+
+
+def _append_forced_tool_choice_sentinel(
+    messages: list[dict[str, Any]], *, tool_choice: Any
+) -> bool:
+    """Append the forced-choice instruction as the final user turn; True on append.
+
+    Trailing and never echoed back by any client, so the bytes before it are
+    the same stable prefix the next turn resends -- the session's cache
+    identity no longer depends on a per-request tool_choice.
+    """
+    if not messages or not _forced_tool_contract_clause(tool_choice):
+        return False
+    text = _mtplx_forced_tool_choice_text(tool_choice)
+    if any(
+        _MTPLX_FORCED_TOOL_CHOICE_SENTINEL_HEAD in str(message.get("content") or "")
+        for message in messages
+    ):
+        return False
+    messages.append({"role": "user", "content": text})
+    return True
 
 
 _DATE_LINE_IDLE_REFRESH_S = 15 * 60.0
@@ -6341,7 +8515,14 @@ def _mtplx_tool_contract_text(
                     parts.append(name)
                     size += 2 + len(name)
         allowed = "; ".join(parts)
-    forced_clause = _forced_tool_contract_clause(tool_choice)
+    # The forced-tool clause used to ride here. tool_choice varies per
+    # request while this text sits in msg0, so one `tool_choice: required` /
+    # `{"function": {"name": ...}}` turn changed the first bytes of the
+    # prompt and re-prefilled the WHOLE session cold (agent-session gate,
+    # 2026-09-03: 40,127 tokens re-prefilled twice, 41 s + 44 s, on a forced
+    # write round). It is now a transient trailing user sentinel, like every
+    # other per-request steering text (see _with_mtplx_tool_contract); the
+    # parameter stays for the callers, the text no longer depends on it.
     return (
         f"{_MTPLX_TOOL_CONTRACT_SENTINEL} {_current_date_line()} Your "
         "training data ends before today; treat tool results as more "
@@ -6364,7 +8545,6 @@ def _mtplx_tool_contract_text(
         "sentence of visible text. "
         "Never invent Agent/task/Explore or any undeclared tool. "
         "If no declared tool applies, answer normally."
-        f"{forced_clause}"
     )
 
 
@@ -6889,6 +9069,9 @@ def _with_mtplx_tool_contract(
     if _append_tool_result_continuation_hint(messages, tools=tools):
         if observability is not None:
             observability["tool_result_continuation_hint_injected"] = True
+    if _append_forced_tool_choice_sentinel(messages, tool_choice=tool_choice):
+        if observability is not None:
+            observability["forced_tool_choice_sentinel_injected"] = True
     first = messages[0]
     if first.get("role") == "system":
         content = str(first.get("content") or "")
@@ -7226,6 +9409,12 @@ def _request_parallel_tool_calls(request: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def _request_prefers_parallel_tool_calls(request: Any) -> bool:
+    """Whether the client explicitly enables sibling calls in one turn."""
+
+    return _request_parallel_tool_calls(request) is True
+
+
 def _single_tool_call_stream_policy(
     *,
     parallel_tool_calls: bool | None,
@@ -7469,7 +9658,11 @@ def _normalize_tool_specs(tools: list[dict[str, Any]] | None) -> list[dict[str, 
                 status_code=400,
                 detail=f"tools[{index}] must include a function name",
             )
-        normalized.append(tool)
+        # JSON object order is not schema semantics. Native chat templates
+        # render that order verbatim, so a client's fresh JSON encoding must
+        # not change the system prefix and force a full-history prefill.
+        # Preserve list order (tools, enums, required fields) and every value.
+        normalized.append(json.loads(json.dumps(tool, sort_keys=True)))
     return normalized
 
 
@@ -9596,7 +11789,9 @@ def _template_tool_call(tool_call: dict[str, Any]) -> dict[str, Any]:
         "type": "function",
         "function": {
             "name": name,
-            "arguments": json.loads(arguments_text),
+            # The template renders these strings; image controls in them must
+            # not tokenize as image slots.
+            "arguments": _escape_vision_control_value(json.loads(arguments_text)),
         },
     }
     call_id = tool_call.get("id")
@@ -10014,6 +12209,20 @@ def _agent_rewrites_mode() -> str:
 def _agent_steering_enabled() -> bool:
     """Legacy behavior-steering rewrites: only under MTPLX_AGENT_REWRITES=on."""
     return _agent_rewrites_mode() == "on"
+
+
+def _steering_retries_allowed() -> bool:
+    """Stream retries that append a steering user turn, unless rewrites are off.
+
+    The tool-fed empty retry re-generates from the transcript plus an
+    injected instruction. MTPLX_AGENT_REWRITES=off is the #282 hard
+    passthrough guarantee, so it disables it; the default posture keeps it.
+    (A second one, the stalled-promise retry, was removed on 2026-09-30: it
+    read finished answers such as `Say "A" or "B" and I'll run it` as a
+    stalled tool call and threw them away.)
+    """
+
+    return _agent_rewrites_mode() != "off"
 
 
 def _env_int_optional(name: str) -> int | None:
@@ -10442,6 +12651,64 @@ def _tool_call_loop_key(tool_call: dict[str, Any]) -> tuple[str, str, str] | Non
     if not key_payload:
         return None
     return name, key_payload, command or key_payload
+
+
+def _canonical_tool_argument(value: Any) -> Any:
+    """Argument value in the one shape both tool-call dialects reduce to.
+
+    The client echoes structured JSON (ints, bools, nested lists); the
+    committed stream carries the model's own ``<parameter=k>v</parameter>``
+    text, where every value is a string and a nested value is JSON text. Both
+    sides meet here: containers recurse, JSON-looking strings are parsed and
+    recursed, scalars become stripped strings (``True`` -> ``"true"``).
+    Whitespace at the ends is not identity: the committed parser strips one
+    newline around a value and clients strip a trailing newline from
+    ``content`` (the 2026-09-03 write-turn seam), and neither changes what
+    the call does.
+    """
+
+    if isinstance(value, dict):
+        return {str(key): _canonical_tool_argument(item) for key, item in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_tool_argument(item) for item in value]
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        text = value.strip()
+        if text[:1] in "[{":
+            try:
+                parsed = json.loads(text)
+            except Exception:
+                return text
+            if isinstance(parsed, (dict, list)):
+                return _canonical_tool_argument(parsed)
+        return text
+    return str(value).strip()
+
+
+def _tool_call_identity(tool_call: dict[str, Any]) -> tuple[str, str] | None:
+    """``(name, canonical arguments JSON)``: the call's complete identity.
+
+    This is what the committed-reasoning gate compares. The loop key above is
+    deliberately lossy (it names a command or a path so a retried tool call
+    can be recognised as a repeat); it must never decide whether two calls
+    are the same call, because a ``write`` to the same path with different
+    content compares equal under it and the gate then put the OLD content
+    back into the prompt (Codex audit, 2026-09-08). None when the call has
+    no confident name (callers treat None as a mismatch).
+    """
+
+    name = _tool_call_name(tool_call)
+    if not name:
+        return None
+    args = _canonical_tool_argument(_tool_call_arguments(tool_call))
+    try:
+        payload = json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except TypeError:
+        payload = str(args)
+    return name, payload
 
 
 def _tool_result_is_timeout(text: str) -> bool:
@@ -11771,6 +14038,7 @@ def _message_to_template_dict(
             ).strip()
         )
     item: dict[str, Any] = {"role": message.role, "content": content}
+    committed_body_rendered = False
     if (
         include_reasoning_content
         and message.role == "assistant"
@@ -11788,7 +14056,7 @@ def _message_to_template_dict(
         for key in ("reasoning_content", "reasoning"):
             reasoning = _message_extra(message, key)
             if reasoning:
-                item["reasoning_content"] = str(reasoning)
+                item["reasoning_content"] = _escape_vision_control_text(str(reasoning))
                 break
     if allow_committed_reasoning and message.role == "assistant":
         # Server-built canonicalization only: the committed-think field is
@@ -11799,11 +14067,20 @@ def _message_to_template_dict(
         committed = _message_extra(message, _COMMITTED_REASONING_FIELD)
         if committed:
             item["reasoning_content"] = str(committed)
+        committed_body = _message_extra(message, _COMMITTED_TURN_BODY_FIELD)
+        if committed_body and str(committed_body).strip():
+            # The committed post-think body already carries this turn's
+            # tool-call markup as generated; the template must render it as
+            # content and NOT append its own re-render of tool_calls, or the
+            # calls would appear twice. Same trim the template applies.
+            content = str(committed_body).strip()
+            item["content"] = content
+            committed_body_rendered = True
     if message.name:
         item["name"] = message.name
     if message.tool_call_id:
         item["tool_call_id"] = message.tool_call_id
-    if message.tool_calls:
+    if message.tool_calls and not committed_body_rendered:
         item["tool_calls"] = [_template_tool_call(call) for call in message.tool_calls]
     if content or message.role == "tool" or message.tool_calls:
         return item
@@ -11872,7 +14149,6 @@ def _encode_plain_text(tokenizer: Any, text: str) -> list[int]:
 # canonicalization test. Deriving them from the live template is the larger
 # follow-up; until then this note is the true statement of scope.
 _QWEN_ASSISTANT_THINK_PROMPT = "<|im_start|>assistant\n<think>\n"
-_QWEN_IM_END = "<|im_end|>"
 _DISABLED_THINK_GENERATION_PROMPT_RE = re.compile(
     r"(?is)(<\|im_start\|>assistant[^\n\r]*[\r\n]+)<think>\s*$"
 )
@@ -11974,39 +14250,18 @@ def _close_disabled_think_generation_prompt(
     return closed
 
 
-def _tool_history_generation_boundaries(rendered: str) -> list[int]:
-    """Find assistant tool-call history boundaries that must not be retokenized.
-
-    Qwen's generation prompt ends with ``<think>\n``. On the next tool-result
-    turn the structured assistant ``tool_calls`` history renders as the same
-    visible text, but tokenizing the whole transcript can merge the newline
-    after ``<think>`` with the generated ``</think>``/tool XML that follows.
-    That one-token boundary drift is enough to make SessionBank miss and force
-    OpenCode/Pi-style agents to cold-prefill the full tool schema again.
-
-    Splitting exactly after the assistant generation prompt preserves the
-    generation-time token boundary while keeping the rendered prompt text
-    unchanged.
-    """
-
-    boundaries: list[int] = []
-    marker = _QWEN_ASSISTANT_THINK_PROMPT
-    marker_len = len(marker)
-    search_from = 0
-    while True:
-        marker_at = rendered.find(marker, search_from)
-        if marker_at < 0:
-            break
-        boundary = marker_at + marker_len
-        block_end = rendered.find(_QWEN_IM_END, boundary)
-        search_end = block_end if block_end >= 0 else len(rendered)
-        if rendered.find("<tool_call>", boundary, search_end) >= 0:
-            boundaries.append(boundary)
-        search_from = boundary
-    return boundaries
-
-
 def _qwen_assistant_generation_boundaries(rendered: str) -> list[int]:
+    """Where a THINKING assistant generation began: right after ``<think>\n``.
+
+    Qwen's thinking generation prompt ends with ``<think>\n``. On the next
+    turn the same assistant turn comes back as history text, and tokenizing
+    the whole transcript in one pass can merge that newline with what the
+    model generated after it (an empty think block: ``\n`` + ``\n</think>``
+    becomes one ``\n\n`` token). That one-token drift is enough to make
+    SessionBank miss and force OpenCode/Pi-style agents to cold-prefill the
+    full tool schema again. Cutting exactly after the generation prompt keeps
+    the generation-time token boundary while the rendered text is unchanged.
+    """
     boundaries: list[int] = []
     marker = _QWEN_ASSISTANT_THINK_PROMPT
     marker_len = len(marker)
@@ -12022,11 +14277,49 @@ def _qwen_assistant_generation_boundaries(rendered: str) -> list[int]:
     return boundaries
 
 
+def _assistant_generation_boundaries(
+    rendered: str, *, enable_thinking: bool
+) -> list[int]:
+    """Char positions where an assistant generation began, for the mode the
+    request runs in. The segmented encode cuts there and nowhere else.
+
+    Thinking on: after ``<think>\n`` (see above). Thinking off: the prompt
+    carries the whole closed scaffold ``<think>\n\n</think>\n\n`` and the
+    model starts after it, so no generation ever began inside the scaffold.
+    Cutting after ``<think>\n`` there (as the tool-history encode did for
+    every request after a session's first tool call) turned the scaffold's
+    ``\n\n`` into ``\n``, ``\n`` in every history turn and in the
+    generation prompt itself: ids the chat template never produces, not the
+    ids the session's first prompt had (so that prompt stopped being a prefix
+    of the next one), and not the ids the postcommit predicts for a
+    plain-answer turn (found by scripts/audit_agent_prompt_fidelity.py,
+    2026-09-18).
+    """
+    if enable_thinking:
+        return _qwen_assistant_generation_boundaries(rendered)
+    return _qwen_closed_think_generation_boundaries(rendered)
+
+
 _COMMITTED_REASONING_FIELD = "_mtplx_committed_reasoning"
+#: Server-built companion of the reasoning field: the exact post-think body
+#: (visible text + tool-call markup, as generated) of a committed turn that
+#: made tool calls. The template renders it as the turn's content in place of
+#: re-rendering the parsed tool_calls, whose arguments are NOT byte-stable
+#: through parse -> client -> re-render (2026-09-03 receipt: the live parser
+#: strips parameter values, so a file whose content ended in "\n" came back
+#: one token short -- `271 "\n\n"` became `198 "\n"` -- and every write turn's
+#: generation-final snapshot was refused for a one-token seam 11 tokens before
+#: the end of a 2,337-token turn; the postcommit then re-prefilled the whole
+#: turn on the GPU with the next request waiting on it).
+_COMMITTED_TURN_BODY_FIELD = "_mtplx_committed_turn_body"
 _COMMITTED_TURN_OPEN = "<|im_start|>assistant\n"
 _COMMITTED_TURN_CLOSE = "<|im_end|>"
 _COMMITTED_THINK_OPEN = "<think>\n"
 _COMMITTED_THINK_CLOSE = "</think>"
+_COMMITTED_GEMMA4_TURN_OPEN = "<|turn>model\n"
+_COMMITTED_GEMMA4_TURN_CLOSE = "<turn|>"
+_COMMITTED_GEMMA4_THINK_OPEN = "<|channel>thought\n"
+_COMMITTED_GEMMA4_THINK_CLOSE = "<channel|>"
 
 
 def _committed_reasoning_canonicalization_enabled() -> bool:
@@ -12042,8 +14335,168 @@ def _common_prefix_len(a: Sequence[int], b: Sequence[int]) -> int:
     return n
 
 
+_COMMITTED_SPLICE_WINDOW = 8
+_COMMITTED_SPLICE_MAX_SPANS = 256
+
+
+def _is_chat_control_token(tokenizer: Any, token_id: int) -> bool:
+    """A chat-template control token (``<|im_end|>``, ``<end_of_turn>``).
+    An image row of a keyed stream is none."""
+    from mtplx.vision.splice import is_image_key
+
+    if is_image_key(token_id):
+        return False
+    special = getattr(tokenizer, "all_special_ids", None)
+    try:
+        if special and int(token_id) in {int(x) for x in special}:
+            return True
+    except Exception:
+        pass
+    try:
+        text = tokenizer.decode([int(token_id)])
+    except Exception:
+        return False
+    return isinstance(text, str) and len(text) > 2 and text[0] == "<" and text[-1] == ">"
+
+
+def _splice_committed_token_ids(
+    prompt_ids: Sequence[int],
+    committed: Sequence[int],
+    tokenizer: Any,
+    *,
+    window: int = _COMMITTED_SPLICE_WINDOW,
+    max_spans: int = _COMMITTED_SPLICE_MAX_SPANS,
+) -> tuple[list[int], dict[str, Any]]:
+    """Re-express ``prompt_ids`` with the session's committed ids wherever the
+    two decode to the same text.
+
+    A model's sampled token sequence is not always the canonical BPE encoding
+    of its own text: the 2026-09-08 Hermes receipt had ``"Nothing`` emitted
+    as one token 8,498 tokens into a write_file call where the tokenizer
+    encodes ``"`` + ``Nothing``. The client's re-tokenized history then
+    diverges from the committed stream at that spot, the generation-final
+    snapshot is refused, and the next turn re-prefills the whole assistant
+    turn (30,038 tokens, 41 s TTFT). The bytes are identical; only the token
+    boundaries differ, and the KV state the model built belongs to its own
+    ids. At each divergence this walks a bounded window on both sides for
+    the shortest pair of token runs with the same decoded text and takes the
+    committed run; a window that does not re-synchronise (a real edit) ends
+    the splice and the rest of the prompt is kept as sent. Windows whose
+    text carries a replacement character (a split multi-byte character) are
+    never matched. Returns the ids and a receipt.
+    """
+
+    from mtplx.vision.splice import is_image_key
+
+    prompt = [int(token) for token in prompt_ids]
+    stream = [int(token) for token in committed]
+    receipt: dict[str, Any] = {"spans": 0, "tokens_in": 0, "tokens_out": 0}
+    if not prompt or not stream:
+        return prompt, receipt
+    common = _common_prefix_len(prompt, stream)
+    if common >= len(prompt) or common >= len(stream):
+        return prompt, receipt
+
+    def _text(ids: Sequence[int]) -> str | None:
+        # An image row of a keyed stream (vision_bank_key_ids) is never text:
+        # the splice copies it only where both sides hold the same row.
+        if any(is_image_key(token) for token in ids):
+            return None
+        try:
+            text = tokenizer.decode(list(ids))
+        except Exception:
+            return None
+        if not isinstance(text, str) or not text or "\ufffd" in text:
+            return None
+        return text
+
+    out: list[int] = prompt[:common]
+    p = common
+    c = common
+    spans = 0
+    while p < len(prompt) and c < len(stream):
+        if prompt[p] == stream[c]:
+            out.append(prompt[p])
+            p += 1
+            c += 1
+            continue
+        if spans >= max_spans:
+            break
+        # Whitespace the response stripped. The visible content is served
+        # with its leading and trailing whitespace removed, so the model's
+        # own whitespace tokens are missing from the re-rendered history
+        # (a length-cut turn ending in a newline: committed ``:``, ``\n``,
+        # history ``:``, ``<|im_end|>``). Put them back where the streams
+        # re-align right after them, or where the committed stream ends
+        # with them and the prompt goes on with a chat-control token.
+        ws = 0
+        while ws < window and c + ws < len(stream):
+            piece = _text(stream[c + ws : c + ws + 1])
+            if piece is None or piece.strip():
+                break
+            ws += 1
+        if ws:
+            end = c + ws
+            realigned = end < len(stream) and stream[end] == prompt[p]
+            tail = end == len(stream) and _is_chat_control_token(tokenizer, prompt[p])
+            if realigned or tail:
+                out.extend(stream[c:end])
+                receipt["whitespace_tokens"] = int(receipt.get("whitespace_tokens", 0)) + ws
+                spans += 1
+                c = end
+                continue
+        found: tuple[int, int] | None = None
+        for total in range(2, 2 * window + 1):
+            for dp in range(1, min(window, total - 1) + 1):
+                dc = total - dp
+                if dc < 1 or dc > window:
+                    continue
+                if p + dp > len(prompt) or c + dc > len(stream):
+                    continue
+                left = _text(prompt[p : p + dp])
+                if left is None:
+                    continue
+                if left == _text(stream[c : c + dc]):
+                    found = (dp, dc)
+                    break
+            if found is not None:
+                break
+        if found is None:
+            break
+        dp, dc = found
+        out.extend(stream[c : c + dc])
+        receipt["tokens_in"] += dp
+        receipt["tokens_out"] += dc
+        spans += 1
+        p += dp
+        c += dc
+    out.extend(prompt[p:])
+    receipt["spans"] = spans
+    if spans:
+        receipt["first_divergence"] = int(common)
+        receipt["cp_after"] = int(_common_prefix_len(out, stream))
+    return out, receipt
+
+
+class _CommittedTurn(tuple):
+    """``(think_interior, gate, tool_markup)`` plus the exact post-think body.
+
+    A plain 3-tuple to every existing consumer (unpacking, indexing and
+    equality are tuple's); ``body`` carries the bytes the gate/markup split
+    discards -- the whitespace between the visible text and the first
+    ``<tool_call`` -- so a substituted turn can be re-rendered byte-exactly.
+    """
+
+    def __new__(cls, interior, gate, markup, body=""):
+        self = super().__new__(cls, (interior, gate, markup))
+        self.body = body
+        return self
+
+
 def _committed_assistant_turns(
     committed_text: str,
+    *,
+    gemma4: bool | None = None,
 ) -> list[tuple[str | None, str, str]]:
     """Per assistant turn of a decoded committed stream, in order:
     (think_interior, visible_content_gate, tool_call_markup).
@@ -12058,16 +14511,29 @@ def _committed_assistant_turns(
     calls (identical visible text, different call → the committed reasoning
     argues for the OLD call and must not be substituted). Parsing is
     marker-based on the same template specials the boundary helpers above
-    rely on.
+    rely on. Gemma 4 uses model turns and native channel markers instead of
+    ChatML assistant turns and ``<think>`` tags; both shapes reduce to this
+    same positional representation.
     """
+    if gemma4 is None:
+        # Callers that know the runtime pass its parser (a Qwen stream that
+        # merely quotes a Gemma turn marker must not flip the parser); the
+        # marker sniff is the fallback for bare text.
+        gemma4 = _COMMITTED_GEMMA4_TURN_OPEN in committed_text
+    turn_open = _COMMITTED_GEMMA4_TURN_OPEN if gemma4 else _COMMITTED_TURN_OPEN
+    turn_close = _COMMITTED_GEMMA4_TURN_CLOSE if gemma4 else _COMMITTED_TURN_CLOSE
+    think_open = _COMMITTED_GEMMA4_THINK_OPEN if gemma4 else _COMMITTED_THINK_OPEN
+    think_close = (
+        _COMMITTED_GEMMA4_THINK_CLOSE if gemma4 else _COMMITTED_THINK_CLOSE
+    )
     turns: list[tuple[str | None, str, str]] = []
     search_from = 0
     while True:
-        turn_at = committed_text.find(_COMMITTED_TURN_OPEN, search_from)
+        turn_at = committed_text.find(turn_open, search_from)
         if turn_at < 0:
             break
-        body_start = turn_at + len(_COMMITTED_TURN_OPEN)
-        turn_end = committed_text.find(_COMMITTED_TURN_CLOSE, body_start)
+        body_start = turn_at + len(turn_open)
+        turn_end = committed_text.find(turn_close, body_start)
         body = (
             committed_text[body_start:turn_end]
             if turn_end >= 0
@@ -12075,15 +14541,20 @@ def _committed_assistant_turns(
         )
         think_interior: str | None = None
         content_part = body
-        if body.startswith(_COMMITTED_THINK_OPEN):
-            close_at = body.find(_COMMITTED_THINK_CLOSE, len(_COMMITTED_THINK_OPEN))
+        if body.startswith(think_open):
+            close_at = body.find(think_close, len(think_open))
             if close_at >= 0:
-                interior = body[len(_COMMITTED_THINK_OPEN) : close_at]
+                interior = body[len(think_open) : close_at]
                 # The template re-renders '<think>\n' + rc|trim + '\n</think>':
                 # a generated interior of the shape '{rc}\n' round-trips
                 # byte-exactly with rc stripped of the single trailing newline.
-                think_interior = interior[:-1] if interior.endswith("\n") else interior
-                content_part = body[close_at + len(_COMMITTED_THINK_CLOSE) :]
+                if gemma4:
+                    think_interior = interior
+                else:
+                    think_interior = (
+                        interior[:-1] if interior.endswith("\n") else interior
+                    )
+                content_part = body[close_at + len(think_close) :]
         markup_at = content_part.find("<tool_call")
         if markup_at >= 0:
             gate = content_part[:markup_at].strip()
@@ -12091,7 +14562,7 @@ def _committed_assistant_turns(
         else:
             gate = content_part.strip()
             tool_markup = ""
-        turns.append((think_interior, gate, tool_markup))
+        turns.append(_CommittedTurn(think_interior, gate, tool_markup, content_part))
         search_from = body_start if turn_end < 0 else turn_end
         if turn_end < 0:
             break
@@ -12109,24 +14580,21 @@ _COMMITTED_PARAMETER_RE = re.compile(
 )
 
 
-def _committed_turn_tool_keys(tool_markup: str) -> list[tuple[str, str, str]] | None:
-    """Loop keys of a committed turn's tool-call markup, or None if the
-    markup cannot be parsed confidently.
+def _committed_turn_tool_calls(tool_markup: str) -> list[dict[str, Any]] | None:
+    """The tool calls a committed turn's markup carries, as ``{name, arguments}``
+    dicts, or None if the markup cannot be parsed confidently.
 
     Committed streams carry two markup dialects: the template's native
-    ``<tool_call>\\n{json}\\n</tool_call>`` re-render of structured history
+    ``<tool_call>\n{json}\n</tool_call>`` re-render of structured history
     and the contract's ``<function=name><parameter=k>v`` form the model
-    emits live. Both reduce to the same :func:`_tool_call_loop_key`
-    identity used for the incoming structured tool_calls, so the gate
-    compares like with like. None (unparseable) must be treated as a
-    mismatch by callers — refusing substitution is always safe; guessing
-    is not.
+    emits live. None (unparseable) must be treated as a mismatch by callers:
+    refusing substitution is always safe; guessing is not.
     """
     if not tool_markup:
         return []
     if "<tool_call" not in tool_markup:
         return []
-    keys: list[tuple[str, str, str]] = []
+    calls: list[dict[str, Any]] = []
     matched_any = False
     for match in _COMMITTED_TOOL_CALL_BLOCK_RE.finditer(tool_markup):
         matched_any = True
@@ -12153,13 +14621,53 @@ def _committed_turn_tool_keys(tool_markup: str) -> list[tuple[str, str, str]] | 
             call = {"name": name_match.group(1), "arguments": params}
         else:
             return None
+        calls.append(call)
+    if not matched_any:
+        return None
+    return calls
+
+
+def _committed_turn_tool_keys(tool_markup: str) -> list[tuple[str, str, str]] | None:
+    """Loop keys of a committed turn's tool calls (repeat detection only)."""
+    calls = _committed_turn_tool_calls(tool_markup)
+    if calls is None:
+        return None
+    keys: list[tuple[str, str, str]] = []
+    for call in calls:
         key = _tool_call_loop_key(call)
         if key is None:
             return None
         keys.append(key)
-    if not matched_any:
-        return None
     return keys
+
+
+def _committed_turn_tool_identities(tool_markup: str) -> list[tuple[str, str]] | None:
+    """Complete identities of a committed turn's tool calls (the gate)."""
+    calls = _committed_turn_tool_calls(tool_markup)
+    if calls is None:
+        return None
+    identities: list[tuple[str, str]] = []
+    for call in calls:
+        identity = _tool_call_identity(call)
+        if identity is None:
+            return None
+        identities.append(identity)
+    return identities
+
+
+def _incoming_tool_identities(
+    tool_calls: list[dict[str, Any]] | None,
+) -> list[tuple[str, str]] | None:
+    """Complete identities of an incoming turn's structured tool_calls."""
+    if not tool_calls:
+        return []
+    identities: list[tuple[str, str]] = []
+    for tool_call in tool_calls:
+        identity = _tool_call_identity(tool_call)
+        if identity is None:
+            return None
+        identities.append(identity)
+    return identities
 
 
 def _incoming_tool_loop_keys(
@@ -12245,16 +14753,19 @@ def _substitute_committed_reasoning_messages(
             canon_messages.append(message)
             continue
         interior, gate, tool_markup = committed_turns[ordinal]
-        incoming_keys = _incoming_tool_loop_keys(message.tool_calls)
-        committed_keys = _committed_turn_tool_keys(tool_markup)
+        incoming_identity = _incoming_tool_identities(message.tool_calls)
+        committed_identity = _committed_turn_tool_identities(tool_markup)
         if (
-            incoming_keys is None
-            or committed_keys is None
-            or incoming_keys != committed_keys
+            incoming_identity is None
+            or committed_identity is None
+            or incoming_identity != committed_identity
         ):
             # Tool-call identity is part of the gate: a branch switch that
             # changed ONLY the tool calls must not inherit reasoning that
-            # argued for the old calls (prefix rule, mirrors restore).
+            # argued for the old calls (prefix rule, mirrors restore). The
+            # identity is the COMPLETE argument set: the lossy loop key
+            # (command / path only) let a write to the same path with new
+            # content pass, and the substitution then served the old body.
             substitution_open = False
             canon_messages.append(message)
             continue
@@ -12274,12 +14785,22 @@ def _substitute_committed_reasoning_messages(
             substitution_open = False
             canon_messages.append(message)
             continue
-        if not interior:
+        fields: dict[str, Any] = {}
+        if interior:
+            fields[_COMMITTED_REASONING_FIELD] = interior
+        committed_body = getattr(committed_turns[ordinal], "body", "")
+        if tool_markup and committed_body and committed_body.strip():
+            # The gate has just proven this turn's calls ARE the committed
+            # calls, so its content is re-rendered from the committed bytes
+            # rather than from the parsed tool_calls: parameter values do
+            # not survive parse -> client -> re-render byte-exactly, and a
+            # one-token seam anywhere in the turn refuses the O(1)
+            # generation-final snapshot (2026-09-03 write-turn receipt).
+            fields[_COMMITTED_TURN_BODY_FIELD] = committed_body
+        if not fields:
             canon_messages.append(message)
             continue
-        canon_messages.append(
-            _copy_chat_message(message, **{_COMMITTED_REASONING_FIELD: interior})
-        )
+        canon_messages.append(_copy_chat_message(message, **fields))
         substituted += 1
     return canon_messages, substituted
 
@@ -12315,13 +14836,17 @@ def _scrub_inbound_committed_reasoning(message: ChatMessage) -> ChatMessage:
     """Drop a client-supplied canonicalization field so only server-built
     substitutions ever reach the template (deterministic vs today, where the
     preserve mode drops client reasoning fields entirely)."""
-    if _message_extra(message, _COMMITTED_REASONING_FIELD) is None:
+    if (
+        _message_extra(message, _COMMITTED_REASONING_FIELD) is None
+        and _message_extra(message, _COMMITTED_TURN_BODY_FIELD) is None
+    ):
         return message
     try:
         data = message.model_dump()
     except AttributeError:
         data = message.dict()
     data.pop(_COMMITTED_REASONING_FIELD, None)
+    data.pop(_COMMITTED_TURN_BODY_FIELD, None)
     return ChatMessage(**data)
 
 
@@ -12343,6 +14868,7 @@ def _maybe_canonicalize_committed_reasoning(
     transcript_stats: Any | None = None,
     strip_tool_call_preamble_text: bool = False,
     session_id: str | None = None,
+    prompt_view: Callable[[Sequence[int]], list[int] | None] | None = None,
 ) -> tuple[list[ChatMessage], list[int]] | None:
     """Session-owned committed-think canonicalization (2.8 headline, defect B).
 
@@ -12360,14 +14886,38 @@ def _maybe_canonicalize_committed_reasoning(
     client-rewritten turn (and everything after it) is never mixed with stale
     reasoning. ``session_id`` accepts the endpoint's already-resolved id so
     resolution (and its prefix-scan side effects) runs once per request.
+
+    ``prompt_view`` (image requests, see ``_image_prompt_view``) maps TEXT ids
+    to the content-keyed view an image session commits: every encode here is
+    compared with the committed stream in that view, and the ids returned are
+    in it (``_vision_gate_canonicalization`` decides what is served).
     """
+    def _declined(reason: str, **extra: Any) -> None:
+        # Every early exit leaves a receipt: a warm turn that re-prefilled
+        # its whole assistant turn is only diagnosable if the gate says WHY
+        # it stood aside (2026-09-03: three OpenCode turns carried no
+        # canonicalization record at all and the cause had to be inferred).
+        record = {"applied": False, "declined": reason, **extra}
+        if template_observability is not None:
+            template_observability["committed_reasoning_canonicalization"] = record
+        if request_observability is not None:
+            request_observability["committed_reasoning_canonicalization"] = record
+
     if not _committed_reasoning_canonicalization_enabled():
         return None
+    # With thinking off there is no reasoning to put back, but the model's
+    # own token seams still exist (a length-cut turn, a non-canonical BPE
+    # split inside a code line), so the token splice must still run; only
+    # the reasoning substitution stands aside.
+    splice_only_reason: str | None = None
     if not thinking_enabled:
-        return None
-    if getattr(state.args, "strip_assistant_reasoning_history", False):
-        return None
-    if _reasoning_history_scoped_active(state):
+        splice_only_reason = "thinking_disabled"
+    elif getattr(state.args, "strip_assistant_reasoning_history", False):
+        splice_only_reason = "reasoning_history_stripped"
+    elif _reasoning_history_scoped_active(state):
+        splice_only_reason = "reasoning_history_scoped"
+    if splice_only_reason is not None and not _committed_token_splice_enabled():
+        _declined(splice_only_reason)
         return None
     # Prologue scrub (audit F11 P2): a client-planted committed-reasoning
     # field must never survive into any later encode, including when this
@@ -12376,7 +14926,7 @@ def _maybe_canonicalize_committed_reasoning(
     messages = [_scrub_inbound_committed_reasoning(message) for message in messages]
     sessions = getattr(state, "sessions", None)
     if sessions is None:
-        return None
+        return None  # inert: nothing to canonicalize against, no receipt
     try:
         if session_id is None:
             session_id, _source = sessions.resolve_session_id(
@@ -12390,12 +14940,22 @@ def _maybe_canonicalize_committed_reasoning(
         session = sessions.peek(session_id)
     except Exception:
         return None
+    if session is None:
+        return None  # inert (first turn / anonymous): no receipt by contract
     committed = tuple(getattr(session, "committed_token_ids", ()) or ())
     if not committed:
+        _declined("no_committed_stream", session_id=session_id)
         return None
-    cp_raw = _common_prefix_len(prompt_ids, committed)
-    if cp_raw >= min(len(committed), len(prompt_ids)):
-        return None  # already extends (or is contained in) the committed stream
+    # A text request compares its own ids; an image request the view.
+    compare_ids = prompt_ids if prompt_view is None else prompt_view(prompt_ids)
+    if compare_ids is None:
+        _declined("image_keying_failed", session_id=session_id)
+        return None
+    cp_raw = _common_prefix_len(compare_ids, committed)
+    if cp_raw >= min(len(committed), len(compare_ids)):
+        # already extends (or is contained in) the committed stream: the
+        # healthy no-op, silent by contract (byte-identical resend test)
+        return None
 
     outcome: dict[str, Any] = {
         "applied": False,
@@ -12406,6 +14966,15 @@ def _maybe_canonicalize_committed_reasoning(
     def _record(target: dict[str, Any] | None) -> None:
         if target is not None:
             target["committed_reasoning_canonicalization"] = outcome
+
+    if splice_only_reason is not None:
+        outcome["declined"] = splice_only_reason
+        spliced = _splice_prompt_onto_committed(
+            state, messages, compare_ids, committed, cp_raw, outcome
+        )
+        _record(template_observability)
+        _record(request_observability)
+        return spliced
 
     dropped_assistant_turns = _transcript_dropped_assistant_turns(transcript_stats)
     if dropped_assistant_turns > 0:
@@ -12421,12 +14990,23 @@ def _maybe_canonicalize_committed_reasoning(
         _record(request_observability)
         return None
     try:
-        committed_text = state.runtime.tokenizer.decode(list(committed))
+        committed_text = state.runtime.tokenizer.decode(
+            _decodable_ids(state, committed)
+        )
     except Exception:
         return None
-    committed_turns = _committed_assistant_turns(committed_text)
+    committed_turns = _committed_assistant_turns(
+        committed_text,
+        gemma4=_reasoning_parser_for_state(state) == "gemma4",
+    )
     if not any(interior for interior, _gate, _markup in committed_turns):
-        return None
+        spliced = _splice_prompt_onto_committed(
+            state, messages, compare_ids, committed, cp_raw, outcome
+        )
+        if spliced is not None:
+            _record(template_observability)
+            _record(request_observability)
+        return spliced
 
     canon_messages, substituted = _substitute_committed_reasoning_messages(
         messages,
@@ -12436,9 +15016,12 @@ def _maybe_canonicalize_committed_reasoning(
     outcome["turns_substituted"] = int(substituted)
 
     if substituted == 0:
+        spliced = _splice_prompt_onto_committed(
+            state, messages, compare_ids, committed, cp_raw, outcome
+        )
         _record(template_observability)
         _record(request_observability)
-        return None
+        return spliced
     canon_observability: dict[str, Any] = {}
     canon_ids = _encode_messages(
         state.runtime.tokenizer,
@@ -12454,28 +15037,124 @@ def _maybe_canonicalize_committed_reasoning(
         template_observability=canon_observability,
         allow_committed_reasoning=True,
     )
+    if prompt_view is not None:
+        # The substituted encode, in the view the session's stream is held in.
+        canon_ids = prompt_view(canon_ids)
+        if canon_ids is None:
+            # It no longer expands to this request's images (a substituted
+            # body carried an image placeholder): only the splice may serve.
+            outcome["refused_reason"] = "canonical_encode_changed_the_images"
+            spliced = _splice_prompt_onto_committed(
+                state, messages, compare_ids, committed, cp_raw, outcome
+            )
+            _record(template_observability)
+            _record(request_observability)
+            return spliced
     cp_canon = _common_prefix_len(canon_ids, committed)
     outcome["cp_canon"] = int(cp_canon)
     if cp_canon <= cp_raw:
+        # A tie here is not yet "the canonical encode is no better". When the
+        # client echoes the reasoning (OpenCode, Hermes, Pi) the raw and the
+        # canonical prompt share every byte up to the turn's body, so a seam
+        # of the model's own making inside the reasoning (or right after
+        # '</think>') stops BOTH at the same token. Judged before the splice,
+        # the substitution was dropped and the raw prompt served: on OpenCode,
+        # whose echoed turn never carries the text before a tool call, the
+        # whole body of that turn was then re-prefilled without the text the
+        # model had written. Give both the same splice and keep the canonical
+        # one only when it reaches strictly further into the committed stream.
+        canon_reach = _committed_splice_reach(state, canon_ids, committed)
+        raw_reach = _committed_splice_reach(state, compare_ids, committed)
+        raw_best = max(int(cp_raw), raw_reach[1] if raw_reach is not None else 0)
+        if canon_reach is not None and canon_reach[1] > raw_best:
+            spliced_ids, cp_after, receipt = canon_reach
+            outcome["applied"] = True
+            outcome["token_splice"] = receipt
+            outcome["cp_spliced"] = int(cp_after)
+            outcome["canonical_won_after_splice"] = True
+            template_observability.clear()
+            template_observability.update(canon_observability)
+            _record(template_observability)
+            _record(request_observability)
+            return canon_messages, spliced_ids
+        spliced = _splice_prompt_onto_committed(
+            state, messages, compare_ids, committed, cp_raw, outcome
+        )
         _record(template_observability)
         _record(request_observability)
-        return None
+        return spliced
     outcome["applied"] = True
     template_observability.clear()
     template_observability.update(canon_observability)
+    # The substituted encode can still carry a non-canonical spot of the
+    # model's own making inside the bytes it just put back; splice past it.
+    spliced = _splice_prompt_onto_committed(
+        state, canon_messages, canon_ids, committed, cp_canon, outcome
+    )
     _record(template_observability)
     _record(request_observability)
+    if spliced is not None:
+        return spliced
     return canon_messages, canon_ids
 
 
-def _qwen_plain_assistant_content_boundaries(rendered: str) -> list[int]:
-    """Find Qwen no-thinking plain-text assistant generation boundaries.
+def _committed_splice_reach(
+    state: ServerState,
+    prompt_ids: Sequence[int],
+    committed: Sequence[int],
+) -> tuple[list[int], int, dict[str, Any]] | None:
+    """(spliced ids, common prefix with the committed stream, receipt) for a
+    prompt the splice changed; None when it is off or found nothing."""
+    if not _committed_token_splice_enabled():
+        return None
+    spliced_ids, receipt = _splice_committed_token_ids(
+        prompt_ids, committed, state.runtime.tokenizer
+    )
+    if not receipt.get("spans"):
+        return None
+    return spliced_ids, int(receipt.get("cp_after") or 0), receipt
+
+
+def _splice_prompt_onto_committed(
+    state: ServerState,
+    messages: list[ChatMessage],
+    prompt_ids: Sequence[int],
+    committed: Sequence[int],
+    cp_before: int,
+    outcome: dict[str, Any],
+) -> tuple[list[ChatMessage], list[int]] | None:
+    """Serve the committed ids for text-identical spans (see
+    ``_splice_committed_token_ids``); None when nothing improved."""
+    if not _committed_token_splice_enabled():
+        return None
+    spliced_ids, receipt = _splice_committed_token_ids(
+        prompt_ids, committed, state.runtime.tokenizer
+    )
+    if not receipt.get("spans"):
+        return None
+    cp_after = int(receipt.get("cp_after") or 0)
+    outcome["token_splice"] = receipt
+    if cp_after <= int(cp_before):
+        return None
+    outcome["applied"] = True
+    outcome["cp_spliced"] = cp_after
+    return list(messages), spliced_ids
+
+
+def _committed_token_splice_enabled() -> bool:
+    raw = str(os.environ.get("MTPLX_COMMITTED_TOKEN_SPLICE", "1")).strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def _qwen_closed_think_generation_boundaries(rendered: str) -> list[int]:
+    """Where a NO-THINKING assistant generation began: after the closed
+    empty think scaffold.
 
     In no-thinking mode the request prompt already contains the closed empty
-    thought block. Plain assistant text starts after that whole scaffold. If a
-    postcommit snapshot splits after ``<think>\n`` instead, the newline pair is
-    tokenized differently from the next request and SessionBank misses even
-    though the rendered transcript is identical.
+    thought block, and the assistant's text or tool call starts after that
+    whole scaffold. A cut after ``<think>\n`` instead tokenizes the newline
+    pair differently from the prompt the model generated from, and
+    SessionBank misses even though the rendered transcript is identical.
     """
 
     boundaries: list[int] = []
@@ -12487,12 +15166,7 @@ def _qwen_plain_assistant_content_boundaries(rendered: str) -> list[int]:
         if marker_at < 0:
             break
         boundary = marker_at + marker_len
-        block_end = rendered.find(_QWEN_IM_END, boundary)
-        search_end = block_end if block_end >= 0 else len(rendered)
-        if (
-            0 < boundary < len(rendered)
-            and rendered.find("<tool_call>", boundary, search_end) < 0
-        ):
+        if 0 < boundary < len(rendered):
             boundaries.append(boundary)
         search_from = boundary
     return boundaries
@@ -12514,25 +15188,444 @@ def _encode_rendered_chat_text_segmented(
     boundaries: list[int],
     *,
     token_counts_at: dict[int, int] | None = None,
+    template_observability: dict[str, Any] | None = None,
 ) -> list[int]:
     if not boundaries:
         return _encode_rendered_chat_text(tokenizer, rendered)
-    token_ids: list[int] = []
-    start = 0
-    for boundary in sorted(set(int(boundary) for boundary in boundaries)):
-        if boundary <= start or boundary >= len(rendered):
-            continue
-        token_ids.extend(
-            _encode_rendered_chat_text(tokenizer, rendered[start:boundary])
+    with _chat_encode_snapshot(tokenizer) as snapshot:
+        encode_segment = _chat_segment_encoder(
+            tokenizer, template_observability, snapshot
         )
-        start = boundary
-        if token_counts_at is not None and boundary in token_counts_at:
-            # Cumulative token count at this char boundary — token-exact
-            # because the segment split IS the encode split.
-            token_counts_at[boundary] = len(token_ids)
-    if start < len(rendered):
-        token_ids.extend(_encode_rendered_chat_text(tokenizer, rendered[start:]))
+        token_ids: list[int] = []
+        start = 0
+        for boundary in sorted(set(int(boundary) for boundary in boundaries)):
+            if boundary <= start or boundary >= len(rendered):
+                continue
+            token_ids.extend(encode_segment(rendered[start:boundary]))
+            start = boundary
+            if token_counts_at is not None and boundary in token_counts_at:
+                # Cumulative token count at this char boundary — token-exact
+                # because the segment split IS the encode split.
+                token_counts_at[boundary] = len(token_ids)
+        if start < len(rendered):
+            token_ids.extend(encode_segment(rendered[start:]))
     return token_ids
+
+
+class _ChatEncodeSnapshot:
+    """One request's view of a tokenizer's encoding configuration.
+
+    The encoding fingerprint (_chat_tokenizer_encoding_fingerprint) is
+    taken once, the first time a cache key or the turn-cut proof needs it,
+    and once more at the end, before anything the request encoded is
+    stored. Segment ids wait in ``pending`` until then and are stored only
+    when the two fingerprints agree, so ids are never filed under a
+    configuration other than the one that produced them. That is two
+    fingerprints per request whatever the number of segments. The
+    fingerprint reads every added token, so taking it after each miss made
+    a cold 128-segment encode with 16,384 added tokens take 1.1 s (3 ms
+    before the fingerprint existed); taken twice it takes 10 ms.
+    """
+
+    def __init__(self, tokenizer: Any) -> None:
+        self.tokenizer = tokenizer
+        self.pending: dict[str, list[int]] = {}
+        self._fingerprint: str | None = None
+        self._confirmed = False
+        self._unchanged = True
+
+    @property
+    def fingerprint(self) -> str:
+        if self._fingerprint is None:
+            self._fingerprint = _chat_tokenizer_encoding_fingerprint(self.tokenizer)
+        return self._fingerprint
+
+    def remember(self, key: str, ids: list[int]) -> None:
+        self.pending[key] = ids
+        self._confirmed = False
+
+    def recall(self, key: str) -> list[int] | None:
+        ids = self.pending.get(key)
+        return None if ids is None else list(ids)
+
+    def confirm(self, *, force: bool = False) -> bool:
+        """Take the fingerprint again and store the pending segment ids when
+        it has not changed; True when it has not. Without ``force`` it only
+        runs when something is pending."""
+        if self._fingerprint is None or not (self.pending or force):
+            return True
+        if not self._confirmed:
+            self._unchanged = (
+                _chat_tokenizer_encoding_fingerprint(self.tokenizer)
+                == self._fingerprint
+            )
+            self._confirmed = True
+        if self._unchanged:
+            for key, ids in self.pending.items():
+                GLOBAL_CHAT_SEGMENT_MEMO.put(key, ids)
+        self.pending.clear()
+        return self._unchanged
+
+
+_CHAT_ENCODE_SNAPSHOT: "contextvars.ContextVar[_ChatEncodeSnapshot | None]" = (
+    contextvars.ContextVar("mtplx_chat_encode_snapshot", default=None)
+)
+
+
+@contextmanager
+def _chat_encode_snapshot(tokenizer: Any):
+    """The snapshot of the encode in progress with ``tokenizer``: the one a
+    caller already opened (_encode_messages opens one per request), or a new
+    one that is confirmed when this block ends without an error."""
+    current = _CHAT_ENCODE_SNAPSHOT.get()
+    if current is not None and current.tokenizer is tokenizer:
+        yield current
+        return
+    snapshot = _ChatEncodeSnapshot(tokenizer)
+    token = _CHAT_ENCODE_SNAPSHOT.set(snapshot)
+    try:
+        yield snapshot
+    finally:
+        _CHAT_ENCODE_SNAPSHOT.reset(token)
+    snapshot.confirm()
+
+
+def _chat_segment_encoder(
+    tokenizer: Any,
+    template_observability: dict[str, Any] | None,
+    snapshot: _ChatEncodeSnapshot,
+) -> Callable[[str], list[int]]:
+    """Encoder for one segment of a segmented chat encode.
+
+    The segmented encode is by definition the concatenation of independent
+    per-segment encodes, so a segment's ids depend only on the tokenizer and
+    the segment's exact text: memoizing them is exact by construction. Agent
+    transcripts resend every earlier segment each turn, so only the new ones
+    are tokenized. Counts land in template_observability["chat_segment_memo"].
+
+    The key is the tokenizer key, which carries the snapshot's encoding
+    fingerprint (added tokens with their flags, the special-token split
+    policy). A miss's ids go to the snapshot, which stores them when the
+    request's encode ends and the fingerprint still matches; a segment that
+    repeats within the request reuses them before that.
+    """
+    tokenizer_key = (
+        _chat_encode_tokenizer_key(
+            tokenizer, encoding_fingerprint=snapshot.fingerprint
+        )
+        if GLOBAL_CHAT_SEGMENT_MEMO.enabled()
+        else None
+    )
+    if tokenizer_key is None:
+        return lambda text: _encode_rendered_chat_text(tokenizer, text)
+    counts = {"hits": 0, "misses": 0, "reused_tokens": 0}
+    if template_observability is not None:
+        template_observability["chat_segment_memo"] = counts
+
+    def encode_segment(text: str) -> list[int]:
+        key = ChatSegmentEncodeMemo.make_key(tokenizer_key=tokenizer_key, text=text)
+        ids = GLOBAL_CHAT_SEGMENT_MEMO.get(key)
+        if ids is None:
+            ids = snapshot.recall(key)
+        if ids is not None:
+            counts["hits"] += 1
+            counts["reused_tokens"] += len(ids)
+            return ids
+        counts["misses"] += 1
+        ids = _encode_rendered_chat_text(tokenizer, text)
+        snapshot.remember(key, ids)
+        return ids
+
+    return encode_segment
+
+
+_CHAT_TURN_OPEN = "<|im_start|>"
+
+
+def _encode_rendered_chat_turns(
+    tokenizer: Any,
+    rendered: str,
+    template_observability: dict[str, Any] | None,
+) -> list[int]:
+    """Encode a render without generation seams turn by turn.
+
+    Scoped reasoning history renders plain chat without seams, so the whole
+    transcript was tokenized in one call every request and the segment memo
+    never applied. Cutting before each ``<|im_start|>`` gives the single-call
+    ids when the marker is an atomic added token that no other added token
+    runs into and special tokens are not encoded as text: it is then split
+    out before normalization and pre-tokenization, so no merge crosses it.
+    That is proven on the tokenizer itself before any cut is made (see
+    _chat_turn_segments_proven); without the proof the render is encoded in
+    one call.
+    """
+    if not _chat_turn_segments_allowed():
+        return _encode_rendered_chat_text(tokenizer, rendered)
+    with _chat_encode_snapshot(tokenizer) as snapshot:
+        if not _chat_turn_segments_proven(tokenizer, snapshot.fingerprint)[0]:
+            return _encode_rendered_chat_text(tokenizer, rendered)
+        return _encode_rendered_chat_text_segmented(
+            tokenizer,
+            rendered,
+            _chat_turn_boundaries(rendered),
+            template_observability=template_observability,
+        )
+
+
+def _chat_turn_boundaries(rendered: str) -> list[int]:
+    boundaries: list[int] = []
+    at = rendered.find(_CHAT_TURN_OPEN, 1)
+    while at > 0:
+        boundaries.append(at)
+        at = rendered.find(_CHAT_TURN_OPEN, at + 1)
+    return boundaries
+
+
+def _chat_turn_segments_allowed() -> bool:
+    """Env MTPLX_CHAT_TURN_SEGMENTS=off disables; only useful with the memo."""
+    if not _env_bool_setting("MTPLX_CHAT_TURN_SEGMENTS", default=True):
+        return False
+    return GLOBAL_CHAT_SEGMENT_MEMO.enabled()
+
+
+_CHAT_TURN_SEGMENT_PROOFS: "weakref.WeakKeyDictionary[Any, tuple[str, bool, str]]" = (
+    weakref.WeakKeyDictionary()
+)
+_CHAT_TURN_SEGMENT_PROOFS_LOCK = threading.Lock()
+
+# Renders on which cutting before every <|im_start|> must give the
+# single-call ids: the ChatML shape of a real agent turn, the marker glued to
+# words, to itself and to the other markers, and scripts, emoji sequences,
+# line ends and invisible characters on both sides of a cut. The second one
+# splits differently when a tokenizer also has the added token
+# "abc<|im_start|>".
+_CHAT_TURN_SEGMENT_PROBES = (
+    "<|im_start|>system\nYou are a coding agent.<|im_end|>\n"
+    "<|im_start|>user\nFix it.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    "Read it first.\n</think>\n\n<tool_call>\n<function=read>\n"
+    "<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+    "<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n"
+    "<|im_start|>assistant\n",
+    "<|im_start|>hiabc<|im_start|>hi",
+    "hi<|im_start|><|im_start|>hi<|im_start|>",
+    "<|im_end|><|im_start|>user<|im_end|>\n\n<|im_start|>\n",
+    "a <|im_start|> b\t<|im_start|>\tc  <|im_start|>  ",
+    "partial <|im_sta<|im_start|>rt|> <|<|im_start|>|> <|im_start|<|im_start|>",
+    "日本語<|im_start|>中文句子、テキスト<|im_start|>한국어",
+    "😀👍🏽<|im_start|>👨\u200d👩\u200d👧🇳🇱<|im_start|>🚀",
+    "line\r\n<|im_start|>\r\nline\r<|im_start|>\n",
+    "\ufeffbom<|im_start|>\ufeffbom",
+    "zero\u200b<|im_start|>\u200dwidth\u2060<|im_start|>\u00a0nbsp",
+    "e\u0301<|im_start|>\u0301a\u0308<|im_start|>\u0640",
+)
+
+
+def _chat_turn_segments_proven(
+    tokenizer: Any, fingerprint: str | None = None
+) -> tuple[bool, str]:
+    """Whether cutting before every ``<|im_start|>`` is proven to give the
+    single-call ids on this tokenizer, and why.
+
+    The marker's own metadata admits wrong cuts: a tokenizer that encodes
+    special tokens as plain text (``split_special_tokens``), an added token
+    that runs into the marker (``abc<|im_start|>`` matches across the
+    cut), and one that starts with it and strips whitespace on its left
+    (``<|im_start|>developer`` with lstrip). _prove_chat_turn_segments
+    states the conditions that rule those out, then runs the probes.
+
+    Proven on first use per tokenizer object and encoding configuration
+    (the fingerprint the encode caches use; callers pass the one their
+    request's snapshot took), so a tokenizer changed in place is proven
+    again. Each decision is logged once.
+    """
+    if fingerprint is None:
+        fingerprint = _chat_tokenizer_encoding_fingerprint(tokenizer)
+    with _CHAT_TURN_SEGMENT_PROOFS_LOCK:
+        try:
+            cached = _CHAT_TURN_SEGMENT_PROOFS.get(tokenizer)
+        except TypeError:
+            # Not weak-referenceable: the encode caches skip it too, so a
+            # cut would buy nothing.
+            return False, "the tokenizer cannot be weakly referenced"
+        if cached is not None and cached[0] == fingerprint:
+            return cached[1], cached[2]
+        enabled, reason = _prove_chat_turn_segments(tokenizer)
+        _CHAT_TURN_SEGMENT_PROOFS[tokenizer] = (fingerprint, enabled, reason)
+    _safe_stdout_print(
+        "[mtplx] chat turn segmentation "
+        + json.dumps(
+            {
+                "enabled": enabled,
+                "reason": reason,
+                "tokenizer": type(tokenizer).__name__,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return enabled, reason
+
+
+def _prove_chat_turn_segments(tokenizer: Any) -> tuple[bool, str]:
+    """Structural conditions that make the cut exact, then the probes.
+
+    A fast tokenizer splits added tokens out of the raw text first, leftmost
+    and longest match first, with each match's lstrip, rstrip and
+    single_word applied; normalization, pre-tokenization and the model then
+    see the pieces between them one at a time. So cutting right before
+    every ``<|im_start|>`` gives the single-call ids when:
+
+    1. the marker is a special added token matched as written (not
+       normalized, no lstrip, rstrip or single_word);
+    2. special tokens are not encoded as plain text on any layer;
+    3. no other added token contains the marker, at any position, or runs
+       into it (a proper suffix of it is a prefix of the marker). Such a
+       token can match across the cut, or match at the cut and, with
+       lstrip, take whitespace the cut leaves in the previous segment:
+       ``<|im_start|>developer`` with lstrip turns "hi <|im_start|>developer"
+       into [hi, developer] in one call and [hi, " ", developer] when cut.
+
+    Tokens that only start inside the marker or are part of it cannot move
+    a boundary: the marker starts earlier or is longer, so it wins. The
+    probe renders stay as a second check on what the added-token pass does
+    not cover (a pre-tokenizer or a slow tokenizer that treats the start of
+    each encode call specially).
+    """
+    if not _chat_turn_open_is_atomic(tokenizer):
+        return False, (
+            f"{_CHAT_TURN_OPEN} is not a special added token matched as "
+            "written (normalized, lstrip, rstrip and single_word all off)"
+        )
+    if _chat_tokenizer_splits_special_tokens(tokenizer):
+        return False, "special tokens are encoded as plain text (split_special_tokens)"
+    for content in _chat_added_token_contents(tokenizer):
+        if _chat_turn_open_conflicts(content):
+            return False, (
+                f"added token {content[:80]!r} contains {_CHAT_TURN_OPEN} or "
+                "runs into it"
+            )
+    probes = _chat_turn_segment_probes(tokenizer)
+    failure = _chat_turn_probe_failure(tokenizer, probes)
+    if failure is not None:
+        return False, failure
+    return True, (
+        f"structure holds and all {len(probes)} probe renders give the "
+        "single-call ids when cut"
+    )
+
+
+def _chat_turn_probe_failure(
+    tokenizer: Any, probes: list[str] | None = None
+) -> str | None:
+    """The first probe render whose cut ids differ from its single-call ids
+    (or that cannot be encoded), described; None when they all match."""
+    if probes is None:
+        probes = _chat_turn_segment_probes(tokenizer)
+    for index, probe in enumerate(probes):
+        try:
+            single_call = _encode_rendered_chat_text(tokenizer, probe)
+            cut: list[int] = []
+            start = 0
+            for boundary in [*_chat_turn_boundaries(probe), len(probe)]:
+                cut.extend(_encode_rendered_chat_text(tokenizer, probe[start:boundary]))
+                start = boundary
+        except Exception as exc:  # noqa: BLE001 - reported as the decision
+            return f"probe {index} could not be encoded: {exc!r}"
+        if cut != single_call:
+            return (
+                f"probe {index} {probe[:80]!r} gives other ids when cut before "
+                f"{_CHAT_TURN_OPEN}"
+            )
+    return None
+
+
+def _chat_added_token_contents(tokenizer: Any) -> list[str]:
+    try:
+        return [
+            str(getattr(token, "content", token))
+            for token in tokenizer.added_tokens_decoder.values()
+        ]
+    except (AttributeError, TypeError):
+        return []
+
+
+def _chat_turn_segment_probes(tokenizer: Any) -> list[str]:
+    """The fixed probes plus, for every other added token that shares text
+    with the marker (contains it, runs into it, starts inside it or is part
+    of it), that token between two turns: glued to words, and with a space,
+    newline or tab before it, after it, or both."""
+    probes = list(_CHAT_TURN_SEGMENT_PROBES)
+    for content in _chat_added_token_contents(tokenizer):
+        for piece in _chat_turn_open_overlaps(content):
+            for left in ("", " ", "\n", "\t"):
+                for right in ("", " ", "\n"):
+                    probes.append(
+                        f"{_CHAT_TURN_OPEN}hi{left}{piece}{right}hi{_CHAT_TURN_OPEN}"
+                    )
+    return probes
+
+
+def _chat_turn_open_conflicts(content: str) -> bool:
+    """True for an added token other than the marker that contains the
+    marker at any position or runs into it."""
+    if content == _CHAT_TURN_OPEN:
+        return False
+    if _CHAT_TURN_OPEN in content:
+        return True
+    start = content.find(_CHAT_TURN_OPEN[0], 1)
+    while start > 0:
+        if _CHAT_TURN_OPEN.startswith(content[start:]):
+            return True
+        start = content.find(_CHAT_TURN_OPEN[0], start + 1)
+    return False
+
+
+def _chat_turn_open_overlaps(content: str) -> list[str]:
+    """Texts that put the added token ``content`` against a marker, for the
+    probe renders: the token itself when it contains the marker or is part
+    of it, the token with the marker completed where it runs into it or
+    starts inside it. Empty when the token shares no text with the marker."""
+    marker = _CHAT_TURN_OPEN
+    if not content or content == marker:
+        return []
+    pieces: list[str] = []
+
+    def add(piece: str) -> None:
+        if piece not in pieces:
+            pieces.append(piece)
+
+    if marker in content or content in marker:
+        add(content)
+    for start in range(1, len(content)):
+        if marker.startswith(content[start:]):
+            add(content[:start] + marker)
+    for size in range(1, min(len(content), len(marker))):
+        if marker.endswith(content[:size]):
+            add(marker + content[size:])
+    return pieces
+
+
+def _chat_turn_open_is_atomic(tokenizer: Any) -> bool:
+    """True when ``<|im_start|>`` is a special added token the tokenizer
+    never normalizes or strips around, so encoding stops and restarts at it.
+
+    It must also match anywhere, not only as a whole word: a ``single_word``
+    marker glued to a word (``abc<|im_start|>`` in a message) stays plain
+    text in the single-call encode, but the cut before it would make it the
+    start of a segment, where it does match.
+    """
+    try:
+        added = tokenizer.added_tokens_decoder.values()
+    except AttributeError:
+        return False
+    return any(
+        getattr(token, "content", None) == _CHAT_TURN_OPEN
+        and getattr(token, "special", False) is True
+        and getattr(token, "normalized", True) is False
+        and getattr(token, "lstrip", True) is False
+        and getattr(token, "rstrip", True) is False
+        and getattr(token, "single_word", True) is False
+        for token in added
+    )
 
 
 def _encode_generation_compatible_tool_history(
@@ -12562,7 +15655,9 @@ def _encode_generation_compatible_tool_history(
     )
     if not rendered:
         return None
-    boundaries = _qwen_assistant_generation_boundaries(rendered)
+    boundaries = _assistant_generation_boundaries(
+        rendered, enable_thinking=enable_thinking
+    )
     if not boundaries:
         return None
     # The registry-backed detector self-guards on tail position, so it runs
@@ -12571,7 +15666,12 @@ def _encode_generation_compatible_tool_history(
     # the tool-continuation nudge (audit F11 #5).
     hint_boundary = _trailing_tool_hint_char_boundary(rendered)
     if hint_boundary is None:
-        return _encode_rendered_chat_text_segmented(tokenizer, rendered, boundaries)
+        return _encode_rendered_chat_text_segmented(
+            tokenizer,
+            rendered,
+            boundaries,
+            template_observability=template_observability,
+        )
     # Report where the transient trailing tool-continuation hint's user turn
     # begins, in TOKENS. Splitting the segmented encode at the turn's
     # <|im_start|> (a special token, so the split is merge-safe like every
@@ -12586,6 +15686,7 @@ def _encode_generation_compatible_tool_history(
         rendered,
         [*boundaries, hint_boundary],
         token_counts_at=token_counts,
+        template_observability=template_observability,
     )
     stable_prefix_len = int(token_counts.get(hint_boundary, -1))
     if template_observability is not None and 0 < stable_prefix_len < len(token_ids):
@@ -12631,6 +15732,7 @@ def _encode_with_stable_hint_boundary(
         rendered,
         [boundary],
         token_counts_at=token_counts,
+        template_observability=template_observability,
     )
     stable_prefix_len = int(token_counts.get(boundary, -1))
     if 0 < stable_prefix_len < len(token_ids):
@@ -12651,6 +15753,9 @@ def _transient_trailing_user_sentinel_texts() -> tuple[str, ...]:
         _mtplx_tool_result_continuation_hint_text(),
         _mtplx_read_only_force_answer_contract_text(),
         _mtplx_pi_convergence_contract_text(),
+        _mtplx_forced_tool_choice_text(),
+        _mtplx_no_tool_contract_text(),
+        _mtplx_post_tool_answer_contract_text(),
     )
 
 
@@ -12698,15 +15803,22 @@ _CHAT_ENCODE_TOKENIZER_IDS: "weakref.WeakKeyDictionary[Any, str]" = (
 _CHAT_ENCODE_TOKENIZER_IDS_LOCK = threading.Lock()
 
 
-def _chat_encode_tokenizer_key(tokenizer: Any) -> str | None:
+def _chat_encode_tokenizer_key(
+    tokenizer: Any, *, encoding_fingerprint: str | None = None
+) -> str | None:
     """Identity component of the encode-cache key.
 
-    Two parts, both required for correctness:
+    Three parts, all required for correctness:
     - a per-INSTANCE uuid (weakref registry): two tokenizers with identical
       templates but different vocabs must never share entries;
     - the current template hash, computed EVERY call: template swaps on a
       live tokenizer (chat_template_profile application) must change the key
-      immediately — no memoized value to go stale.
+      immediately — no memoized value to go stale;
+    - the encoding fingerprint, computed EVERY call: re-adding a token with
+      other flags changes how text splits while the vocab size and the
+      added-token count stay the same, so the key of both encode caches
+      (whole request and per segment) must follow the flags themselves.
+      Callers inside a request pass the fingerprint its snapshot took.
     Returns None (→ caller skips caching) for non-weakref-able tokenizers.
     """
     try:
@@ -12721,7 +15833,104 @@ def _chat_encode_tokenizer_key(tokenizer: Any) -> str | None:
     tmpl_sha = hashlib.sha256(
         str(template).encode("utf-8", errors="surrogatepass")
     ).hexdigest()[:16]
-    return f"{type(tokenizer).__name__}:{uid}:{tmpl_sha}"
+    encoding = (
+        encoding_fingerprint
+        if encoding_fingerprint is not None
+        else _chat_tokenizer_encoding_fingerprint(tokenizer)
+    )
+    return f"{type(tokenizer).__name__}:{uid}:{tmpl_sha}:{encoding}"
+
+
+def _chat_tokenizer_layers(tokenizer: Any) -> list[Any]:
+    """The tokenizer and the ones it wraps: mlx-lm's TokenizerWrapper keeps
+    the HF tokenizer in ``_tokenizer``, a fast HF tokenizer keeps the Rust
+    tokenizer there. Each layer can carry its own encode policy."""
+    layers = [tokenizer]
+    for _ in range(3):
+        inner = getattr(layers[-1], "_tokenizer", None)
+        if inner is None or any(inner is layer for layer in layers):
+            break
+        layers.append(inner)
+    return layers
+
+
+def _chat_rust_tokenizer(tokenizer: Any) -> Any | None:
+    """The Rust ``tokenizers.Tokenizer`` behind the tokenizer, if any."""
+    try:
+        from tokenizers import Tokenizer as RustTokenizer
+    except ImportError:
+        return None
+    for layer in _chat_tokenizer_layers(tokenizer):
+        if isinstance(layer, RustTokenizer):
+            return layer
+    return None
+
+
+def _chat_tokenizer_splits_special_tokens(tokenizer: Any) -> bool:
+    """True when encode treats special added tokens as plain text:
+    transformers' ``split_special_tokens`` or the Rust tokenizer's
+    ``encode_special_tokens``, on any layer."""
+    return any(
+        getattr(layer, "split_special_tokens", False) is True
+        or getattr(layer, "encode_special_tokens", False) is True
+        for layer in _chat_tokenizer_layers(tokenizer)
+    )
+
+
+def _chat_tokenizer_encoding_fingerprint(tokenizer: Any) -> str:
+    """Hash of the encoding state a live tokenizer can change in place: the
+    base vocab size, every added token with its content, id and matching
+    flags (single_word, lstrip, rstrip, normalized, special), and the
+    special-token split policy of every layer on its own. transformers
+    copies its ``split_special_tokens`` to the Rust ``encode_special_tokens``
+    only when it next encodes, so right after a change the two disagree,
+    and an OR of them would keep the old key.
+
+    Nothing signals a change, so each request takes it twice (see
+    _ChatEncodeSnapshot). The cost grows with the added tokens: 10-13 us on
+    the Gemma 4, Qwen 3.6/3.8, MiMo and Bonsai tokenizers (24-33 added
+    tokens), 36 us on LFM2.5 (124), about 4.7 ms with 16,384. mlx-lm's
+    TokenizerWrapper forwards the attributes to the HF tokenizer.
+    """
+    digest = hashlib.sha256()
+    try:
+        digest.update(f"vocab={int(tokenizer.vocab_size)}".encode())
+    except (AttributeError, TypeError, ValueError):
+        digest.update(b"vocab=?")
+    for index, layer in enumerate(_chat_tokenizer_layers(tokenizer)):
+        digest.update(
+            f"|layer{index}"
+            f":split_special_tokens={getattr(layer, 'split_special_tokens', None)!r}"
+            f":encode_special_tokens={getattr(layer, 'encode_special_tokens', None)!r}"
+            .encode("utf-8", errors="surrogatepass")
+        )
+    rust = _chat_rust_tokenizer(tokenizer)
+    if rust is not None:
+        # transformers reads its added_tokens_decoder from this table, and an
+        # AddedToken's repr carries its content and all five flags: one repr
+        # of the table costs half of the per-token walk below.
+        digest.update(
+            repr(rust.get_added_tokens_decoder()).encode(
+                "utf-8", errors="surrogatepass"
+            )
+        )
+        return digest.hexdigest()[:16]
+    try:
+        added = list(tokenizer.added_tokens_decoder.items())
+    except (AttributeError, TypeError):
+        added = []
+    for token_id, token in added:
+        flags = [getattr(token, name, None) for name in _ADDED_TOKEN_MATCH_FLAGS]
+        content = getattr(token, "content", token)
+        digest.update(
+            f"\x1e{token_id}\x1f{flags!r}\x1f{content}".encode(
+                "utf-8", errors="surrogatepass"
+            )
+        )
+    return digest.hexdigest()[:16]
+
+
+_ADDED_TOKEN_MATCH_FLAGS = ("single_word", "lstrip", "rstrip", "normalized", "special")
 
 
 def _encode_messages(
@@ -12746,9 +15955,84 @@ def _encode_messages(
     prompt, so a hit is byte-identical by construction. Agent clients resend
     the full transcript every turn — without this, the whole Jinja render +
     BPE tokenize re-runs per request and lands in TTFT.
+
+    The request runs inside one encoding snapshot (_ChatEncodeSnapshot):
+    the tokenizer fingerprint in both cache keys is taken once, and taken
+    again before the whole-request entry and the new segment ids are
+    stored, which happens only if it did not change.
     """
-    if not GLOBAL_CHAT_ENCODE_CACHE.enabled():
-        return _encode_messages_uncached(
+    with _chat_encode_snapshot(tokenizer) as snapshot:
+        if not GLOBAL_CHAT_ENCODE_CACHE.enabled():
+            return _encode_messages_uncached(
+                tokenizer,
+                messages,
+                enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort,
+                strip_assistant_reasoning_history=strip_assistant_reasoning_history,
+                scoped_reasoning_history=scoped_reasoning_history,
+                preserve_reasoning_history=preserve_reasoning_history,
+                add_generation_prompt=add_generation_prompt,
+                tools=tools,
+                tool_choice=tool_choice,
+                tool_prompt_mode=tool_prompt_mode,
+                template_observability=template_observability,
+                allow_committed_reasoning=allow_committed_reasoning,
+            )
+        try:
+            tokenizer_key = _chat_encode_tokenizer_key(
+                tokenizer, encoding_fingerprint=snapshot.fingerprint
+            )
+            if tokenizer_key is None:
+                key = None
+            else:
+                payload = {
+                    "messages": [
+                        (
+                            m.model_dump(exclude_none=True)
+                            if hasattr(m, "model_dump")
+                            else m
+                        )
+                        for m in messages
+                    ],
+                    "enable_thinking": bool(enable_thinking),
+                    "reasoning_effort": reasoning_effort,
+                    "strip": bool(strip_assistant_reasoning_history),
+                    "scoped": bool(scoped_reasoning_history),
+                    "preserve_echo": bool(preserve_reasoning_history),
+                    "gen_prompt": bool(add_generation_prompt),
+                    "tools": tools,
+                    "tool_choice": tool_choice,
+                    "tool_prompt_mode": tool_prompt_mode,
+                    "committed_reasoning": bool(allow_committed_reasoning),
+                    # The rendered prompt embeds the current date (tool contract's
+                    # burst-pinned _current_date_line; hypothetically also
+                    # strftime_now-style templates reading the raw wall clock).
+                    # Key on BOTH days so the key flips whenever either source
+                    # can change the render: raw wall clock covers
+                    # template-embedded dates at midnight, the pinned day covers
+                    # the contract line at pin refresh. A flip only re-renders
+                    # once — the pinned contract bytes stay identical across
+                    # midnight, so session/bank prefixes are unaffected.
+                    "render_day": (
+                        f"{time.strftime('%Y-%m-%d')}:{_pinned_render_day()}"
+                    ),
+                }
+                key = ChatEncodeCache.make_key(
+                    tokenizer_key=tokenizer_key,
+                    payload=payload,
+                )
+        except Exception:
+            key = None
+        if key is not None:
+            cached = GLOBAL_CHAT_ENCODE_CACHE.get(key)
+            if cached is not None:
+                ids, stored_observability = cached
+                if template_observability is not None:
+                    template_observability.update(stored_observability)
+                    template_observability["chat_encode_cache"] = "hit"
+                return ids
+        fresh_observability: dict[str, Any] = {}
+        ids = _encode_messages_uncached(
             tokenizer,
             messages,
             enable_thinking=enable_thinking,
@@ -12760,78 +16044,15 @@ def _encode_messages(
             tools=tools,
             tool_choice=tool_choice,
             tool_prompt_mode=tool_prompt_mode,
-            template_observability=template_observability,
+            template_observability=fresh_observability,
             allow_committed_reasoning=allow_committed_reasoning,
         )
-    try:
-        tokenizer_key = _chat_encode_tokenizer_key(tokenizer)
-        if tokenizer_key is None:
-            key = None
-        else:
-            payload = {
-                "messages": [
-                    m.model_dump(exclude_none=True) if hasattr(m, "model_dump") else m
-                    for m in messages
-                ],
-                "enable_thinking": bool(enable_thinking),
-                "reasoning_effort": reasoning_effort,
-                "strip": bool(strip_assistant_reasoning_history),
-                "scoped": bool(scoped_reasoning_history),
-                "preserve_echo": bool(preserve_reasoning_history),
-                "gen_prompt": bool(add_generation_prompt),
-                "tools": tools,
-                "tool_choice": tool_choice,
-                "tool_prompt_mode": tool_prompt_mode,
-                "committed_reasoning": bool(allow_committed_reasoning),
-                # The rendered prompt embeds the current date (tool contract's
-                # burst-pinned _current_date_line; hypothetically also
-                # strftime_now-style templates reading the raw wall clock).
-                # Key on BOTH days so the key flips whenever either source
-                # can change the render: raw wall clock covers
-                # template-embedded dates at midnight, the pinned day covers
-                # the contract line at pin refresh. A flip only re-renders
-                # once — the pinned contract bytes stay identical across
-                # midnight, so session/bank prefixes are unaffected.
-                "render_day": (
-                    f"{time.strftime('%Y-%m-%d')}:{_pinned_render_day()}"
-                ),
-            }
-            key = ChatEncodeCache.make_key(
-                tokenizer_key=tokenizer_key,
-                payload=payload,
-            )
-    except Exception:
-        key = None
-    if key is not None:
-        cached = GLOBAL_CHAT_ENCODE_CACHE.get(key)
-        if cached is not None:
-            ids, stored_observability = cached
-            if template_observability is not None:
-                template_observability.update(stored_observability)
-                template_observability["chat_encode_cache"] = "hit"
-            return ids
-    fresh_observability: dict[str, Any] = {}
-    ids = _encode_messages_uncached(
-        tokenizer,
-        messages,
-        enable_thinking=enable_thinking,
-        reasoning_effort=reasoning_effort,
-        strip_assistant_reasoning_history=strip_assistant_reasoning_history,
-        scoped_reasoning_history=scoped_reasoning_history,
-        preserve_reasoning_history=preserve_reasoning_history,
-        add_generation_prompt=add_generation_prompt,
-        tools=tools,
-        tool_choice=tool_choice,
-        tool_prompt_mode=tool_prompt_mode,
-        template_observability=fresh_observability,
-        allow_committed_reasoning=allow_committed_reasoning,
-    )
-    if key is not None:
-        GLOBAL_CHAT_ENCODE_CACHE.put(key, ids, fresh_observability)
-    if template_observability is not None:
-        template_observability.update(fresh_observability)
-        template_observability["chat_encode_cache"] = "miss"
-    return ids
+        if key is not None and snapshot.confirm(force=True):
+            GLOBAL_CHAT_ENCODE_CACHE.put(key, ids, fresh_observability)
+        if template_observability is not None:
+            template_observability.update(fresh_observability)
+            template_observability["chat_encode_cache"] = "miss"
+        return ids
 
 
 def _encode_messages_uncached(
@@ -12865,10 +16086,17 @@ def _encode_messages_uncached(
     # turn from scratch). Committed-think substitution still overwrites covered
     # turns inside _message_to_template_dict, so KV-exact bytes win wherever
     # they exist. Thinking-off and strip keep their pinned legacy renders.
-    include_reasoning = scoped_reasoning_history or (
-        preserve_reasoning_history
-        and enable_thinking
-        and not strip_assistant_reasoning_history
+    gemma4_encoding = is_gemma4_tokenizer(tokenizer)
+    include_reasoning = (
+        scoped_reasoning_history
+        or (
+            preserve_reasoning_history
+            and enable_thinking
+            and not strip_assistant_reasoning_history
+        )
+        # Gemma 4's direct encoder needs the echoed reasoning to reproduce the
+        # committed token stream even when the general preserve mode is off.
+        or (gemma4_encoding and not strip_assistant_reasoning_history)
     )
     prepared_messages: list[dict[str, Any]] = []
     for message in messages:
@@ -12911,7 +16139,12 @@ def _encode_messages_uncached(
             template_observability["native_agent_tail_contract_active"] = bool(
                 native_tail_added
             )
-    if is_gemma4_tokenizer(tokenizer):
+    # Tool choice constrains the request even when the template owns schemas.
+    # The contract path may have appended this already; the helper deduplicates.
+    if tools and _append_forced_tool_choice_sentinel(normalized, tool_choice=tool_choice):
+        if template_observability is not None:
+            template_observability["forced_tool_choice_sentinel_injected"] = True
+    if gemma4_encoding:
         if template_observability is not None:
             template_observability["backend_chat_encoding"] = "gemma4"
         native_tools = (
@@ -12958,9 +16191,11 @@ def _encode_messages_uncached(
     # every assistant turn and the committed prefix died at the first seam
     # each request (founder-session walls 3913/4041/4444, 2026-08-21).
     # Thinking-off keeps its pinned legacy contract (plain encode — "must
-    # not split inside the empty think scaffold") except on the
-    # canonicalized path, which always segmented. Seam-less renders are
-    # reused below so this branch never adds a second template pass.
+    # not split inside the empty think scaffold"); on the canonicalized path
+    # it is segmented too, at the thinking-off boundaries (after the closed
+    # scaffold, never inside it: _assistant_generation_boundaries). Seam-less
+    # renders are reused below so this branch never adds a second template
+    # pass.
     seam_rendered: str | None = None
     # Generation seams only exist under an assistant HISTORY turn, so
     # first-turn requests never pay the extra render.
@@ -12978,14 +16213,19 @@ def _encode_messages_uncached(
             template_observability=template_observability,
         )
         if seam_rendered:
-            canon_boundaries = _qwen_assistant_generation_boundaries(seam_rendered)
+            canon_boundaries = _assistant_generation_boundaries(
+                seam_rendered, enable_thinking=enable_thinking
+            )
             if canon_boundaries:
                 # Registry-backed and tail-guarded; see
                 # _encode_generation_compatible_tool_history (audit F11 #5).
                 hint_boundary = _trailing_tool_hint_char_boundary(seam_rendered)
                 if hint_boundary is None:
                     return _encode_rendered_chat_text_segmented(
-                        tokenizer, seam_rendered, canon_boundaries
+                        tokenizer,
+                        seam_rendered,
+                        canon_boundaries,
+                        template_observability=template_observability,
                     )
                 token_counts: dict[int, int] = {hint_boundary: -1}
                 token_ids = _encode_rendered_chat_text_segmented(
@@ -12993,6 +16233,7 @@ def _encode_messages_uncached(
                     seam_rendered,
                     [*canon_boundaries, hint_boundary],
                     token_counts_at=token_counts,
+                    template_observability=template_observability,
                 )
                 stable_prefix_len = int(token_counts.get(hint_boundary, -1))
                 if (
@@ -13013,7 +16254,9 @@ def _encode_messages_uncached(
             template_observability=template_observability,
         )
         if rendered is not None:
-            return _encode_rendered_chat_text(tokenizer, rendered)
+            return _encode_rendered_chat_turns(
+                tokenizer, rendered, template_observability
+            )
     if (
         template_observability is not None
         and template_observability.get("tool_result_continuation_hint_injected") is True
@@ -13043,7 +16286,9 @@ def _encode_messages_uncached(
         # Seam-less thinking render (single-turn / no assistant history):
         # identical bytes to the template call below — encode the render the
         # unified branch already produced instead of rendering twice.
-        return _encode_rendered_chat_text(tokenizer, seam_rendered)
+        return _encode_rendered_chat_turns(
+            tokenizer, seam_rendered, template_observability
+        )
     template_kwargs: dict[str, Any] = {
         "tokenize": True,
         "add_generation_prompt": add_generation_prompt,
@@ -13273,7 +16518,6 @@ def _postcommit_next_turn_prefix_ids(
         )
 
     normalized: list[dict[str, Any]] = []
-    last_history_role: str | None = None
     for message in history_messages:
         item = _message_to_template_dict(
             message,
@@ -13288,7 +16532,6 @@ def _postcommit_next_turn_prefix_ids(
         )
         if item is not None:
             normalized.append(item)
-            last_history_role = str(item.get("role") or "")
     item = _message_to_template_dict(
         sentinel_message,
         strip_assistant_reasoning_history=strip_assistant_reasoning_history,
@@ -13346,17 +16589,13 @@ def _postcommit_next_turn_prefix_ids(
     # template-tools-only gate left this postcommit plain on the compact
     # OpenCode lane, so the banked prefix could never byte-match the next
     # request's encode (founder-session walls, 2026-08-21). Thinking-off
-    # keeps its exact legacy boundaries.
-    template_tools = _template_tools_for_prompt_mode(
-        tools,
-        tool_prompt_mode=tool_prompt_mode,
+    # cuts after the closed scaffold, for tool-call turns as for plain ones:
+    # the request encode does the same (_assistant_generation_boundaries), and
+    # the old cut after '<think>\n' on tool-call turns is exactly what split
+    # the scaffold's blank line in two.
+    boundaries = _assistant_generation_boundaries(
+        prefix_text, enable_thinking=enable_thinking
     )
-    boundaries: list[int] = []
-    if enable_thinking:
-        boundaries = _qwen_assistant_generation_boundaries(prefix_text)
-    elif template_tools:
-        boundaries = _tool_history_generation_boundaries(prefix_text)
-        boundaries.extend(_qwen_plain_assistant_content_boundaries(prefix_text))
     return _encode_rendered_chat_text_segmented(tokenizer, prefix_text, boundaries)
 
 
@@ -13487,17 +16726,44 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
         # silently unless its TRACE env is set — the 147.4k decode cliff hid
         # behind that silence. Cumulative-since-boot module counters; a delta
         # between consecutive rows isolates one request.
-        from ..attention_split import gqa_packed_route_bail_counts
+        from ..attention_split import (
+            gqa_packed_route_bail_counts,
+            gqa_packed_route_engaged_counts,
+        )
         from ..kernels.sdpa_gqa_packed import gqa_packed_bail_counts
 
         record.setdefault(
             "gqa_packed_route_bail_counts", dict(gqa_packed_route_bail_counts)
+        )
+        # The accepted half (#506), same cumulative-since-boot reading.
+        record.setdefault(
+            "gqa_packed_route_engaged_counts",
+            dict(gqa_packed_route_engaged_counts),
         )
         record.setdefault(
             "gqa_packed_kernel_bail_counts", dict(gqa_packed_bail_counts)
         )
     except Exception:
         pass
+    # Wall clock for the row. Every completion path (normal, cancelled,
+    # disconnected, the OpenCode title fast path) funnels through this sink,
+    # so stamping it here is what lets the dashboard's request log say when a
+    # request finished instead of rendering a dash. setdefault so a producer
+    # that already knows a more precise instant keeps it.
+    record.setdefault("completed_at_s", time.time())
+    # Thermal pressure (the kernel's throttle verdict, not the fan state):
+    # the level at completion and the worst level in effect since the request
+    # arrived, from the background sampler's cache. No OS call here.
+    for key, value in _thermal_pressure.receipt_fields(
+        record.get("request_received_monotonic_s")
+    ).items():
+        record.setdefault(key, value)
+    # Why this request re-read part of its prompt, as its prefill events said.
+    rereads = getattr(getattr(state, "dashboard", None), "rereads", None)
+    if rereads is not None and record.get("request_id"):
+        reread = rereads.pop(str(record["request_id"]))
+        if reread is not None:
+            record.setdefault("reread", reread)
     safe = _json_safe(record)
     # Warmup generations (startup pass and the idle background ladder) are
     # not user requests: keep them out of the RAM ring that feeds the
@@ -13542,6 +16808,14 @@ def _json_safe(value: Any) -> Any:
         return {str(key): _json_safe(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_json_safe(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        # JSON has no inf or nan. FastAPI's encoder already turns them into
+        # null on the routes; the SSE stream and the request log serialize
+        # with json.dumps directly and emitted the bare Infinity/NaN tokens
+        # a browser's JSON.parse rejects (MTPLX_SESSION_BANK_IDLE_TTL_S=0
+        # makes the bank's idle_ttl_s infinite, and with it every dashboard
+        # snapshot event was unparseable).
+        return None
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     try:
@@ -13980,10 +17254,36 @@ def _reject_non_finite_sampler_controls(request: BaseModel) -> None:
             )
 
 
+def _managed_client_controls(state: Any = None) -> str:
+    """Explicit app policy; an ordinary CLI server keeps its existing contract."""
+    return str(
+        getattr(getattr(state, "args", None), "managed_client_controls", None)
+        or os.environ.get("MTPLX_MANAGED_CLIENT_CONTROLS", "auto")
+    ).strip().lower()
+
+
+def _connected_app_controls_allowed(
+    headers: Mapping[str, str], metadata: Mapping[str, Any], state: Any
+) -> bool | None:
+    # Native chat is itself an MTPLX control surface. This switch governs
+    # connected clients, never anonymous API callers or per-chat app controls.
+    if _app_managed_client_hint(headers, metadata) not in {
+        "pi", "opencode", "hermes", "openwebui",
+    }:
+        return None
+    policy = _managed_client_controls(state)
+    return {"app": False, "client": True}.get(policy)
+
+
 def _client_controls_allowed(
     headers: Mapping[str, str],
     metadata: Mapping[str, Any],
+    *,
+    state: Any = None,
 ) -> bool:
+    connected = _connected_app_controls_allowed(headers, metadata, state)
+    if connected is not None:
+        return connected
     if _app_managed_client_hint(headers, metadata):
         return False
     value = (
@@ -14000,15 +17300,20 @@ def _client_controls_allowed(
 def _client_thinking_controls_allowed(
     headers: Mapping[str, str],
     metadata: Mapping[str, Any],
+    *,
+    state: Any = None,
 ) -> bool:
-    """Thinking controls (enable_thinking / reasoning_effort) are user intent,
-    not sampler policy: managed MTPLX surfaces honor them so the client-side
-    effort picker governs the request, while their sampler params stay
-    server-owned. Anonymous clients keep the _client_controls_allowed
-    contract unchanged."""
+    """An explicit connected-app policy owns both thinking and sampling.
+
+    Without that opt-in, preserve the existing client effort pickers. Native
+    MTPLX chat and anonymous API callers retain their own thinking controls.
+    """
+    connected = _connected_app_controls_allowed(headers, metadata, state)
+    if connected is not None:
+        return connected
     if _app_managed_client_hint(headers, metadata):
         return True
-    return _client_controls_allowed(headers, metadata)
+    return _client_controls_allowed(headers, metadata, state=state)
 
 
 def _ignored_client_control_fields(request: BaseModel) -> list[str]:
@@ -14275,6 +17580,43 @@ def _stream_census_record(
         pass
 
 
+def _stream_pacer_enabled() -> bool:
+    """Release pacer for block-sized token batches (MTPLX_STREAM_PACER, default on).
+
+    A context-copy round commits up to 25 tokens at once and the stream used
+    to hand the client one frame per round: two lines, then nothing until the
+    next round (2026-09-02 wire receipt: 24 tokens every ~113 ms on
+    Flash-Next). With the pacer on, a batch of at least
+    MTPLX_STREAM_PACER_MIN_TOKENS tokens is released token by token across
+    the expected gap to the next batch, so every client sees a flow instead
+    of a paste. Batches below the floor (a normal MTP round) are untouched,
+    a cancel or stop flushes the rest at once, and the final bytes are the
+    same: only the write cadence changes.
+    """
+
+    return os.environ.get("MTPLX_STREAM_PACER", "1").strip().lower() not in {
+        "0", "false", "no", "off", ""
+    }
+
+
+def _stream_pacer_min_tokens() -> int:
+    raw = os.environ.get("MTPLX_STREAM_PACER_MIN_TOKENS", "6").strip()
+    try:
+        return max(2, int(raw))
+    except ValueError:
+        return 6
+
+
+def _stream_pacer_interval(pieces: int, gap_ema_s: float) -> float:
+    """Seconds between released pieces so a batch drains in ~90% of the
+    expected inter-batch gap; never slower than 30 ms per piece."""
+
+    if pieces <= 1:
+        return 0.0
+    gap = gap_ema_s if gap_ema_s > 0 else 0.1
+    return max(0.001, min(0.030, gap * 0.9 / pieces))
+
+
 def _coalesce_stream_fields(
     chunks: list[tuple[str, str]],
 ) -> list[tuple[str, str]]:
@@ -14329,6 +17671,8 @@ def _token_window_rate_first(token_times: list[float], window: int) -> float | N
 MAINTENANCE_TIMING_STATS_KEYS = (
     "mtp_history_materialize_every",
     "mtp_history_materialize_events",
+    "mtp_history_append_settle_time_s",
+    "mtp_history_final_settle_time_s",
     "mtp_history_live_resets",
     "mtp_history_live_reset_threshold",
     "clear_cache_every",
@@ -14488,6 +17832,13 @@ def _metrics_envelope(
         "producer_gaps_over_200ms": producer_gaps_over_200ms,
         "mtp_depth": int(mtp_depth),
         "verify_calls": int(stats.get("verify_calls") or 0),
+        # Aggregate draft counters. They are part of the public stats block
+        # already, but the dashboard envelope only carried the per-depth
+        # breakdown, so the dashboard's "N accepted of M drafted" line read
+        # two keys that were never in the payload and rendered as dashes.
+        "accepted_drafts": int(stats.get("accepted_drafts") or 0),
+        "rejected_drafts": int(stats.get("rejected_drafts") or 0),
+        "drafted_tokens": int(stats.get("drafted_tokens") or 0),
         "accepted_by_depth": stats.get("accepted_by_depth") or [],
         "drafted_by_depth": stats.get("drafted_by_depth") or [],
         "mean_accept_probability_by_depth": (
@@ -14525,7 +17876,15 @@ def _metrics_envelope(
             stats.get("context_copy_accepted_tokens") or 0
         ),
         "context_copy_suspensions": int(stats.get("context_copy_suspensions") or 0),
+        "context_copy_capacity_growths": int(
+            stats.get("context_copy_capacity_growths") or 0
+        ),
         "context_copy_disabled_reason": stats.get("context_copy_disabled_reason"),
+        "sampled_draft_chain_rounds": int(
+            stats.get("sampled_draft_chain_rounds") or 0
+        ),
+        "sampled_draft_chain_cuts": int(stats.get("sampled_draft_chain_cuts") or 0),
+        "sampled_draft_chain_status": stats.get("sampled_draft_chain_status"),
         "verify_joint_eval_time_s": float(stats.get("verify_joint_eval_time_s") or 0.0),
         "verify_target_distribution_time_s": float(
             stats.get("verify_target_distribution_time_s") or 0.0
@@ -14551,6 +17910,17 @@ def _metrics_envelope(
         "mtp_history_policy": str(stats.get("mtp_history_policy") or ""),
         "mtp_history_window_tokens": int(stats.get("mtp_history_window_tokens") or 0),
         "mtp_history_position_base": int(stats.get("mtp_history_position_base") or 0),
+        **({"fixed_m4_admission": stats["fixed_m4_admission"]}
+           if stats.get("fixed_m4_admission") else {}),
+        # The dense families' answer to the same question (which verify
+        # route ran an image request, and why): emitted when filled.
+        **({"compiled_verify_admission": stats["compiled_verify_admission"]}
+           if stats.get("compiled_verify_admission") else {}),
+        # Demotions recorded while this request ran (kind -> count); the
+        # meanings and reasons are on /health (degradation.demotions).
+        **({"demotions": stats["demotions"]} if stats.get("demotions") else {}),
+        **({"compiled_verify": stats["graphbank"]["compiled_verify"]}
+           if (stats.get("graphbank") or {}).get("compiled_verify") else {}),
         **_maintenance_timing_stats(stats),
         "session_cache_hit": bool(session_cache_hit),
         "cache_miss_reason": cache_miss_reason,
@@ -14569,6 +17939,9 @@ def _metrics_envelope(
         # diagnostics, prompt-state wall decomposition, first-primary-sample
         # latency, round-1 timer snapshot.
         "session_restore_served": stats.get("session_restore_served") or {},
+        # Recurrent checkpoints the prompt left for later turns, and for an
+        # image prompt how close to its first image the newest one sits.
+        "session_checkpoints": stats.get("session_checkpoints") or {},
         "prompt_state_total_time_s": float(
             stats.get("prompt_state_total_time_s") or 0.0
         ),
@@ -14592,6 +17965,11 @@ def _metrics_envelope(
             stats.get("repetition_stop_trimmed_tokens") or 0
         ),
         "repetition_stop_raw_tokens": int(stats.get("repetition_stop_raw_tokens") or 0),
+        "memory_stop": stats.get("memory_stop"),
+        # #414: which speculative branch emitted the stop token. Null on
+        # length/aborted finishes; stamped unconditionally here because
+        # the JSONL is the forensics surface the release note names.
+        "finish_stop_origin": stats.get("finish_stop_origin"),
         "loop_guard": dict(stats.get("loop_guard") or {}),
         "thinking_guard": dict(stats.get("thinking_guard") or {}),
         "lock_wait_time_s": lock_wait_time_s,
@@ -14758,20 +18136,15 @@ def _memory_attribution(state: Any) -> dict[str, Any]:
     weights = getattr(state, "_model_weights_bytes_cache", None)
     if weights is None:
         try:
-            from mtplx.engine_session import model_weights_bytes, ngram_table_bytes
-            from mtplx.memory_plan import ngram_table_resident_policy
+            from mtplx.engine_session import model_weights_bytes
 
             root = Path(str(state.args.model))
             # model_weights_bytes scans recursively and already counts the
             # nested MTP sidecar — no manual add, or it double-counts. The
-            # n-gram table is excluded from that scan; it belongs in this
-            # wired-weights bucket only when the resident policy actually
-            # materialized it (streamed mode reads file-backed pages that
-            # never enter allocator active — counting them here made
-            # "weights" exceed "active total" in the app).
+            # n-gram table is excluded from that scan: it streams from
+            # file-backed pages that never enter allocator active (counting
+            # them here made "weights" exceed "active total" in the app).
             weights = int(model_weights_bytes(root) or 0)
-            if ngram_table_resident_policy():
-                weights += ngram_table_bytes(root)
         except Exception:
             weights = 0
         state._model_weights_bytes_cache = weights
@@ -14792,6 +18165,18 @@ def _memory_attribution(state: Any) -> dict[str, Any]:
         active = int(_mx.get_active_memory())
         attribution["generation_working_bytes"] = max(
             0, active - int(weights or 0) - bank_bytes
+        )
+        # What the kernel holds for this process (the counter jetsam reads),
+        # and the part of it MLX's own account does not explain. Reported on
+        # every surface that carries this block so a memory report from the
+        # field names its holder: "active is fine and the Mac is full" and
+        # "active itself is high" are different defects (#456, PR #500).
+        footprint = phys_footprint_bytes()
+        attribution["phys_footprint_bytes"] = footprint
+        attribution["host_overhang_bytes"] = (
+            max(0, int(footprint) - active - int(_mx.get_cache_memory()))
+            if footprint
+            else None
         )
     except Exception:
         attribution["generation_working_bytes"] = None
@@ -14955,8 +18340,33 @@ def _dashboard_publish_prefill(
         enriched = dict(payload)
         enriched["request_id"] = request_id
         enriched["session_id"] = session_id
+        # Why part of the prompt is read again (mtplx/prefill_plan.py): the
+        # event that starts the replay brings the facts; later events of the
+        # same request carry the explanation forward, since each replaces
+        # the in-flight prefill state, and the receipt keeps it.
+        facts = enriched.get("reread")
+        if isinstance(facts, dict):
+            explanation = publishable_reread(
+                facts,
+                session_served_before=_session_served_before(state, session_id),
+                rates=dashboard.prefill_history.rates(),
+            )
+            dashboard.rereads.put(request_id, explanation)
+            enriched["reread"] = explanation
+        elif enriched.get("phase") == "chunk":
+            carried = dashboard.rereads.get(request_id)
+            if carried is not None:
+                enriched["reread"] = carried
         # Live tok/s during chunked prefill (completion provides its own).
         if enriched.get("phase") == "chunk":
+            # Use exactly the measured work shown by the live gauge. A
+            # completed request's prompt timer also includes MTP history and
+            # other setup; averaging it is not an average of live prefill.
+            if dashboard.in_flight.get(request_id) is not None:
+                dashboard.prefill_history.record_chunk(
+                    int(enriched.get("chunk_size") or 0),
+                    float(enriched.get("chunk_elapsed_s") or 0.0),
+                )
             tokens_done = float(enriched.get("tokens_done") or 0)
             elapsed = float(enriched.get("elapsed_s") or 0)
             if tokens_done > 0 and elapsed > 0:
@@ -14979,6 +18389,22 @@ def _dashboard_publish_prefill(
         dashboard.bus.publish({"kind": "prefill", "when_s": time.time(), **enriched})
     except Exception as exc:
         _safe_stdout_print(f"[dashboard] publish_prefill suppressed error: {exc!r}")
+
+
+def _session_served_before(state: "ServerState", session_id: str | None) -> bool:
+    """This server committed an earlier turn of the conversation.
+
+    The engine session exists from the current request's admission on, so
+    its committed ids, written when a turn commits, are the evidence.
+    """
+
+    if not session_id:
+        return False
+    peek = getattr(getattr(state, "sessions", None), "peek", None)
+    if not callable(peek):
+        return False
+    session = peek(str(session_id))
+    return bool(session is not None and getattr(session, "committed_token_ids", ()))
 
 
 def _dashboard_publish_progress(
@@ -15010,17 +18436,28 @@ def _dashboard_publish_progress(
             return None
 
         enriched = dict(payload)
+        # The decoder already publishes these counters at ~1 Hz. Progress
+        # used to omit them, clearing the app's waterfall on every new turn.
+        # Reuse the same request-scoped host snapshot; never evaluate the GPU.
+        recorder = getattr(state, "flight", None)
+        if recorder is not None:
+            enriched.update(recorder.live_depth_snapshot(request_id))
         enriched["dashboard_progress_published"] = True
         registry_started_s = time.perf_counter()
         dashboard.in_flight.update_progress(request_id, enriched)
         registry_update_time_s = time.perf_counter() - registry_started_s
         decode_tok_s = payload.get("decode_tok_s")
+        # The live chart plots what the live gauge shows: the current phase's
+        # rate when the stream measures one, else the cumulative rate.
+        live_tok_s = payload.get("phase_tok_s")
+        if not (isinstance(live_tok_s, (int, float)) and live_tok_s > 0):
+            live_tok_s = decode_tok_s
         is_new_max = False
         rolling_update_time_s = 0.0
-        if isinstance(decode_tok_s, (int, float)) and decode_tok_s > 0:
+        if isinstance(live_tok_s, (int, float)) and live_tok_s > 0:
             rolling_started_s = time.perf_counter()
             is_new_max = dashboard.rolling.observe_progress(
-                float(decode_tok_s),
+                float(live_tok_s),
                 payload.get("session_id") or request_id,
             )
             rolling_update_time_s = time.perf_counter() - rolling_started_s
@@ -15084,6 +18521,7 @@ def _attach_dashboard_progress_stats(
 # reload). The dashboard sidebar splits "mutable" from "restart required";
 # this helper enforces the same split server-side.
 DASHBOARD_MUTABLE_SETTINGS_KEYS: tuple[str, ...] = (
+    "managed_client_controls",
     "reasoning",
     "generation_mode",
     "depth",
@@ -15101,6 +18539,7 @@ DASHBOARD_MUTABLE_SETTINGS_KEYS: tuple[str, ...] = (
     "draft_temperature",
     "draft_top_p",
     "draft_top_k",
+    "adaptive_policy",
 )
 DASHBOARD_READ_ONLY_SETTINGS_KEYS: tuple[str, ...] = (
     # Every informational key the settings GET echoes must be listed here so
@@ -15109,6 +18548,9 @@ DASHBOARD_READ_ONLY_SETTINGS_KEYS: tuple[str, ...] = (
     # against the GET payload by identity, so object/array-valued keys ALWAYS
     # ride the POST after a snapshot refresh (2026-07-02 presence-penalty
     # flag). test_settings_get_payload_keys_are_all_classified pins this.
+    # PX.1: what the engine serves for a requested depth policy, and why.
+    "adaptive_policy_effective",
+    "adaptive_policy_reason",
     "api_key_required",
     "api_key_source",
     "architecture_id",
@@ -15124,6 +18566,7 @@ DASHBOARD_READ_ONLY_SETTINGS_KEYS: tuple[str, ...] = (
     "model_controls",
     "model_family",
     "ok",
+    "prefill_chunk_tokens_default",
     "preserve_thinking",
     "preserve_thinking_effective",
     "reasoning_history_mode",
@@ -15135,6 +18578,7 @@ DASHBOARD_READ_ONLY_SETTINGS_KEYS: tuple[str, ...] = (
     "tool_contract_policy_version",
     "tool_prompt_mode",
     "tune_policy",
+    "adaptive_depth_supported",
 )
 DASHBOARD_RESTART_REQUIRED_KEYS: tuple[str, ...] = (
     "profile",
@@ -15471,6 +18915,9 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
         for module_name, attr_name in (
             ("mtplx.kernels.sdpa_gqa_packed", "gqa_packed_bail_counts"),
             ("mtplx.attention_split", "gqa_packed_route_bail_counts"),
+            ("mtplx.kernels.sdpa_nax_flash", "nax_flash_bail_counts"),
+            ("mtplx.kernels.sdpa_nax_flash_dsplit", "nax_flash_dsplit_bail_counts"),
+            ("mtplx.kernels.sdpa_nax_tile", "nax_tile_bail_counts"),
         ):
             try:
                 from importlib import import_module
@@ -15482,11 +18929,52 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
                 kernel_bails[attr_name] = dict(value)
         if kernel_bails:
             nax["bail_counters"] = kernel_bails
+    # The positive receipt: how often the flash-decoding route actually
+    # dispatched on this GPU. With the hardware gate (#458/#459) an M1-M4
+    # Mac shows zero here and gpu_family_or_os bails above; an M5 shows
+    # the dispatch count climbing once a session passes the 8192-token
+    # KV bucket.
+    flash_dispatches: dict[str, Any] = {}
+    for module_name, attr_name in (
+        ("mtplx.kernels.sdpa_nax_flash", "nax_flash_dispatch_counts"),
+        ("mtplx.kernels.sdpa_nax_flash_dsplit", "nax_flash_dsplit_dispatch_counts"),
+    ):
+        try:
+            from importlib import import_module
+
+            value = getattr(import_module(module_name), attr_name, None)
+        except BaseException:
+            continue
+        if isinstance(value, Mapping):
+            flash_dispatches[attr_name] = dict(value)
+    if flash_dispatches:
+        nax["flash_dispatch_counters"] = flash_dispatches
+    # The same positive receipt for the packed-GQA verify route, which is the
+    # 27B's long-context verify kernel on every chip before the M5 (#506).
+    # Without it "declined 96 times" could not be told from "declined 96
+    # times and accepted every verify window since". See the counter's note
+    # in attention_split: inside the compiled verifier both count traces.
+    try:
+        from mtplx.attention_split import gqa_packed_route_engaged_counts
+
+        nax["gqa_packed_engaged_counters"] = dict(gqa_packed_route_engaged_counts)
+    except Exception:
+        pass
+
+    # Nothing goes slow in silence: every demotion off a fast lane, with a
+    # count and the last plain-English reason (mtplx/demotions.py).
+    try:
+        from mtplx.demotions import snapshot as _demotions_snapshot
+
+        demotions: Any = _demotions_snapshot()
+    except Exception:
+        demotions = "unknown"
 
     return {
         "compiled_verify": compiled_verify,
         "profile_env_overridden": profile_env_overridden,
         "nax": nax,
+        "demotions": demotions,
     }
 
 
@@ -15553,6 +19041,12 @@ def _thermal_health_payload(
 def _coerce_setting(name: str, value: Any) -> Any:
     """Apply minimal type coercion so JSON ``"3"`` becomes int ``3``."""
 
+    if name == "prefill_chunk_tokens" and str(value).strip().lower() in {"0", "auto"}:
+        # 0 (or "auto") unpins the chunk: requests go back to the served
+        # family's own plan, which for Flash-Next on tensor-unit GPUs is the
+        # memory-gated wide chunk (prefill_safety.settle_wide_prefill_chunk).
+        return 0
+
     if name in {
         "depth",
         "top_k",
@@ -15574,6 +19068,13 @@ def _coerce_setting(name: str, value: Any) -> Any:
         if name == "draft_top_k" and coerced < 0:
             raise ValueError("draft_top_k must be non-negative")
         return coerced
+    if name == "adaptive_policy":
+        text = str(value).strip().lower()
+        if text not in {"none", "streak", "expected_value", "cost"}:
+            raise ValueError(
+                "adaptive_policy must be one of none, streak, expected_value, cost"
+            )
+        return text
     if name == "generation_mode":
         text = str(value).strip().lower()
         if text not in {"mtp", "ar"}:
@@ -15610,6 +19111,11 @@ def _coerce_setting(name: str, value: Any) -> Any:
                 "reasoning_parser must be 'qwen3', 'step3p5', 'gemma4', "
                 "'poolside_v1', 'lfm2', or 'none'"
             )
+        return text
+    if name == "managed_client_controls":
+        text = str(value).strip().lower()
+        if text not in {"auto", "app", "client"}:
+            raise ValueError("managed_client_controls must be auto, app, or client")
         return text
     if name == "reasoning_effort":
         return _normalize_reasoning_effort(value)
@@ -15698,6 +19204,18 @@ def _mtplx_apply_settings_payload(
                         ),
                     )
             if (
+                key == "adaptive_policy"
+                and value != "none"
+                and not backend.supports("native_adaptive_depth_policy")
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"{backend.backend_id} owns its draft policy; "
+                        "adaptive_policy must be 'none' for the loaded model"
+                    ),
+                )
+            if (
                 key == "generation_mode"
                 and value == "mtp"
                 and not bool(
@@ -15708,6 +19226,8 @@ def _mtplx_apply_settings_payload(
                     status_code=400,
                     detail="generation_mode 'mtp' requires a runtime loaded with MTP",
                 )
+            if key == "prefill_chunk_tokens" and value == 0:
+                value = None
             if key in {"presence_penalty", "frequency_penalty"}:
                 # The live-settings surface uses the plain OpenAI field names;
                 # the server args store them as the CLI's --default-*-penalty
@@ -15820,31 +19340,62 @@ def _effective_ram_session_cache_settings(
 def _paged_kv_quantization_detail() -> dict[str, Any]:
     """Honest contract surface for the KV-quantization mode.
 
-    KV quant is a decode-memory feature with real tradeoffs: it detaches the
-    compiled-verify graph bank and the dense two-pass/dense-prefill layouts,
-    and prefill still runs unquantized (peak prefill memory is unchanged).
-    Hiding those tradeoffs made the toggle look free; state them where the
-    app and dashboard read health.
+    KV quant is a decode-memory feature with real tradeoffs, stated where the
+    app and dashboard read health so the toggle never looks free. Prefill
+    runs unquantized (peak prefill memory is unchanged) and decode always
+    runs on paged pages, so the dense decode layout and the two-pass kernel
+    over unquantized pages are not used. An eager decode call reads the
+    quantized pages directly when its request started at or past the
+    two-pass threshold (q8 through sdpa_2pass_paged_q8, q4 through
+    sdpa_gqa_packed_quant over its quant bank); a request that starts below
+    it dequantizes instead. The compiled verify bank keeps running on the
+    quantized pages, and its attention dequantizes them on each verify step.
+    Every value here comes from the reader the runtime itself uses.
     """
 
     mode = _effective_paged_kv_quantization()
     if mode == "off":
         return {"mode": "off"}
-    q8_kernel_enabled = (
-        os.environ.get("MTPLX_KV_QUANT_2PASS_KERNEL") or "1"
-    ).strip().lower() in {"1", "true", "yes", "on"}
+    from mtplx.cache_state import VllmMetalPagedKVCache
+    from mtplx.graphbank import quantized_paged_bank_enabled
+
+    kernel = None
+    if VllmMetalPagedKVCache._kv_quant_kernel_enabled():
+        if mode == "q8":
+            kernel = "sdpa_2pass_paged_q8"
+        elif VllmMetalPagedKVCache._kv_quant_q4_kernel_enabled():
+            kernel = "sdpa_gqa_packed_quant"
+    threshold = int(
+        os.environ.get("MTPLX_VLLM_METAL_PAGED_ATTN_2PASS_THRESHOLD", "1024")
+        or "1024"
+    )
+    dequant = (
+        # The mirror holds the pages in the cache's source dtypes (bf16 or
+        # fp16, whichever the model runs), not a fixed bf16.
+        "an unquantized working mirror of the pages"
+        if mode == "q8"
+        else "dequantized in bounded chunks"
+    )
+    bank_kept = quantized_paged_bank_enabled()
+    detached = ["dense_two_pass_paged", "dense_decode_prefill_layout"]
+    if not bank_kept:
+        detached.insert(0, "compiled_verify_graphbank")
     return {
         "mode": mode,
-        "decode_kernel": (
-            "sdpa_2pass_paged_q8"
-            if mode == "q8" and q8_kernel_enabled
-            else "dequant_fallback_memoized"
+        "decode_kernel": kernel or "none",
+        "decode": (
+            f"requests that start at or past {threshold} tokens read the "
+            f"quantized pages with {kernel}; shorter ones use {dequant}"
+            if kernel is not None
+            else f"the kernel switch is off, so every request uses {dequant}"
         ),
-        "detached_fast_paths": [
-            "compiled_verify_graphbank",
-            "dense_two_pass_paged",
-            "dense_decode_prefill_layout",
-        ],
+        "compiled_verify": (
+            "kept on the quantized pages; its attention dequantizes them on "
+            "each verify step"
+            if bank_kept
+            else "off for quantized pages (MTPLX_GRAPHBANK_QUANTIZED_PAGED=0)"
+        ),
+        "detached_fast_paths": detached,
         "prefill": "unquantized (peak prefill memory unchanged)",
         "contract": "decode-memory feature; long-context decode KV bytes shrink",
     }
@@ -15901,6 +19452,17 @@ def _mtplx_current_settings(state: "ServerState") -> dict[str, Any]:
         "generation_mode": str(getattr(args, "generation_mode", "mtp") or "mtp"),
         "depth": int(getattr(args, "depth", 3) or 3),
         "depth_max": int(backend.draft_semantics.maximum),
+        # Live-mutable like depth: the daemon builds its depth policy per
+        # request from state.args, so the app's Adaptive depth toggle needs
+        # no restart. A family that owns its own draft policy reports
+        # unsupported and the toggle stays hidden.
+        "adaptive_policy": str(getattr(args, "adaptive_policy", "none") or "none"),
+        # What the engine actually serves for that request (PX.1): "none"
+        # plus a reason when the family has a compiled verifier at one depth
+        # only ("adaptive depth has no effect on this model yet").
+        "adaptive_policy_effective": _engine_depth_policy(args)["policy"],
+        "adaptive_policy_reason": _engine_depth_policy(args)["reason"],
+        "adaptive_depth_supported": bool(backend.supports("native_adaptive_depth_policy")),
         "draft_control": backend.draft_semantics.to_dict(),
         "backend_id": backend.backend_id,
         "architecture_id": backend.architecture_id,
@@ -15928,6 +19490,7 @@ def _mtplx_current_settings(state: "ServerState") -> dict[str, Any]:
         "api_key_source": str(getattr(args, "api_key_source", "none") or "none"),
         "reasoning_parser": str(getattr(args, "reasoning_parser", "qwen3")),
         "reasoning_effort": str(getattr(args, "reasoning_effort", "auto") or "auto"),
+        "managed_client_controls": _managed_client_controls(state),
         "draft_temperature": (
             float(getattr(state.draft_sampler, "temperature"))
             if getattr(state, "draft_sampler", None) is not None
@@ -15943,15 +19506,18 @@ def _mtplx_current_settings(state: "ServerState") -> dict[str, Any]:
             if getattr(state, "draft_sampler", None) is not None
             else None
         ),
-        "prefill_chunk_tokens": int(
-            getattr(args, "prefill_chunk_tokens", None) or 2048
-        ),
+        # The chunk a launch flag or a live setting pinned, else None: the
+        # engine chooses per request.  Reporting the served default here made
+        # the app echo it back as a pin (2,048 on every Flash-Next launch,
+        # which skipped the family's measured 4,096-row width).
+        "prefill_chunk_tokens": getattr(args, "prefill_chunk_tokens", None) or None,
+        "prefill_chunk_tokens_default": _served_prefill_chunk_auto(args),
         "ssd_session_cache": str(getattr(args, "ssd_session_cache", "off") or "off"),
         "ssd_session_cache_dir": str(
             getattr(args, "ssd_session_cache_dir", "~/.mtplx/session-bank")
         ),
         "ssd_session_cache_max_size": str(
-            getattr(args, "ssd_session_cache_max_size", "100GB")
+            getattr(args, "ssd_session_cache_max_size", "auto")
         ),
         "ssd_session_cache_min_prefix_tokens": int(
             getattr(args, "ssd_session_cache_min_prefix_tokens", 512) or 512
@@ -16160,6 +19726,9 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
             )
         },
         "path": "mtp_batch" if config.mode == SchedulerMode.MTP_BATCH else "path_a",
+        "ar_batch_unavailable_reason": getattr(
+            state, "ar_batch_unavailable_reason", None
+        ),
         "path_a": {
             "solo_mtp_protected": True,
             "concurrent_strategy": "cooperative_ar_batch",
@@ -16211,6 +19780,7 @@ def _mtplx_dashboard_snapshot(state: "ServerState") -> dict[str, Any]:
         "in_flight": dashboard.in_flight.snapshot(),
         "latest": state.last_metrics[-1] if state.last_metrics else None,
         "recent": state.last_metrics[-32:],
+        "prefill_rates": dashboard.prefill_history.rates(),
         "rolling": dashboard.rolling.snapshot(),
         "lifetime": dashboard.lifetime.snapshot(),
         "sessions": sessions_dict,
@@ -16227,14 +19797,22 @@ def _mtplx_dashboard_snapshot(state: "ServerState") -> dict[str, Any]:
         "allocator_fraction": float(
             getattr(dashboard, "last_allocator_fraction", 0.0) or 0.0
         ),
+        "system_available_bytes": getattr(
+            dashboard, "last_system_available_bytes", None
+        ),
+        # What this process told MLX before its Metal device existed (MLX has
+        # no getter for it): see mtplx/mlx_process_env.py.
+        "mlx_command_buffer_mb": _applied_command_buffer_mb(),
         "memory_plan": (
             state.memory_plan.to_dict()
             if getattr(state, "memory_plan", None) is not None
             else None
         ),
+        "allow_swap": bool(getattr(state, "allow_swap", False)),
         "memory_guard_events": list(
             getattr(dashboard, "memory_guard_events", ()) or ()
         )[-8:],
+        "memory_guard": _memory_guard_health(state),
         "settings": _mtplx_current_settings(state),
         "scheduler": _mtplx_scheduler_state(state),
         "machine": _machine_info(),
@@ -16273,29 +19851,65 @@ def _memory_pressure_guard_enabled() -> bool:
     }
 
 
-# Allocation failures the daemon must survive as per-request errors. MLX's
-# Metal allocator raises plain RuntimeErrors ("[metal::malloc] ... maximum
-# allowed buffer size", "Insufficient Memory",
-# kIOGPUCommandBufferCallbackErrorOutOfMemory); before 2.9.4 these reached
-# clients as anonymous internal_error 500s with no cache shed, so the very
-# next request hit the same wall (#348).
-_ALLOCATION_FAILURE_MARKERS = (
-    "insufficient memory",
-    "out of memory",
-    "failed to allocate",
-    "kiogpucommandbuffercallbackerroroutofmemory",
-    "metal::malloc",
-    "maximum allowed buffer size",
-)
+def _is_non_finite_logits(exc: BaseException) -> bool:
+    return isinstance(exc, NonFiniteLogitsError)
 
 
-def _is_allocation_failure(exc: BaseException) -> bool:
-    if isinstance(exc, MemoryError):
-        return True
-    if not isinstance(exc, (RuntimeError, OSError)):
-        return False
-    text = str(exc).lower()
-    return any(marker in text for marker in _ALLOCATION_FAILURE_MARKERS)
+def _non_finite_logits_failure(
+    state: "ServerState",
+    exc: BaseException,
+    *,
+    request_id: str,
+    session_id: str | None = None,
+) -> str:
+    """Log, evict the session's banked state and word the wire message.
+
+    A NaN/inf logits row is a numerical fault upstream of the sampler (a
+    kernel, a quantized KV page, an overflowed fp16 activation). The state
+    that produced it may already sit in the session bank from the prompt
+    encode, so the session's entries are dropped: a warm restore of a
+    poisoned prefix would only reproduce the fault. The daemon stays up.
+    """
+
+    logging.getLogger("mtplx.server").error(
+        "non-finite logits request_id=%s session=%s: %s",
+        request_id,
+        session_id or "-",
+        exc,
+    )
+    # Which attention route and KV cache served the failing request's last
+    # full-attention call: host data the error captured where it was raised
+    # (sampling.NonFiniteLogitsError), so another request's attention since
+    # then cannot stand in for it.
+    kv_attention = getattr(exc, "kv_attention", None)
+    if kv_attention is not None:
+        logging.getLogger("mtplx.server").error(
+            "non-finite logits request_id=%s %s", request_id, kv_attention
+        )
+    dropped = 0
+    if session_id:
+        try:
+            bank = getattr(getattr(state, "sessions", None), "bank", None)
+            if bank is not None:
+                dropped = int(bank.clear(session_id=session_id) or 0)
+        except Exception:
+            dropped = 0
+    _record_guard_event(
+        state,
+        {
+            "action": "non_finite_logits",
+            "request_id": request_id,
+            "session_id": session_id,
+            "detail": str(exc),
+            "kv_attention": kv_attention,
+            "bank_entries_dropped": dropped,
+        },
+    )
+    return (
+        f"the model produced non-finite logits ({exc}); this request failed, "
+        "its session's cached state was dropped, and the daemon stays up "
+        f"(request_id={request_id})"
+    )
 
 
 def _record_guard_event(state: "ServerState", payload: dict[str, Any]) -> None:
@@ -16311,6 +19925,75 @@ def _record_guard_event(state: "ServerState", payload: dict[str, Any]) -> None:
         pass
 
 
+class _AllocatorReadingError(RuntimeError):
+    """MLX's allocator account could not be read (MLX unavailable, or its
+    active-memory accessor raised). The guard cannot price the engine's own
+    line without it, so the step that needed it is reported degraded."""
+
+
+def _allocator_reading_failure(stats: Mapping[str, Any]) -> str | None:
+    """Why ``_mlx_memory_stats_live()`` gave no allocator account, or None.
+
+    A reading that fails is not a reading of zero: the review of 23a94abf
+    found a failed read treated as zero active memory, which skipped the
+    admission (None) and the per-chunk check's engine line, with
+    ``guard_degraded`` false."""
+
+    if not stats.get("ok", False):
+        return str(stats.get("error") or "the MLX allocator reading failed")
+    if stats.get("active_memory_bytes") is None:
+        return "MLX's active-memory accessor gave no value"
+    return None
+
+
+def _note_guard_health(
+    state: Any, *, where: str, error: BaseException | None
+) -> None:
+    """Whether the memory guard's last check ran (never raises).
+
+    A guard step that raises must not cost the request (it is admitted and
+    the runtime backstops still apply: the per-chunk check with its
+    reservation and the engine limit, the sustained-pressure abort, the
+    allocation-failure shed), but it must not pass silently either: until a
+    later check of the same step runs cleanly, /health and the dashboard
+    stream report ``guard_degraded`` with the exception, and the error stays
+    readable after that."""
+
+    try:
+        dashboard = state.dashboard
+        health = getattr(dashboard, "memory_guard_health", None)
+        if not isinstance(health, dict):
+            health = {"degraded": {}, "errors": 0, "last_error": None}
+            dashboard.memory_guard_health = health
+        if error is None:
+            health["degraded"].pop(where, None)
+            return
+        record = {"where": where, "error": repr(error), "ts": time.time()}
+        health["degraded"][where] = record
+        health["errors"] = int(health.get("errors") or 0) + 1
+        health["last_error"] = record
+    except Exception:
+        pass
+
+
+def _memory_guard_health(state: Any) -> dict[str, Any]:
+    """The guard's own health for /health and the dashboard stream."""
+
+    health = getattr(getattr(state, "dashboard", None), "memory_guard_health", None)
+    if not isinstance(health, dict):
+        return {"guard_degraded": False, "degraded": [], "errors": 0, "last_error": None}
+    degraded = sorted(
+        (dict(record) for record in dict(health.get("degraded") or {}).values()),
+        key=lambda record: record.get("ts") or 0.0,
+    )
+    return {
+        "guard_degraded": bool(degraded),
+        "degraded": degraded,
+        "errors": int(health.get("errors") or 0),
+        "last_error": health.get("last_error"),
+    }
+
+
 def _shed_after_allocation_failure(state: "ServerState") -> dict[str, Any]:
     """Give memory back after an allocation failure; never raises.
 
@@ -16321,13 +20004,20 @@ def _shed_after_allocation_failure(state: "ServerState") -> dict[str, Any]:
     try:
         bank = getattr(getattr(state, "sessions", None), "bank", None)
         if bank is not None:
+            # The failing request's own conversation is still in flight here;
+            # its entries are what its retry restores from (the pressure trim
+            # spares them for the same reason).
             receipt["bank_entries_evicted"] = bank.shrink_to_bytes(
                 int(bank.effective_max_bytes()) // 2,
                 reason="allocation_failure",
+                protect_session_ids=_in_flight_session_ids(state),
             )
             receipt["bank_bytes_after"] = int(bank.total_nbytes)
+        _note_guard_health(state, where="allocation_failure_shed", error=None)
     except Exception as exc:
         receipt["bank_error"] = repr(exc)
+        receipt["guard_degraded"] = True
+        _note_guard_health(state, where="allocation_failure_shed", error=exc)
     try:
         import mlx.core as _mx
 
@@ -16356,6 +20046,13 @@ def _allocation_failure_http_exception(
             f"machine's fit of {plan.context_window_fit} tokens; serve at or "
             "below the fit (or use q8 KV quantization)."
         )
+        if bool(getattr(state, "allow_swap", False)):
+            advice = (
+                "--allow-swap admitted this prompt past the machine's fit of "
+                f"{plan.context_window_fit} tokens and the allocator still "
+                "refused; reduce the prompt, close other apps, or use q8 KV "
+                "quantization."
+            )
     return HTTPException(
         status_code=507,
         detail=(
@@ -16366,15 +20063,3856 @@ def _allocation_failure_http_exception(
     )
 
 
+_RETRY_SENTENCES = {
+    "after_in_flight_requests_finish": (
+        "A retry can succeed once the requests in flight finish and give "
+        "their memory back."
+    ),
+    "after_background_work_finishes": (
+        "A retry can succeed once the requests in flight finish and the "
+        "engine's queued SSD writes run, which gives their memory back."
+    ),
+    "after_host_memory_returns": (
+        "A retry is unlikely to succeed until the engine's memory outside MLX "
+        "comes down: it is past its allowance. It shrinks as queued SSD "
+        "writes finish, and restarting the engine returns all of it."
+    ),
+    "never_at_this_limit": (
+        "A retry cannot succeed at this memory limit: the model's weights plus "
+        "this prompt alone exceed it. Shorten the prompt or start a new "
+        "conversation."
+    ),
+    "not_without_a_shorter_prompt": (
+        "A retry cannot succeed as is: what the engine still holds is the "
+        "model, the cached state this prompt restores from, and requests in "
+        "flight, and none of it can go without making this prompt larger or "
+        "stopping another request. Shorten the prompt, start a new "
+        "conversation, or use q8 KV quantization."
+    ),
+    "after_other_apps_free_memory": (
+        "A retry can succeed once other apps give memory back: close some "
+        "apps and try again, or shorten the prompt."
+    ),
+    "after_the_conversation_cache_reaches_ssd": (
+        "A retry can succeed in a few seconds: this conversation's cached "
+        "context is being written to the SSD cache, and once it is on disk "
+        "the engine moves it out of memory instead of deleting it."
+    ),
+    "not_while_the_conversation_stays_in_memory": (
+        "A retry cannot succeed as is: this conversation's cached context "
+        "cannot move to the SSD cache (it is off, full, or did not take it), "
+        "and the engine keeps it rather than delete it. Free disk space for "
+        "the SSD cache, start a new conversation, or raise the memory limit."
+    ),
+}
+
+
+def _gib_text(value: Any) -> str:
+    try:
+        return f"{int(value) / float(1024**3):.1f} GiB"
+    except (TypeError, ValueError):
+        return "unknown"
+
+
+def _admission_holders_text(receipt: Mapping[str, Any]) -> str:
+    holders = receipt.get("holders")
+    if not isinstance(holders, Mapping):
+        return ""
+    parts = []
+    if holders.get("weights_bytes"):
+        parts.append(f"model weights {_gib_text(holders['weights_bytes'])}")
+    bank = holders.get("bank_bytes")
+    if bank is not None:
+        sessions = [
+            f"{row.get('session_id') or 'an unnamed session'} "
+            f"{_gib_text(row.get('held_bytes'))} ({row.get('held_because')})"
+            for row in (holders.get("sessions") or ())[:3]
+            if int(row.get("held_bytes") or 0) > 0
+        ]
+        text = f"cached conversations {_gib_text(bank)}"
+        if sessions:
+            text += ": " + ", ".join(sessions)
+        parts.append(text)
+    queued = int(holders.get("queued_persistence_bytes") or 0)
+    if queued > 0:
+        parts.append(f"queued SSD writes {_gib_text(queued)} (requests in flight)")
+    parts.append(f"allocator pool {_gib_text(holders.get('allocator_pool_bytes'))}")
+    overhang = holders.get("host_overhang_bytes")
+    if overhang is not None:
+        text = f"{_gib_text(overhang)} outside MLX"
+        charged = int(holders.get("host_overhang_charged_bytes") or 0)
+        if charged > 0:
+            text += (
+                f" ({_gib_text(charged)} past the "
+                f"{_gib_text(holders.get('host_allowance_bytes'))} allowance)"
+            )
+        parts.append(text)
+    return "Held after reclamation: " + "; ".join(parts) + "."
+
+
+def _admission_released_text(receipt: Mapping[str, Any]) -> str:
+    released = receipt.get("idle_release")
+    if not isinstance(released, Mapping) or not released.get("entries"):
+        return ""
+    sessions = len(
+        {row.get("session_id") for row in (released.get("sessions") or ())}
+    )
+    text = (
+        f"It released {_gib_text(released.get('held_bytes'))} of idle "
+        f"conversations first ({sessions} session(s)"
+    )
+    dropped = int(released.get("dropped_entries") or 0)
+    if dropped:
+        text += f", {dropped} entries not yet on SSD dropped"
+    return text + ")."
+
+
+def _admission_kept_text(receipt: Mapping[str, Any]) -> str:
+    kept = receipt.get("kept_session_entries_resident_after")
+    if not isinstance(kept, Mapping) or not kept.get("held_bytes"):
+        return ""
+    return (
+        "It kept this conversation's cached context "
+        f"({int(kept.get('longest_shared_prefix_tokens') or 0)} tokens in common "
+        f"with this prompt, {_gib_text(kept.get('held_bytes'))}) in memory: it is "
+        "not on the SSD cache yet, and deleting it would make the next turns "
+        "re-read the conversation."
+    )
+
+
+def _prefill_admission_refusal(
+    state: "ServerState", receipt: Mapping[str, Any]
+) -> HTTPException:
+    """The structured 507 for a prompt the shed could not make fit (#450).
+
+    Raised before prefill, so the engine keeps every resident session and
+    the client gets a real answer instead of a swap spiral or a kernel
+    panic. ``error.detail.memory`` carries the numbers, what still holds the
+    memory, and whether a retry can succeed and when.
+    """
+
+    gib = float(1024**3)
+    limit = int(receipt.get("limit_bytes") or 0)
+    projected = int(
+        receipt.get("projected_bytes_after") or receipt.get("projected_bytes") or 0
+    )
+    over = max(0, projected - limit)
+    prompt_tokens = int(receipt.get("prompt_tokens") or 0)
+    miss_tokens = int(receipt.get("miss_tokens") or 0)
+    when = receipt.get("retry_when")
+    retry = _RETRY_SENTENCES.get(str(when), "") if when else ""
+    holders = _admission_holders_text(receipt)
+    released = " ".join(
+        part
+        for part in (_admission_released_text(receipt), _admission_kept_text(receipt))
+        if part
+    )
+    if receipt.get("refusal_reason") == "system_memory_short_after_reclamation":
+        available = receipt.get("system_available_bytes_after")
+        if available is None:
+            available = receipt.get("system_available_bytes")
+        available = int(available or 0)
+        short = int(
+            receipt.get("system_shortfall_bytes_after")
+            or receipt.get("system_shortfall_bytes")
+            or 0
+        )
+        message = " ".join(
+            part
+            for part in (
+                "insufficient memory: the other apps on this Mac leave "
+                f"{available / gib:.1f} GiB free, and this prompt needs about "
+                f"{short / gib:.1f} GiB more than that ({prompt_tokens} prompt "
+                f"tokens, {miss_tokens} not cached). The engine gave back its "
+                "own caches first.",
+                released,
+                holders,
+                retry
+                or "Close some apps and try again, or shorten the prompt.",
+                "The request was refused before prefill instead of pushing the "
+                "Mac into swap, which can freeze the whole desktop; "
+                "--allow-swap admits it anyway.",
+            )
+            if part
+        )
+    else:
+        message = " ".join(
+            part
+            for part in (
+                "insufficient memory: this prompt projects "
+                f"{projected / gib:.1f} GiB against the engine's "
+                f"{limit / gib:.1f} GiB limit ({over / gib:.1f} GiB over) after "
+                "the allocator cache and the idle session state were reclaimed "
+                f"({prompt_tokens} prompt tokens, {miss_tokens} not cached).",
+                released,
+                holders,
+                retry
+                or "Reduce the prompt, start a new conversation, close other "
+                "apps, or use q8 KV quantization.",
+                "The engine stays up and keeps its in-flight sessions; this "
+                "request was refused before prefill instead of pushing the Mac "
+                "into swap; --allow-swap admits it anyway.",
+            )
+            if part
+        )
+    memory = {
+        key: receipt.get(key)
+        for key in (
+            "refusal_reason",
+            "retry_can_succeed",
+            "retry_when",
+            "limit_bytes",
+            "projected_bytes_after",
+            "growth_bytes_after",
+            "prompt_tokens",
+            "miss_tokens",
+            "reusable_prefix_tokens",
+            "reusable_prefix_mode",
+            "system_available_bytes_after",
+            "system_shortfall_bytes_after",
+            "system_abort_floor_bytes",
+            "system_shed_floor_bytes",
+            "holders",
+            "reclamation_steps",
+            "kept_session_entries",
+            "kept_session_entries_resident_after",
+            "kept_session_entries_moved_to_ssd",
+        )
+        if receipt.get(key) is not None
+    }
+    released_receipt = receipt.get("idle_release")
+    if isinstance(released_receipt, Mapping):
+        memory["idle_release"] = {
+            key: released_receipt.get(key)
+            for key in (
+                "entries",
+                "held_bytes",
+                "dropped_entries",
+                "persistence_cancelled",
+                "queued_persistence_entries",
+                "queued_persistence_bytes",
+            )
+        }
+    queued_release = receipt.get("queued_persistence_release")
+    if isinstance(queued_release, Mapping):
+        memory["queued_persistence_release"] = {
+            key: queued_release.get(key)
+            for key in ("entries", "held_bytes", "persistence_cancelled")
+        }
+    return HTTPException(
+        status_code=507,
+        detail={
+            "message": message,
+            "code": "insufficient_memory",
+            "memory": _json_safe(memory),
+        },
+    )
+
+
+def _http_exception_message(exc: HTTPException) -> str:
+    """The client-facing text of an HTTPException (a structured detail's
+    ``message``, else the detail itself)."""
+
+    detail = exc.detail
+    if isinstance(detail, dict):
+        message = detail.get("message")
+        if isinstance(message, str) and message:
+            return message
+    return str(detail)
+
+
+def _http_exception_detail_payload(exc: HTTPException) -> dict[str, Any] | None:
+    return exc.detail if isinstance(exc.detail, dict) else None
+
+
+# Seconds between two per-chunk reads of the Mac's memory during a prefill.
+_PREFILL_SYSTEM_CHECK_INTERVAL_S = 0.2
+
+
+def _generation_call_site(max_depth: int = 12) -> str | None:
+    """``function:line`` of the generation frame that asked the per-chunk
+    check, for its receipt; None outside one."""
+
+    try:
+        frame = sys._getframe(1)
+    except ValueError:
+        return None
+    for _ in range(max_depth):
+        if frame is None:
+            return None
+        code = frame.f_code
+        if (
+            code.co_filename.endswith("generation.py")
+            and code.co_name != "_check_postcommit_abort"
+        ):
+            return f"{code.co_name}:{frame.f_lineno}"
+        frame = frame.f_back
+    return None
+
+
+_COMPRESSOR_EPISODE_LOCK = threading.Lock()
+
+
+def _compressor_episode(state: Any) -> Any:
+    """The server's run-of-prefills compressor mark (``CompressorEpisode``),
+    made on first use; one per server, so the runaway line holds across
+    requests."""
+
+    episode = getattr(state, "compressor_episode", None)
+    if episode is not None:
+        return episode
+    with _COMPRESSOR_EPISODE_LOCK:
+        episode = getattr(state, "compressor_episode", None)
+        if episode is None:
+            episode = _SystemCompressorEpisode()
+            try:
+                state.compressor_episode = episode
+            except Exception:
+                pass
+        return episode
+
+
+class _PrefillSystemGuard:
+    """What the Mac and the engine have left, read at the prefill's own abort site.
+
+    The guard loop reads the machine every 10 s (every 2 s under the shed
+    floor), waits for an idle engine on a WARNING, and aborts a prefill only
+    after three critical ticks. A cold chunk adds 0.1 to 0.5 GiB a second,
+    and the 2026-09-26 report's third freeze went from 5.7 GiB free to a
+    stopped machine in about two seconds. So the prefill asks before each
+    chunk allocates (at most every 0.2 s), with the request's costliest
+    forward reserved (its rows at full width and its scratch; a narrower last
+    chunk's when that costs more, ``_prefill_forward_bill``):
+
+      * the Mac's supply plus the engine's allocator pool, less the chunk,
+        under the abort floor;
+      * free pages under the abort floor while the compressor or swap grew
+        fast since any reading of the last ten seconds (``thrashing_base``);
+      * the compressor grown past an eighth of RAM since the lowest reading
+        of the current run of prefills (``compressor_runaway`` against the
+        server's ``CompressorEpisode``, so the line holds across requests);
+      * a quarter of RAM already compressed with free pages under the abort
+        floor (``compressor_full``), however slowly it got there;
+      * what the engine has in use, plus host memory past its allowance,
+        plus the chunk, over the engine's limit: an admission that
+        under-priced the request stops here instead of past the limit.
+
+    Before any of them stops the request, the engine gives back its own
+    reusable memory once (``_shed_reusable_memory``: the allocator pool, the
+    RAM state of every conversation that is not generating, conversations
+    already on SSD first, then this conversation's own entries the request
+    cannot restore from) and reads the Mac again; only a line still crossed
+    after that stops the request with a 507 before the chunk (the E2d agent
+    replay, 2026-09-29: a request was refused while idle session snapshots
+    and the pool were still held). An unreadable machine skips the Mac's
+    lines, ``--allow-swap`` skips all of them, and the trip belongs to this
+    request only. The engine's limit stays a hard line: past it MLX allocates
+    anyway, and a 128 GB Mac 2.3 GB past it kernel-panicked four times (#450).
+
+    Once the prefill's forwards are done, the check reserves only what the
+    request still allocates (``after_prefill_reserve_bytes``: the repage's
+    paged copy and decode start's copies beyond the rows the prefill left),
+    never a forward again (the review of 23a94abf: Gemma 4's check after its
+    one forward reserved that forward a second time, 79.45 GiB beside the
+    38.5 GiB it left resident, and refused a 24K prompt that had fit). The
+    generation's prefill progress says when the forwards are done
+    (``note_prefill_progress``). A backend that runs its own prefill as one
+    forward reports that only after its post-forward check, so there the
+    forward's rows are the witness (``forward_rows_bytes``): the check
+    counts the forward done once what the request holds (MLX's active
+    memory less the bank's and its queued jobs') has grown by the restore's
+    copy plus half the rows that forward leaves.
+    """
+
+    def __init__(
+        self,
+        state: Any,
+        *,
+        chunk_reserve_bytes: int = 0,
+        after_prefill_reserve_bytes: int | None = None,
+        forward_rows_bytes: int | None = None,
+        restore_bytes: int = 0,
+        own_session_shed: Callable[[str], Mapping[str, Any] | None] | None = None,
+    ) -> None:
+        self.state = state
+        self.chunk_reserve_bytes = max(0, int(chunk_reserve_bytes))
+        self.tokens_done: int | None = None
+        # The closest the engine came to its line (scalars only).
+        self.engine_margin_min: dict[str, Any] | None = None
+        # Gives back this request's own conversation's entries that it does
+        # not restore from (the admission's step 7 and 8), before a refusal.
+        self.own_session_shed = own_session_shed
+        self.after_prefill_reserve_bytes = (
+            self.chunk_reserve_bytes
+            if after_prefill_reserve_bytes is None
+            else max(0, int(after_prefill_reserve_bytes))
+        )
+        self.forward_rows_bytes = (
+            None if forward_rows_bytes is None else max(0, int(forward_rows_bytes))
+        )
+        self.restore_bytes = max(0, int(restore_bytes))
+        self.prefill_done_by: str | None = None
+        self.window = _SystemReadingWindow()
+        # The prefill's first reading (reported), and the server's run of
+        # prefills that runaway compression is measured across.
+        self.baseline_reading: Any | None = None
+        self.episode = _compressor_episode(state)
+        # What the Mac did during this prefill, for the request's receipt
+        # (``trajectory``): the data the compression lines are calibrated on.
+        self._last_reading: Any | None = None
+        self._free_min: int | None = None
+        self._rate_5s_max: float | None = None
+        self._episode_growth_max: int | None = None
+        self.last_read_s: float | None = None
+        self.tripped: dict[str, Any] | None = None
+        # What the engine gave back before deciding to stop this request
+        # (at most once per request), and whether the request then went on.
+        self.shed: dict[str, Any] | None = None
+        self.checks = 0
+        caps = getattr(state, "metal_memory_caps", None)
+        limit = caps.get("memory_limit_bytes") if isinstance(caps, dict) else None
+        self.limit = int(limit) if isinstance(limit, int) and limit > 0 else 0
+        self.allow_swap = bool(getattr(state, "allow_swap", False))
+        self.base_held: int | None = None
+        if self.forward_rows_bytes and not self.allow_swap:
+            stats = _mlx_memory_stats_live()
+            if _allocator_reading_failure(stats) is None:
+                self.base_held = self._request_held(stats)
+
+    def _request_held(self, stats: Mapping[str, Any]) -> int:
+        """MLX's active memory less what the bank and its queued jobs hold:
+        a bank trim during the forward must not read as the forward undone."""
+
+        bank = getattr(getattr(self.state, "sessions", None), "bank", None)
+        held = 0
+        if bank is not None:
+            held = int(getattr(bank, "total_nbytes", 0) or 0) + int(
+                getattr(bank, "queued_persistence_bytes", 0) or 0
+            )
+        return int(stats.get("active_memory_bytes") or 0) - held
+
+    def note_prefill_progress(self, payload: Mapping[str, Any]) -> None:
+        """The generation's prefill progress: its last chunk, or its end."""
+
+        try:
+            phase = payload.get("phase")
+            total = int(payload.get("tokens_total") or 0)
+            done = int(payload.get("tokens_done") or 0)
+        except (AttributeError, TypeError, ValueError):
+            return
+        if phase == "chunk":
+            self.tokens_done = done
+        # A chunk's progress is not the end of the forwards: its draft-history
+        # pass, its checkpoint and the final token's forward still follow
+        # (the review of 425ffc58), so the forward stays reserved to the end.
+        if phase == "completed" or (phase == "chunk" and total > 0 and done >= total):
+            if self.prefill_done_by is None:
+                self.prefill_done_by = "prefill_progress"
+
+    def __call__(self) -> bool:
+        if self.tripped is not None:
+            return True
+        if self.allow_swap:
+            return False
+        now_s = time.monotonic()
+        if (
+            self.last_read_s is not None
+            and now_s - self.last_read_s < _PREFILL_SYSTEM_CHECK_INTERVAL_S
+        ):
+            return False
+        self.last_read_s = now_s
+        self.checks += 1
+        verdict = self._evaluate()
+        if verdict["reason"] is not None and self.shed is None:
+            # The engine's own reusable memory goes back before a request is
+            # refused, and the Mac is read again.
+            self.shed = self._shed_reusable_memory(verdict)
+            if self.shed.get("released_bytes") or self.shed.get("pool_bytes"):
+                verdict = self._evaluate()
+            self.shed["request_continued"] = verdict["reason"] is None
+            self.shed["reason_before"] = self.shed.pop("_reason_before", None)
+            _record_guard_event(self.state, dict(self.shed))
+            try:
+                print(
+                    "[mtplx] memory guard " + json.dumps(self.shed, default=str),
+                    flush=True,
+                )
+            except Exception:
+                pass
+        if verdict["reason"] is None:
+            return False
+        reading = verdict["reading"]
+        base = verdict["base"]
+        if verdict["reason"] == "compressor_runaway":
+            # The refusal ends the run it measured (CompressorEpisode.restart).
+            self.episode.restart(reading)
+        self.tripped = {
+            "action": "prefill_system_abort",
+            "reason": verdict["reason"],
+            "chunk_reserve_bytes": int(verdict["reserve"]),
+            "reserve_after_prefill": self.prefill_done_by is not None,
+            "prefill_done_by": self.prefill_done_by,
+            "engine_bytes": verdict["engine"],
+            "limit_bytes": int(self.limit) or None,
+            **verdict["fields"],
+            "allocator_pool_bytes": verdict["pool"],
+            "system_available_bytes": (
+                int(reading.available_bytes) if reading is not None else None
+            ),
+            "system_free_bytes": reading.free_bytes if reading is not None else None,
+            "abort_floor_bytes": verdict["abort_floor"],
+            "system_memory": reading.to_dict() if reading is not None else None,
+            "previous_system_memory": base.to_dict() if base is not None else None,
+            "interval_s": (
+                round(float(reading.monotonic_s) - float(base.monotonic_s), 3)
+                if reading is not None and base is not None
+                else None
+            ),
+            "checks": int(self.checks),
+            "shed_before_abort": dict(self.shed) if self.shed is not None else None,
+        }
+        return True
+
+    def _evaluate(self) -> dict[str, Any]:
+        """Read the engine and the Mac once and name the line crossed, if any."""
+
+        reserve = self.chunk_reserve_bytes
+        stats = _mlx_memory_stats_live()
+        failure = _allocator_reading_failure(stats)
+        # Without the allocator's account the engine line cannot run; the
+        # Mac's lines below still do, and the gap is reported, never passed
+        # as a healthy check.
+        _note_guard_health(
+            self.state,
+            where="prefill_system_check",
+            error=None if failure is None else _AllocatorReadingError(failure),
+        )
+        active = 0 if failure is not None else int(stats.get("active_memory_bytes") or 0)
+        pool = 0 if failure is not None else int(stats.get("cache_memory_bytes") or 0)
+        if (
+            self.prefill_done_by is None
+            and self.forward_rows_bytes
+            and self.base_held is not None
+            and failure is None
+        ):
+            grown = self._request_held(stats) - self.base_held
+            if grown >= self.restore_bytes + self.forward_rows_bytes // 2:
+                self.prefill_done_by = "forward_rows_resident"
+        if self.prefill_done_by is not None:
+            reserve = self.after_prefill_reserve_bytes
+        reason = None
+        engine = None
+        fields: dict[str, Any] = {}
+        if self.limit > 0 and active > 0:
+            live, fields = _footprint_floor(
+                self.state, limit=self.limit, allocator_bytes=active + pool
+            )
+            engine = int(live) - pool
+            if engine + reserve > self.limit:
+                reason = "engine_limit"
+        reading = _read_system_memory()
+        earlier = self.window.readings()
+        base = None
+        abort_floor = None
+        if reading is not None:
+            if self.baseline_reading is None:
+                self.baseline_reading = reading
+            self.window.add(reading)
+            episode_base = self.episode.note(reading)
+            self._note_trajectory(reading, earlier, episode_base)
+            _shed_floor, abort_floor = _system_reading_floors(reading)
+            if reason is None:
+                base = _system_thrashing_base(reading, earlier)
+                if base is not None:
+                    reason = "death_signature"
+                elif _system_compressor_runaway(reading, episode_base):
+                    reason = "compressor_runaway"
+                    base = episode_base
+                elif _system_compressor_full(reading, earlier):
+                    reason = "compressor_full"
+                elif int(reading.available_bytes) + pool - reserve < abort_floor:
+                    reason = "under_abort_floor"
+        verdict = {
+            "reason": reason,
+            "reserve": reserve,
+            "engine": engine,
+            "fields": fields,
+            "pool": pool,
+            "reading": reading,
+            "base": base,
+            "abort_floor": abort_floor,
+        }
+        self._note_engine_margin(verdict)
+        return verdict
+
+    def _note_engine_margin(self, verdict: Mapping[str, Any]) -> None:
+        """Keep the reading closest to the engine's line, with where the
+        prefill was: the receipt that names a trip site (the 2026-10-01
+        refusals left only a check count)."""
+
+        engine = verdict.get("engine")
+        if engine is None or self.limit <= 0:
+            return
+        margin = int(self.limit) - int(engine) - int(verdict["reserve"])
+        if os.environ.get("MTPLX_PREFILL_GUARD_TRACE", "").strip() == "1":
+            try:
+                import mlx.core as _mx
+
+                peak = int(_mx.get_peak_memory())
+            except Exception:
+                peak = None
+            _safe_stdout_print(
+                "[mtplx] prefill guard check "
+                + json.dumps(
+                    {
+                        "check": int(self.checks),
+                        "site": _generation_call_site(),
+                        "tokens_done": self.tokens_done,
+                        "engine_bytes": int(engine),
+                        "pool_bytes": int(verdict["pool"]),
+                        "peak_bytes": peak,
+                        "reserve_bytes": int(verdict["reserve"]),
+                        "margin_bytes": margin,
+                        "reason": verdict["reason"],
+                    }
+                )
+            )
+        if self.engine_margin_min is not None and margin >= int(
+            self.engine_margin_min["margin_bytes"]
+        ):
+            return
+        self.engine_margin_min = {
+            "margin_bytes": margin,
+            "engine_bytes": int(engine),
+            "reserve_bytes": int(verdict["reserve"]),
+            "pool_bytes": int(verdict["pool"]),
+            "tokens_done": self.tokens_done,
+            "after_prefill": self.prefill_done_by is not None,
+            "check": int(self.checks),
+            "site": _generation_call_site(),
+        }
+
+    def _note_trajectory(self, reading: Any, earlier: Any, episode_base: Any) -> None:
+        self._last_reading = reading
+        if reading.free_bytes is not None:
+            free = int(reading.free_bytes)
+            self._free_min = free if self._free_min is None else min(self._free_min, free)
+        if reading.compressor_bytes is None:
+            return
+        compressor = int(reading.compressor_bytes)
+        if episode_base is not None and episode_base.compressor_bytes is not None:
+            grown = compressor - int(episode_base.compressor_bytes)
+            if self._episode_growth_max is None or grown > self._episode_growth_max:
+                self._episode_growth_max = grown
+        # Net growth over at least five seconds: the newest earlier reading
+        # that far back (a single step between two readings is not a trend).
+        now_s = float(reading.monotonic_s)
+        for base in reversed(list(earlier or ())):
+            if base is None or base.compressor_bytes is None:
+                continue
+            elapsed = now_s - float(base.monotonic_s)
+            if elapsed >= 5.0:
+                rate = (compressor - int(base.compressor_bytes)) / elapsed
+                if self._rate_5s_max is None or rate > self._rate_5s_max:
+                    self._rate_5s_max = rate
+                break
+
+    def trajectory(self) -> dict[str, Any] | None:
+        """The Mac during this prefill, from the check's own readings: the
+        compressor (physical occupancy) at the first and last check, the
+        largest net growth rate over five seconds or more, the largest growth
+        since the run of prefills began, the lowest free pages, swap growth.
+        None when the Mac was never read."""
+
+        first, last = self.baseline_reading, self._last_reading
+        if first is None or last is None:
+            return None
+
+        def delta(name: str) -> int | None:
+            a, b = getattr(first, name, None), getattr(last, name, None)
+            return None if a is None or b is None else int(b) - int(a)
+
+        return {
+            "checks": int(self.checks),
+            "interval_s": round(float(last.monotonic_s) - float(first.monotonic_s), 3),
+            "compressor_start_bytes": first.compressor_bytes,
+            "compressor_end_bytes": last.compressor_bytes,
+            "compressor_growth_bytes": delta("compressor_bytes"),
+            "compressor_growth_5s_max_bytes_per_s": (
+                None if self._rate_5s_max is None else int(self._rate_5s_max)
+            ),
+            "episode_growth_max_bytes": self._episode_growth_max,
+            "free_min_bytes": self._free_min,
+            "swap_growth_bytes": delta("swap_used_bytes"),
+            "engine_margin_min": (
+                dict(self.engine_margin_min) if self.engine_margin_min else None
+            ),
+        }
+
+    def _shed_reusable_memory(self, verdict: Mapping[str, Any]) -> dict[str, Any]:
+        """Give back the allocator pool and the RAM state of conversations
+        that are not generating (the admission's last step,
+        ``EngineSessionManager.release_idle_sessions``: sessions already on
+        SSD first, then the rest least recently used first; never a session
+        in flight, this request's included). Never raises."""
+
+        receipt: dict[str, Any] = {
+            "action": "prefill_shed_before_abort",
+            "_reason_before": verdict.get("reason"),
+            "pool_bytes": int(verdict.get("pool") or 0),
+            "released_bytes": 0,
+            "released_sessions": [],
+        }
+        try:
+            import mlx.core as _mx
+
+            _mx.clear_cache()
+        except Exception as exc:
+            receipt["pool_error"] = repr(exc)
+        # A line with a size (the engine limit, the Mac's abort floor)
+        # releases whole conversations until that shortfall is covered;
+        # compression the Mac is losing to has no size, so every idle
+        # conversation goes.
+        reason = verdict.get("reason")
+        pool = int(verdict.get("pool") or 0)
+        reserve = int(verdict.get("reserve") or 0)
+        reading = verdict.get("reading")
+        target: int | None = None
+        if reason == "engine_limit" and verdict.get("engine") is not None:
+            target = max(0, int(verdict["engine"]) + reserve - int(self.limit))
+        elif (
+            reason == "under_abort_floor"
+            and reading is not None
+            and verdict.get("abort_floor") is not None
+        ):
+            target = max(
+                0,
+                int(verdict["abort_floor"])
+                + reserve
+                - int(reading.available_bytes)
+                - pool,
+            )
+        receipt["target_bytes"] = target
+        sessions = getattr(self.state, "sessions", None)
+        release = getattr(sessions, "release_idle_sessions", None)
+        if callable(release) and (target is None or target > 0):
+            try:
+                released = release(
+                    target,
+                    keep_session_ids=_in_flight_session_ids(self.state),
+                    reason="prefill_shed_before_abort",
+                )
+            except Exception as exc:  # noqa: BLE001
+                released = getattr(exc, "receipt", None)
+                receipt["release_error"] = repr(exc)
+                _note_guard_health(
+                    self.state, where="prefill_shed_before_abort", error=exc
+                )
+            if isinstance(released, dict):
+                receipt["released_bytes"] = int(released.get("held_bytes") or 0)
+                receipt["released_sessions"] = [
+                    row.get("session_id")
+                    for row in released.get("sessions") or []
+                    if isinstance(row, dict)
+                ]
+            try:
+                import mlx.core as _mx
+
+                _mx.clear_cache()
+            except Exception:
+                pass
+        # This request's own conversation is in flight, so the release above
+        # skips all of it. What it holds that this request cannot restore
+        # from goes too (the admission's last steps before a refusal): a Pi
+        # compaction's summary prompt shares 41 tokens with the turn after
+        # it, and its 2.79 GB lease sat in RAM while that turn was refused.
+        own = self.own_session_shed
+        short = target is None or int(receipt["released_bytes"]) < int(target)
+        if own is not None and short:
+            try:
+                own_receipt = own("prefill_shed_before_abort_own_session") or {}
+            except Exception as exc:  # noqa: BLE001
+                own_receipt = getattr(exc, "receipt", None) or {}
+                receipt["own_session_error"] = repr(exc)
+            own_bytes = int(own_receipt.get("held_bytes") or 0)
+            receipt["own_session_released_bytes"] = own_bytes
+            receipt["own_session_released_entries"] = int(own_receipt.get("entries") or 0)
+            receipt["released_bytes"] = int(receipt["released_bytes"]) + own_bytes
+            if own_bytes > 0:
+                try:
+                    import mlx.core as _mx
+
+                    _mx.clear_cache()
+                except Exception:
+                    pass
+        return receipt
+
+
+def _admission_chunk_bytes(geometry: "_AdmissionGeometry", rows: int, scratch: int) -> int:
+    """What one prefill forward allocates: its rows at full width (the
+    contiguous prefill cache holds bf16 KV) and its scratch."""
+
+    return max(0, int(rows)) * int(geometry.live_bytes_per_token) + max(0, int(scratch))
+
+
+def _prefill_last_chunk_rows(new_tokens: int, width: int | None) -> int:
+    """The rows of the last chunk when it is narrower than the others, else 0.
+
+    The chunked loops forward every new token but the last (the logits
+    forward reads that one alone) in ``width``-row spans, so the last span
+    holds what is left over."""
+
+    if width is None:
+        return 0
+    body = max(0, int(new_tokens) - 1)
+    width = max(1, int(width))
+    return body % width if body > width else 0
+
+
+def _prefill_forward_bill(
+    state: Any,
+    *,
+    new_tokens: int,
+    width: int | None,
+    prompt_tokens: int,
+    geometry: "_AdmissionGeometry",
+) -> dict[str, Any]:
+    """The costliest forward of a prefill of ``new_tokens`` at ``width`` rows.
+
+    A narrower last chunk can cost more than a full one: Flash-Next runs a
+    forward under 2,048 rows on the dense lane until 32K of history, where
+    the score matrix is written whole (2026-10-01, a 32,257-token Pi turn at
+    2,048 rows: its 1,536-row last chunk took the peak 0.95 GB past the full
+    chunks' while the reservation was a full chunk's). Both are priced and
+    the larger stands; a family whose bill grows with the rows always gets
+    the full chunk's."""
+
+    def priced(rows: int) -> dict[str, Any]:
+        scratch, source = _admission_scratch_bytes(
+            state, rows=rows, prompt_tokens=max(1, int(prompt_tokens)), geometry=geometry
+        )
+        if (
+            source.startswith("geometry_measured")
+            and width is not None
+            and int(width) < _DENSE_PREFILL_FLAT_WIDTH
+        ):
+            # Under 1,024 rows a dense family's chunks also hold about a live
+            # row per token of context (_ADMISSION_NARROW_PREFILL_WIDTHS).
+            scratch += max(1, int(prompt_tokens)) * int(geometry.live_bytes_per_token)
+            source += "+context"
+        chunk = _admission_chunk_bytes(geometry, rows, scratch)
+        return {"rows": rows, "scratch": scratch, "source": source, "chunk_bytes": chunk}
+
+    full = max(1, int(new_tokens) if width is None else min(int(new_tokens), int(width)))
+    bill = priced(full)
+    last = _prefill_last_chunk_rows(new_tokens, width)
+    if last:
+        narrower = priced(last)
+        if narrower["chunk_bytes"] > bill["chunk_bytes"]:
+            bill = narrower
+    bill["full_rows"] = full
+    return bill
+
+
+def _prefill_chunk_reserve_bytes(
+    state: Any,
+    *,
+    prompt_tokens: int,
+    chunk_tokens: int | None,
+    priced: Mapping[str, Any] | None = None,
+) -> int:
+    """What the per-chunk check reserves for each forward of this request.
+
+    The admission's own bill when it priced the request (``priced``, the
+    growth model it settled on: it knows the reuse and the chunk it chose).
+    Otherwise (the admission is off, failed, or had nothing to measure) the
+    widest forward the prompt allows, as if nothing were reused, which can
+    only reserve more."""
+
+    if isinstance(priced, Mapping) and priced.get("chunk_bytes") is not None:
+        return max(0, int(priced["chunk_bytes"]))
+    prompt_tokens = max(1, int(prompt_tokens))
+    width = _admission_prefill_widths(
+        getattr(state, "runtime", None), prompt_tokens, chunk_tokens
+    )[0]
+    return int(
+        _prefill_forward_bill(
+            state,
+            new_tokens=prompt_tokens,
+            width=width,
+            prompt_tokens=prompt_tokens,
+            geometry=_admission_geometry(state, prefill_width=width),
+        )["chunk_bytes"]
+    )
+
+
+def _prefill_after_forward_plan(
+    state: Any,
+    *,
+    prompt_tokens: int,
+    chunk_tokens: int | None,
+    priced: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """What the per-chunk check reserves once the prefill's forwards are
+    done, and, for a backend that runs its own prefill as one forward, the
+    rows that forward leaves (``_PrefillSystemGuard``'s witness).
+
+    From the admission's bill when there is one: the larger of the repage
+    and decode start, less the rows the prefill leaves (its restore copy and
+    the rows it writes). Without one, a full-width copy of the prompt, and
+    its paged copy when the layout repages: more than any bill charges."""
+
+    runtime = getattr(state, "runtime", None)
+    prompt_tokens = max(1, int(prompt_tokens))
+    widths = _admission_prefill_widths(runtime, prompt_tokens, chunk_tokens)
+    own_one_forward = widths[0] is None and callable(
+        getattr(runtime, "prefill_forward_widths", None)
+    )
+    if isinstance(priced, Mapping) and priced.get("live_prefill_bytes") is not None:
+        left = int(priced["live_prefill_bytes"])
+        after = max(
+            0,
+            max(
+                int(priced.get("repage_bytes") or 0),
+                int(priced.get("decode_start_bytes") or 0),
+            )
+            - left,
+        )
+        restore = int(priced.get("restore_copy_bytes") or 0)
+        rows = max(0, left - restore)
+    else:
+        from mtplx.generation import prefill_cache_layout
+
+        geometry = _admission_geometry(state)
+        rows = prompt_tokens * int(geometry.live_bytes_per_token)
+        restore = 0
+        after = rows
+        if prefill_cache_layout(runtime, prompt_tokens) == "contiguous_then_repage":
+            after += prompt_tokens * int(geometry.paged_bytes_per_token)
+    return {
+        "after_prefill_reserve_bytes": int(after),
+        "forward_rows_bytes": int(rows) if own_one_forward else None,
+        "restore_bytes": int(restore) if own_one_forward else 0,
+    }
+
+
+def _prefill_system_abort_exception(
+    state: "ServerState", tripped: Mapping[str, Any]
+) -> HTTPException:
+    """The 507 for a prefill the per-chunk supply check stopped."""
+
+    _shed_after_allocation_failure(state)
+    _record_guard_event(state, dict(tripped))
+    try:
+        print(
+            "[mtplx] memory guard " + json.dumps(dict(tripped), default=str),
+            flush=True,
+        )
+    except Exception:
+        pass
+    available = int(tripped.get("system_available_bytes") or 0)
+    pool = int(tripped.get("allocator_pool_bytes") or 0)
+    floor = int(tripped.get("abort_floor_bytes") or 0)
+    reserve = int(tripped.get("chunk_reserve_bytes") or 0)
+    reason = tripped.get("reason")
+    if reason == "engine_limit":
+        cause = (
+            f"the engine held {_gib_text(tripped.get('engine_bytes'))} and its "
+            f"next prefill chunk needs {_gib_text(reserve)}, past its "
+            f"{_gib_text(tripped.get('limit_bytes'))} limit"
+        )
+    elif reason == "compressor_runaway":
+        current = tripped.get("system_memory") or {}
+        before = tripped.get("previous_system_memory") or {}
+        grown = int(current.get("compressor_bytes") or 0) - int(
+            before.get("compressor_bytes") or 0
+        )
+        cause = (
+            f"macOS compressed {_gib_text(grown)} more of other apps' memory "
+            f"over the last {tripped.get('interval_s')} s of prefills"
+        )
+    elif reason == "compressor_full":
+        current = tripped.get("system_memory") or {}
+        cause = (
+            f"macOS already holds {_gib_text(current.get('compressor_bytes'))} "
+            "of other apps' memory compressed (the line is "
+            f"{_gib_text(_system_compressor_full_bytes(int(current.get('total_bytes') or 0)))}) "
+            f"with free pages at {_gib_text(tripped.get('system_free_bytes'))}, "
+            f"under the {_gib_text(floor)} floor"
+        )
+    elif reason == "death_signature":
+        current = tripped.get("system_memory") or {}
+        before = tripped.get("previous_system_memory") or {}
+        grew = []
+        if current.get("compressor_bytes") is not None and before.get(
+            "compressor_bytes"
+        ) is not None:
+            grew.append(
+                "the compressor grew "
+                + _gib_text(int(current["compressor_bytes"]) - int(before["compressor_bytes"]))
+            )
+        if current.get("swap_used_bytes") is not None and before.get(
+            "swap_used_bytes"
+        ) is not None:
+            swap = int(current["swap_used_bytes"]) - int(before["swap_used_bytes"])
+            if swap > 0:
+                grew.append("swap grew " + _gib_text(swap))
+        cause = (
+            f"free pages fell to {_gib_text(tripped.get('system_free_bytes'))} "
+            f"under the {_gib_text(floor)} floor while "
+            + (" and ".join(grew) or "the Mac started compressing")
+            + f" in {tripped.get('interval_s')} s"
+        )
+    else:
+        cause = (
+            f"{_gib_text(available + pool)} was left free and reclaimable and "
+            f"the next prefill chunk needs {_gib_text(reserve)}, which would "
+            f"leave less than the {_gib_text(floor)} floor"
+        )
+    if reason == "engine_limit":
+        # Say what was given back, from the shed's own receipt: the old text
+        # claimed half the session cache went while 0 bytes did (2026-10-01).
+        # A retry is priced again before its prefill, so it either fits what
+        # has come back by then or is refused at once.
+        shed = tripped.get("shed_before_abort") or {}
+        released = int(shed.get("released_bytes") or 0)
+        gave_back = (
+            f"after giving back {_gib_text(released)} of saved conversation state"
+            if released > 0
+            else "after finding nothing else it could give back"
+        )
+        message = (
+            "insufficient memory: this request needs more memory than the "
+            f"engine may use ({cause}). The prefill stopped before that chunk, "
+            f"{gave_back}. The engine is still running. A retry is priced again "
+            "before it starts, so it either fits or is refused at once; a new "
+            "chat or a shorter prompt needs less."
+        )
+    else:
+        message = (
+            "insufficient memory: the Mac ran out of memory it can hand out "
+            f"without compressing during this prefill ({cause}). The prefill "
+            "stopped before its next chunk; the engine shed its caches and "
+            "stays up. A retry can succeed once other apps give memory back: "
+            "close some apps and try again, or shorten the prompt."
+        )
+    return HTTPException(
+        status_code=507,
+        detail={
+            "message": message,
+            "code": "insufficient_memory",
+            "memory": _json_safe(
+                {
+                    **dict(tripped),
+                    # The engine already gave back what it could before this
+                    # refusal: its own line clears only as its queued writes
+                    # and other requests finish; the Mac's as other apps do.
+                    "retry_can_succeed": True,
+                    "retry_when": (
+                        "after_background_work_finishes"
+                        if reason == "engine_limit"
+                        else "after_other_apps_free_memory"
+                    ),
+                }
+            ),
+        },
+    )
+
+
+def _vision_bank_session_id(bank: Any, prompt_ids: list[int], splice: Any) -> str | None:
+    """Recover anonymous lineage from a pixel-keyed snapshot, never raw KV.
+
+    Vision deliberately has no raw-token session frontier. Its bank entry
+    still owns a session id; reusing that id keeps consecutive image turns
+    in one cache budget instead of creating a protected terminal per turn.
+    Require an exact prefix containing pixels, not a shared text preamble.
+    """
+    from mtplx.vision.splice import vision_bank_key_ids
+
+    keys = vision_bank_key_ids(prompt_ids, splice)
+    entry = bank.longest_prefix(keys) if keys is not None else None
+    if entry is None or tuple(prompt_ids[:len(entry.token_ids)]) == entry.token_ids:
+        return None
+    return entry.session_id
+
+
+# Memory a healthy daemon holds OUTSIDE MLX's own account (Python heap,
+# tokenizer, thread stacks, n-gram hot rows, the SSD writer's staged bytes).
+# Measured 3 to 6 GiB on a Flash-Next daemon on 2026-09-16 (phys_footprint
+# 88.58 GB, 77 GB of it weights), about 3 GiB on a fresh one, and the SSD
+# writer alone may stage up to MTPLX_SSD_WRITER_BACKLOG_BYTES (4 GiB). The
+# allowance is that measurement plus headroom on the large seats, and a
+# sixteenth of the machine below 128 GB: 8 GiB outside Metal on a 16 GB Mac
+# (limit 12 GiB) would put the guard's process ceiling past the RAM itself.
+# It never goes under what a healthy daemon of a small seat's own model
+# holds: 2.1 to 2.9 GiB for Bonsai 2 27B and 2.3 to 4.0 GiB for the 27B
+# (2026-10-02, at the 16 and 32 GB limits; the 4.0 right after a prefill
+# chunk, its freed buffers not yet given back). 2.12.1's sixteenth (1 GiB on
+# 16 GB, 2 on 32) charged that as a leak and refused prompts 2.12.0 served.
+# 8 to 64 GB: 4 GiB, 96 GB: 6 GiB, 128 GB and up: 8 GiB.
+# MTPLX_HOST_MEMORY_ALLOWANCE_BYTES overrides it.
+_HOST_MEMORY_ALLOWANCE_CAP_BYTES = 8 * 1024**3
+_HOST_MEMORY_ALLOWANCE_MIN_BYTES = 4 * 1024**3
+_HOST_MEMORY_ALLOWANCE_RAM_DIVISOR = 16
+
+
+def _planning_ram_bytes(state: Any) -> int | None:
+    """The machine the engine plans for: its RAM, or the tighter
+    ``--memory-budget`` a smaller seat is simulated with."""
+
+    ram = None
+    caps = getattr(state, "metal_memory_caps", None)
+    if isinstance(caps, dict):
+        value = caps.get("total_ram_bytes")
+        if isinstance(value, int) and value > 0:
+            ram = value
+    if ram is None:
+        from mtplx.memory_plan import detect_total_ram_bytes
+
+        ram = detect_total_ram_bytes()
+    budget = getattr(state, "memory_budget_bytes", None)
+    if isinstance(budget, int) and budget > 0:
+        ram = budget if ram is None else min(int(ram), budget)
+    return None if ram is None else int(ram)
+
+
+def _host_memory_allowance_bytes(state: Any = None) -> int:
+    """How much process memory outside MLX's account is normal for this seat.
+
+    The allocator limit is not the process's budget: the plan fits weights,
+    KV, transients and the session cache inside it and a healthy daemon also
+    holds a few GiB outside Metal. Comparing the whole footprint with the
+    limit read a session the plan itself sized to fit as over the line: on a
+    48 GB Mac with the 27B (limit 36 GiB), 34 GiB in MLX's account plus 3 GiB
+    of host memory was CRITICAL at rest, and Flash-Next on a 96 GB Mac (limit
+    84 GiB, 80 + 5) sat in WARNING for good (the 2026-09-16 review of
+    PR #500). The allowance (3 and 6 GiB on those seats) keeps both quiet.
+
+    It used to be the larger of 8 GiB and RAM - system reserve - limit. That
+    made the guard's process ceiling (limit + allowance) equal RAM minus the
+    reserve whatever the limit was: 112 GiB on a 128 GB Mac at a 96, 90 or
+    88 GiB limit, so MTPLX_MEMORY_LIMIT_BYTES=90G did not lower it (the
+    2026-09-26 field report), and 14 GiB of host memory from a leak (#546)
+    was forgiven up to 16 GiB. Now the ceiling follows the limit (104 GiB at
+    96, 98 GiB at 90 on 128 GB), and host memory past the allowance is
+    charged, shown in every receipt, and yields the warm cache. A leak is
+    shown, not forgiven.
+
+    MTPLX_HOST_MEMORY_ALLOWANCE_BYTES=0 is the strict floor PR #500 proposed:
+    every byte of footprint above MLX's account counts.
+    """
+
+    raw = os.environ.get("MTPLX_HOST_MEMORY_ALLOWANCE_BYTES")
+    if raw is not None and raw.strip():
+        parsed = _parse_byte_limit(raw)
+        if parsed is not None and parsed >= 0:
+            return int(parsed)
+    ram = _planning_ram_bytes(state) if state is not None else None
+    if not ram:
+        allowance = int(_HOST_MEMORY_ALLOWANCE_CAP_BYTES)
+    else:
+        allowance = int(
+            max(
+                _HOST_MEMORY_ALLOWANCE_MIN_BYTES,
+                min(
+                    _HOST_MEMORY_ALLOWANCE_CAP_BYTES,
+                    ram // _HOST_MEMORY_ALLOWANCE_RAM_DIVISOR,
+                ),
+            )
+        )
+    # An operator who lowers MTPLX_MEMORY_LIMIT_BYTES lowers this allowance
+    # with it (a twelfth of the limit, which is a sixteenth of the machine at
+    # the default limit): 4 GiB under a 48 GiB limit on a 128 GB Mac, not 8.
+    caps = getattr(state, "metal_memory_caps", None) if state is not None else None
+    if isinstance(caps, dict) and caps.get("memory_limit_source") == "env":
+        limit = caps.get("memory_limit_bytes")
+        if isinstance(limit, int) and limit > 0:
+            allowance = min(
+                allowance,
+                max(
+                    _HOST_MEMORY_ALLOWANCE_MIN_BYTES,
+                    int(limit) // _ALLOWANCE_LIMIT_DIVISOR,
+                ),
+            )
+    return int(allowance)
+
+
+def _footprint_floor(
+    state: Any, *, limit: int, allocator_bytes: int
+) -> tuple[int, dict[str, Any]]:
+    """``allocator_bytes`` raised by the footprint MLX cannot account for.
+
+    Returns the number every guard compares with the allocator limit, and
+    the fields that explain it. ``host_overhang_bytes`` is what the kernel
+    holds for this process beyond active + cache; only the part above the
+    seat's allowance is charged. A failed probe (no libproc, not Darwin)
+    returns ``allocator_bytes`` unchanged, as does any healthy process.
+    """
+
+    footprint = phys_footprint_bytes()
+    fields: dict[str, Any] = {"phys_footprint_bytes": footprint}
+    if not footprint:
+        return int(allocator_bytes), fields
+    overhang = max(0, int(footprint) - int(allocator_bytes))
+    allowance = _host_memory_allowance_bytes(state)
+    charged = max(0, overhang - allowance)
+    fields["host_overhang_bytes"] = int(overhang)
+    fields["host_allowance_bytes"] = int(allowance)
+    fields["host_overhang_charged_bytes"] = int(charged)
+    return int(allocator_bytes) + int(charged), fields
+
+
+def _prefill_admission_shed_enabled() -> bool:
+    return os.environ.get(
+        "MTPLX_PREFILL_ADMISSION_SHED", "1"
+    ).strip().lower() not in {"0", "off", "false", "no"}
+
+
+def _prefill_admission_live_prefix_enabled() -> bool:
+    return os.environ.get(
+        "MTPLX_PREFILL_ADMISSION_LIVE_PREFIX", "1"
+    ).strip().lower() not in {"0", "off", "false", "no"}
+
+
+def _prefill_admission_chain_shed_enabled() -> bool:
+    return os.environ.get(
+        "MTPLX_PREFILL_ADMISSION_CHAIN_SHED", "1"
+    ).strip().lower() not in {"0", "off", "false", "no"}
+
+
+# Same line as _allocator_pressure_level's WARNING edge. This is an early
+# allocation-budget signal, not proof that the operating system is swapping.
+_PREFILL_ADMISSION_PRESSURE_FRACTION = 0.97
+
+
+def _block_restorable_prefix_tokens(matched_tokens: int) -> int:
+    """Tokens a block-prefix restore serves from a ``matched_tokens`` common
+    prefix: rewound to the block edge, zero under the restore floor. Mirrors
+    the block path of ``SessionBank.near_prefix_candidates`` (conservative
+    for kvcache-v2 entries, which restore at any token)."""
+    from mtplx.session_bank import (
+        DEFAULT_BLOCK_PREFIX_MIN_MATCH_TOKENS,
+        DEFAULT_PREFIX_BLOCK_SIZE,
+        block_aligned_prefix_len,
+    )
+
+    aligned = block_aligned_prefix_len(
+        max(0, int(matched_tokens)), block_size=DEFAULT_PREFIX_BLOCK_SIZE
+    )
+    if aligned < DEFAULT_BLOCK_PREFIX_MIN_MATCH_TOKENS:
+        return 0
+    return int(aligned)
+
+
+# The flat runtime reserve (the plan's RUNTIME_TRANSIENTS_BYTES) was measured
+# over prefill forwards of this many rows, the default chunk: Bonsai 2 27B on
+# 2026-09-21 peaked 3.06 to 3.08 GiB over weights + KV at 4K to 16K prompts.
+# The admission bill for a family without a QSA indexer is set against it
+# (``_admission_scratch_bytes``).
+_ADMISSION_FLAT_TRANSIENT_ROWS = 2048
+# The chunk the planner's QSA context transient is calibrated to
+# (memory_plan.qsa_prefill_transient_bytes_per_token_from_config).
+_ADMISSION_PLANNER_TRANSIENT_ROWS = 2048
+
+
+@dataclass(frozen=True)
+class _AdmissionGeometry:
+    """Per-token costs of one request's KV, read from the memory plan.
+
+    ``live_bytes_per_token`` is what a prefill writes and a dense decode
+    keeps: full width, because the contiguous prefill cache holds bf16 KV
+    even when the paged layout quantizes it at the repage.
+    ``paged_bytes_per_token`` is the paged layout's width (quantized when KV
+    quantization is on). Both carry the family's per-token working set that
+    the KV term misses (QSA streams, the MTP head's KV).
+    ``resident_bytes_per_token`` and ``resident_fixed_bytes`` are what a
+    contiguous cache keeps per token once decode runs, when the backend says
+    it is less than what the prefill writes, and the part it keeps whatever
+    the prompt's length: Gemma 4's sliding layers keep a window (unset: the
+    live width, nothing fixed). A backend that says what its own prefill
+    writes a row (Gemma 4's chunked prefill: the full-attention KV and the
+    drafter's sliding row) sets the live width instead of the planner's
+    every-layer figure, and ``prefill_fixed_bytes`` to what its caches then
+    keep whatever the length (the windows). Unset, the live width counts
+    every layer's row, the windows' rows among them. ``prefill_windows``,
+    when the backend answers it, gives those windows for one prefill (the
+    prompt's tokens and the new ones) at the width this geometry was built
+    for (``_admission_geometry(prefill_width=...)``).
+    """
+
+    live_bytes_per_token: int
+    paged_bytes_per_token: int
+    context_transient_bytes_per_token: int
+    flat_transient_bytes: int
+    weights_bytes: int
+    resident_bytes_per_token: int | None = None
+    resident_fixed_bytes: int = 0
+    prefill_fixed_bytes: int = 0
+    prefill_windows: Callable[[int, int], int] | None = None
+    # The per-token working set outside the KV pages (QSA streams, the MTP
+    # head's KV and committed history): what a leased paged cache still
+    # grows by per new token when its pages already hold the rows.
+    aux_bytes_per_token: int = 0
+    # "q8" / "q4" when the paged layout quantizes the KV: a snapshot of such
+    # a cache holds it dequantized, and decode keeps a working copy beside
+    # the pages (the q8 bf16 mirror, the q4 head-major bank).
+    kv_quantization: str = "off"
+    # (query heads, KV heads, key head dim, value head dim) of the attention
+    # layers: what the quantized-KV kernels' routes are decided on. None
+    # when the config does not say, which prices the route that builds most.
+    attention_shape: tuple[int, int, int, int] | None = None
+
+    @property
+    def resident_width(self) -> int:
+        if self.resident_bytes_per_token is None:
+            return int(self.live_bytes_per_token)
+        return int(self.resident_bytes_per_token)
+
+
+def _admission_geometry(state: Any, prefill_width: int | None = None) -> _AdmissionGeometry:
+    """The request's per-token and fixed costs from the memory plan and the
+    backend's own answers, for a prefill at ``prefill_width`` rows a forward
+    (the backend's default when None): a backend whose caches keep a window
+    plus the last forward's rows (Gemma 4) holds more at a wider chunk."""
+
+    from mtplx.memory_plan import RUNTIME_TRANSIENTS_BYTES
+
+    plan = getattr(state, "memory_plan", None)
+    flat = int(getattr(plan, "runtime_transients_bytes", 0) or 0) or int(
+        RUNTIME_TRANSIENTS_BYTES
+    )
+    if plan is None:
+        return _AdmissionGeometry(0, 0, 0, flat, 0)
+    kv_paged = int(getattr(plan, "kv_bytes_per_token_effective", 0) or 0)
+    kv_live = max(kv_paged, int(getattr(plan, "kv_bytes_per_token", 0) or 0))
+    # The QSA streams and the MTP head's KV (Flash-Next), or the MTP head's
+    # committed history (the 27B, the 4B: 4,096 B a token), which the plan's
+    # aux term leaves out.
+    aux = int(getattr(plan, "aux_bytes_per_token", 0) or 0) + int(
+        getattr(plan, "mtp_history_bytes_per_token", 0) or 0
+    )
+    # A backend that builds its own caches says what they keep once decode
+    # runs (Gemma 4: the full-attention layers per token, the sliding
+    # windows as a fixed part); the planner's figure counts every layer.
+    runtime = getattr(state, "runtime", None)
+    resident_fn = getattr(runtime, "resident_kv_bytes_per_token", None)
+    window_fn = getattr(runtime, "window_cache_bytes", None)
+    resident = int(resident_fn()) + aux if callable(resident_fn) else None
+    fixed = 0
+    if callable(window_fn):
+        fixed = int(window_fn() if prefill_width is None else window_fn(prefill_width))
+    prefill_fn = getattr(runtime, "prefill_kv_bytes_per_token", None)
+    prefill_row = prefill_fn() if callable(prefill_fn) else None
+    prefill_fixed = 0
+    prefill_windows = None
+    if prefill_row is not None:
+        kv_live = int(prefill_row)
+        prefill_fixed = fixed
+        windows_fn = getattr(runtime, "prefill_window_bytes", None)
+        if callable(windows_fn):
+
+            def prefill_windows(prompt: int, new: int) -> int:
+                return int(windows_fn(prompt, new, prefill_width) or 0)
+    return _AdmissionGeometry(
+        live_bytes_per_token=kv_live + aux,
+        paged_bytes_per_token=kv_paged + aux,
+        context_transient_bytes_per_token=int(
+            getattr(plan, "prefill_transient_bytes_per_token", 0) or 0
+        ),
+        flat_transient_bytes=flat,
+        weights_bytes=int(getattr(plan, "model_weights_bytes", 0) or 0),
+        resident_bytes_per_token=resident,
+        resident_fixed_bytes=fixed,
+        prefill_fixed_bytes=prefill_fixed,
+        prefill_windows=prefill_windows,
+        aux_bytes_per_token=aux,
+        kv_quantization=str(getattr(plan, "kv_quantization", "off") or "off"),
+        attention_shape=_attention_shape(runtime),
+    )
+
+
+def _attention_shape(runtime: Any) -> tuple[int, int, int, int] | None:
+    """(query heads, KV heads, key dim, value dim) from the text config."""
+
+    args = _runtime_text_args(runtime)
+    try:
+        heads = int(getattr(args, "num_attention_heads", 0) or 0)
+        kv_heads = int(getattr(args, "num_key_value_heads", 0) or 0) or heads
+        head_dim = int(getattr(args, "head_dim", 0) or 0)
+        if not head_dim and heads:
+            head_dim = int(getattr(args, "hidden_size", 0) or 0) // heads
+    except (TypeError, ValueError):
+        return None
+    if heads <= 0 or kv_heads <= 0 or head_dim <= 0:
+        return None
+    return (heads, kv_heads, head_dim, head_dim)
+
+
+def _runtime_text_args(runtime: Any) -> Any:
+    # A backend that wraps its own target names its text config (Gemma 4's
+    # runtime has no ``model``; its adapter holds the text model).
+    own = getattr(runtime, "text_args", None)
+    if callable(own):
+        args = own()
+        if args is not None:
+            return args
+    model = getattr(runtime, "model", None)
+    text = getattr(model, "language_model", model)
+    args = getattr(text, "args", None)
+    if args is None:
+        args = getattr(getattr(text, "model", None), "args", None)
+    return args
+
+
+def _runtime_has_qsa_indexer(runtime: Any) -> bool:
+    """Flash-Next's QSA hybrids carry an indexer; the 27B's hybrids do not."""
+
+    args = _runtime_text_args(runtime)
+    try:
+        return int(getattr(args, "indexer_n_heads", 0) or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+# Layers whose intermediates a chunk forward holds at once under lazy
+# evaluation: the count the QSA indexer transient uses
+# (memory_plan.QSA_TRANSIENT_LIVE_LAYERS), which reproduced #393's measured
+# peak. On the 27B geometry it gives 0.53 MiB a row, next to the 0.44 MB a
+# row read off Flash-Next's chunk trace (generation._WIDE_PREFILL_FORWARD_BYTES_PER_ROW).
+_ADMISSION_LIVE_LAYERS = 4
+# The least the part that does not grow with the rows is charged: the
+# per-request recurrent boundary snapshots and allocator slack, 1 GiB on
+# Flash-Next (generation._WIDE_PREFILL_FIXED_BYTES).
+_ADMISSION_FIXED_FLOOR_BYTES = 1 * 1024**3
+
+# A dense family's prefill working memory (no routed experts, no QSA
+# indexer: the 27B, Bonsai 2 27B, the 4B and 9B), measured 2026-10-02 on an
+# M5 Max through ``mtplx serve``: MLX's peak over what a chunk leaves
+# resident, with the peak reset before each fresh prompt, in GiB.
+#
+#   rows            59-195     308-345   606-641   1,024       2,048
+#   Qwen 3.5 4B     0.19-0.38  0.69      0.93      1.06-1.24   1.55-1.65
+#   Bonsai 2 27B    0.45-0.74  0.93      1.30      1.70-1.72   2.69-2.72
+#   Qwen 3.8 27B                                   1.52-1.54   2.52-2.55
+#
+# At 1,024 and 2,048 rows it stays flat from 2K to 49K tokens of context. It
+# climbs steeply over the first couple of hundred rows and then by about ten
+# MLP rows (2 x (hidden + 3 x intermediate)) a row, so the bill is the lower
+# of two lines in MLP rows: 0.25 GiB plus 36 a row, and 0.75 GiB plus 10 a
+# row. That covers every reading by 0.09 to 0.25 GiB: 0.37 GiB for a
+# 59-token 4B prompt, 1.84 and 2.94 GiB at 1,024 and 2,048 rows on the 27B
+# geometry, 1.33 and 1.90 on the 4B. 2.12.1 charged every family the 27B's
+# whole-request reserve per 2,048 rows with a 1.9 to 2.2 GiB floor (3.0 GiB
+# at 2,048 rows, 2.3 for a 64-token 4B prompt), which refused short prompts
+# on 8 GB Macs. A family with routed experts keeps that bill until it is
+# measured.
+_DENSE_PREFILL_SHORT_FIXED_BYTES = 256 * 1024**2
+_DENSE_PREFILL_SHORT_MLP_ROWS = 36
+_DENSE_PREFILL_FIXED_BYTES = 768 * 1024**2
+_DENSE_PREFILL_MLP_ROWS = 10
+
+# The chunk widths the admission may narrow a prefill to before it refuses
+# (``_admission_narrow_widths``). From 1,024 rows up a dense family's chunk
+# does not grow with the context. At 512 rows it holds about one more live
+# row per token of context (the 4B: 0.94 GiB at 7K, 1.68 at 32K, 2.22 at
+# 49K; Bonsai 2 27B: 1.21 at 2.4K, 1.53 at 8K), which
+# ``_prefill_forward_bill`` adds, so a 512-row chunk costs less than a
+# 1,024-row one only for short and medium prompts. The admission keeps a
+# narrower width only where it costs less than the width above it. A
+# 7K-token Bonsai prompt took 9.5 s at 2,048 rows, 9.6 s at 1,024 and 9.7 s
+# at 512; a 16K-token 4B prompt 3.4, 3.6 and 4.1 s.
+_ADMISSION_NARROW_PREFILL_WIDTHS = (1024, 512)
+_DENSE_PREFILL_FLAT_WIDTH = 1024
+# A narrower chunk runs slower; one that saves less than this over a wider
+# one is not run in its place when nothing fits.
+_NARROW_CHUNK_MIN_SAVING_BYTES = 128 * 1024**2
+
+
+def _dense_prefill_bill(args: Any, rows: int) -> int | None:
+    """What a prefill forward of ``rows`` rows of a dense family holds at its
+    peak (``_DENSE_PREFILL_FIXED_BYTES``). None for a config without a dense
+    MLP, or with routed experts."""
+
+    def value(name: str) -> int:
+        try:
+            return int(getattr(args, name, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    hidden = value("hidden_size")
+    intermediate = value("intermediate_size")
+    if hidden <= 0 or intermediate <= 0:
+        return None
+    if (
+        value("num_experts_per_tok")
+        or value("top_k_experts")
+        or value("moe_topk")
+        or value("num_experts")
+        or value("n_routed_experts")
+        or value("num_local_experts")
+    ):
+        return None
+    mlp_row = 2 * (hidden + 3 * intermediate)
+    rows = max(1, int(rows))
+    return min(
+        _DENSE_PREFILL_SHORT_FIXED_BYTES + _DENSE_PREFILL_SHORT_MLP_ROWS * mlp_row * rows,
+        _DENSE_PREFILL_FIXED_BYTES + _DENSE_PREFILL_MLP_ROWS * mlp_row * rows,
+    )
+
+
+def _forward_row_bytes(args: Any) -> int | None:
+    """Bytes one row holds at the peak of one layer's forward, for the
+    largest of the layer kinds the geometry has (bf16 activations, float32
+    inside the gated delta rule):
+
+      MLP            input, gate and up projections, the activated product;
+      full attention input, query and output gate (the Qwen3-Next attention
+                     projects both; charged for every family, a few KiB a
+                     row), keys and values, the attention output, the output
+                     projection;
+      gated delta    input, the q/k/v and z projections, the convolved
+                     q/k/v, float32 q, k, v and output, the output
+                     projection;
+      routed MoE     input, the router's float32 scores and their softmax
+                     and top-k over every expert, then for each of the
+                     ``num_experts_per_tok`` experts a row takes its gate, up
+                     and activated product at ``moe_intermediate_size`` and
+                     its output at the hidden size, plus the shared experts'
+                     gate, up and product (``shared_expert_intermediate_size``,
+                     or ``n_shared_experts`` routed-size experts).
+
+    Attention runs fused kernels, so no score matrix is charged: on the 27B
+    geometry the working memory does not grow with the keys (Bonsai 2 27B,
+    2026-09-21: 3.06 GiB over weights and KV at a 4K prompt, 3.08 GiB at
+    16K). None when the config does not describe the layers."""
+
+    def value(name: str) -> int:
+        try:
+            return int(getattr(args, name, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    hidden = value("hidden_size")
+    heads = value("num_attention_heads")
+    if hidden <= 0 or heads <= 0:
+        return None
+    kv_heads = value("num_key_value_heads") or heads
+    head_dim = value("head_dim") or hidden // heads
+
+    def attention(head_size: int, kv: int, kv_arrays: int) -> int:
+        queries = heads * head_size
+        return 2 * (hidden + 2 * queries + kv_arrays * kv * head_size + queries + hidden)
+
+    rows = [attention(head_dim, kv_heads, 2)]
+    # Gemma 4's full-attention layers: their own head size and KV heads,
+    # and one array for keys and values when they are the same.
+    global_head_dim = value("global_head_dim")
+    if global_head_dim > 0:
+        k_eq_v = bool(getattr(args, "attention_k_eq_v", False))
+        global_kv = (value("num_global_key_value_heads") if k_eq_v else 0) or kv_heads
+        rows.append(attention(global_head_dim, global_kv, 1 if k_eq_v else 2))
+    intermediate = value("intermediate_size")
+    if intermediate > 0:
+        if bool(getattr(args, "use_double_wide_mlp", False)) and value(
+            "num_kv_shared_layers"
+        ) > 0:
+            # The KV-shared layers run a double-width MLP (Gemma 4 E-series).
+            intermediate *= 2
+        rows.append(2 * (hidden + 3 * intermediate))
+    # A routed MoE layer (the review of 9c96dd9c: the dense MLP term priced
+    # MoE packs by a field their expert layers do not use). Field names
+    # across the families: Qwen MoE and Qwen3-Next, DeepSeek, Gemma 4.
+    experts_per_token = (
+        value("num_experts_per_tok") or value("top_k_experts") or value("moe_topk")
+    )
+    expert_intermediate = value("moe_intermediate_size") or value(
+        "expert_intermediate_size"
+    )
+    if experts_per_token > 0 and expert_intermediate > 0:
+        experts = (
+            value("num_experts") or value("n_routed_experts") or value("num_local_experts")
+        )
+        shared = value("shared_expert_intermediate_size") or (
+            value("n_shared_experts") * expert_intermediate
+        )
+        rows.append(
+            2
+            * (
+                hidden
+                + experts_per_token * (3 * expert_intermediate + hidden)
+                + 3 * shared
+            )
+            + 4 * 3 * experts
+        )
+    qk = 2 * value("linear_num_key_heads") * value("linear_key_head_dim")
+    v = value("linear_num_value_heads") * value("linear_value_head_dim")
+    if qk > 0 and v > 0:
+        rows.append(2 * (hidden + qk + 2 * v + qk + v + hidden) + 4 * (qk + 2 * v))
+    return max(rows)
+
+
+def _admission_scratch_bytes(
+    state: Any, *, rows: int, prompt_tokens: int, geometry: _AdmissionGeometry
+) -> tuple[int, str]:
+    """The prefill's working memory beyond the KV it writes; never zero.
+
+    QSA hybrids (Flash-Next) are charged the bill the wide-chunk gate uses
+    (``generation._qwen4_wide_prefill_need``): forward intermediates, the
+    recurrent layers' pre-conv streams, the score matrix the dense lane
+    materializes below the sparse crossover, and a fixed part; about 3.5 GiB
+    at 2,048 rows for a 74K prompt.
+
+    A dense family (no routed experts) is charged what was measured on it
+    (``_DENSE_PREFILL_FIXED_BYTES``): 1.84 and 2.94 GiB at 1,024 and 2,048
+    rows on the 27B, 1.33 and 1.90 on the 4B, 0.37 GiB for a 59-token prompt.
+
+    Every other family is charged from its geometry: the rows the forward
+    runs times what a row holds across the live layers
+    (``_forward_row_bytes``), plus a fixed part. The one measurement on the
+    27B geometry is the runtime reserve at the default 2,048-row chunk
+    (Bonsai 2 27B, 2026-09-21: 3.06 to 3.08 GiB over weights and KV from 4K
+    to 16K prompts, docs/BONSAI-2-MEMORY.md). The geometry explains 1.06 GiB
+    of it, and nothing measured says whether the rest is fixed or grows with
+    the rows, so the bill is the larger of the two readings: the rest as a
+    fixed part (never under 1 GiB), which prices a narrow forward, and the
+    reserve per 2,048 rows, which prices a wide one. On the 27B: 2.04 GiB for
+    a 195-token turn, 3.0 GiB at 2,048 rows, 6.0 GiB at 4,096. What #525 saw
+    growing with the context on that family is copies of the KV (the full
+    width contiguous prefill before a quantized repage, a copying restore,
+    the banked snapshot), which ``_admission_growth`` counts as KV. A config
+    the geometry cannot read is charged the reserve per 2,048 rows.
+    """
+
+    rows = max(1, int(rows))
+    runtime = getattr(state, "runtime", None)
+    if runtime is not None and _runtime_has_qsa_indexer(runtime):
+        from mtplx.generation import _qwen4_wide_prefill_need
+
+        bill = _qwen4_wide_prefill_need(
+            runtime,
+            rows=rows,
+            prompt_tokens=max(1, int(prompt_tokens)),
+            per_token=geometry.live_bytes_per_token,
+        )
+        source = "qsa_itemized" if "forward_bytes" in bill else "qsa_flat_bill"
+        return max(1, int(bill["transient_bytes"])), source
+    flat = int(geometry.flat_transient_bytes)
+    flat_share = max(1, flat * rows // _ADMISSION_FLAT_TRANSIENT_ROWS)
+    # A backend whose attention grows with the square of one forward's rows
+    # says how much (Gemma 4's sliding layers: an array mask and one layer's
+    # scores for every query-key pair, measured).
+    attention_fn = getattr(runtime, "prefill_attention_bytes", None)
+    attention = (
+        int(attention_fn(rows, max(0, int(prompt_tokens) - rows)))
+        if callable(attention_fn)
+        else 0
+    )
+    suffix = "+attention" if attention else ""
+    row_bytes = (
+        _forward_row_bytes(_runtime_text_args(runtime)) if runtime is not None else None
+    )
+    if not row_bytes:
+        return flat_share + attention, "flat_per_row" + suffix
+    per_row = _ADMISSION_LIVE_LAYERS * int(row_bytes)
+    fixed = max(
+        _ADMISSION_FIXED_FLOOR_BYTES,
+        flat - per_row * _ADMISSION_FLAT_TRANSIENT_ROWS,
+    )
+    if getattr(runtime, "prefill_scratch_calibration", None):
+        # A backend whose attention builds score blocks (Gemma 4): the
+        # per-2,048-row reserve measured on a fused-attention family does not
+        # describe it; its activations, the fixed part and its measured
+        # attention do.
+        return fixed + per_row * rows + attention, "geometry_calibrated" + suffix
+    dense = _dense_prefill_bill(_runtime_text_args(runtime), rows)
+    if dense:
+        # Measured on this family (``_DENSE_PREFILL_FIXED_BYTES``).
+        return dense + attention, "geometry_measured" + suffix
+    return max(fixed + per_row * rows, flat_share) + attention, "geometry" + suffix
+
+
+def _admission_context_transient_per_token(
+    geometry: _AdmissionGeometry, *, rows: int, scratch_source: str
+) -> int:
+    """The planner's context transient for one forward of ``rows`` rows.
+
+    The planner's term (the QSA indexer's dense-lane chain, per context
+    token) is calibrated at 2,048 rows, and the itemized QSA bill
+    (``generation._qwen4_wide_prefill_need``) already carries the same
+    intermediates for the rows the forward actually runs: the itemized bill
+    is charged alone, and anything else scales the planner's term to its
+    rows (the review of 9c96dd9c: 12.75 GiB of phantom charge at 131K for a
+    195-token suffix on a Mac without the sparse lane)."""
+
+    if scratch_source == "qsa_itemized":
+        return 0
+    return (
+        max(0, int(geometry.context_transient_bytes_per_token))
+        * max(1, int(rows))
+        // _ADMISSION_PLANNER_TRANSIENT_ROWS
+    )
+
+
+def _admission_restore_copies_prefix(
+    entry: Any, restore_mode: str, session_id: str | None = None
+) -> bool:
+    """Whether restoring from ``entry`` puts a second copy of its prefix in memory.
+
+    A clone restore installs views of the banked arrays (or copies them
+    outright), and the first write into the restored cache copies every
+    buffer a view still aliases (MLX copy-on-write): the reused prefix
+    becomes new memory next to the banked copy. A lease hands the entry's
+    live cache over and costs nothing only when no snapshot view aliases
+    that cache: a lease-only entry (its snapshot was over the per-session
+    cap), or an entry whose snapshot owns its buffers (not lazy, or
+    settled). A lazy snapshot beside a live cache, which every
+    generation-final commit of a coding-agent turn leaves, copies on the
+    first write like a clone. (#499, 48 GB: 38.5 GiB active = 19.85 GiB of
+    weights + three copies of a 96K conversation at 64 KiB a token.)
+    A lease-only entry is its conversation's only copy: its own session
+    takes it in place, and a request of another session (a subagent sharing
+    the prefix) is served a copy while the owner keeps its lease
+    (``session_bank._lease_owned_by``).
+    """
+
+    if entry is None:
+        return True
+    if str(restore_mode or "clone") != "reference":
+        return True
+    if getattr(entry, "cache_ref", None) is None:
+        # Nothing to lease: the restore clones the snapshot, or misses.
+        return True
+    if getattr(entry, "live_ref_only", False):
+        from mtplx.session_bank import _lease_owned_by
+
+        return not _lease_owned_by(entry, session_id)
+    if not getattr(entry, "lazy_kv", False):
+        return False
+    return getattr(entry, "snapshot_settled_at", None) is None
+
+
+# The shortest answer a request is still worth running for: below it the
+# request is refused before its prefill instead of capped.
+_ANSWER_ROOM_FLOOR_TOKENS = 1024
+
+
+def _answer_room(
+    state: Any,
+    *,
+    prompt_ids: Sequence[int],
+    max_new_tokens: int,
+    mtp_depth: int,
+    session_bank: Any | None,
+    session_id: str | None,
+    growth: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Room for the whole answer, checked before the prefill.
+
+    The one-copy store (Flash-Next's fixed-M4 lane) grows the conversation's
+    buffers while the answer decodes, and the prefill admission prices only
+    the prefill and the start of decode (``growth``, what it settled on).
+    Here the longest answer the request may write (its max_tokens, inside
+    the served window) is priced against what the engine line leaves after
+    the prefill, counting what the session bank would give back: the bank's
+    other conversations are released only if the answer grows into their
+    room (generation._qwen4_fixed_m4_layer_fits), so an answer that stays
+    short evicts nothing.
+
+    None when the answer fits. Otherwise a receipt with ``answer_token_cap``
+    when a shorter answer fits (the request runs with that limit and says so
+    if it reaches it), or ``refused`` when not even
+    ``_ANSWER_ROOM_FLOOR_TOKENS`` do, before any prefill.
+    """
+
+    runtime = getattr(state, "runtime", None)
+    if not one_copy_runtime(runtime) or not isinstance(growth, Mapping):
+        return None
+    if bool(getattr(state, "allow_swap", False)):
+        return None
+    caps = getattr(state, "metal_memory_caps", None)
+    limit = int(caps.get("memory_limit_bytes") or 0) if isinstance(caps, dict) else 0
+    live_w = int(_admission_geometry(state).live_bytes_per_token)
+    if limit <= 0 or live_w <= 0:
+        return None
+    from mtplx.generation import (
+        _qwen4_fixed_m4_promotion_bytes_per_token,
+        _qwen4_qsa_layer_count,
+    )
+
+    prompt_tokens = len(prompt_ids)
+    depth = max(0, int(mtp_depth or 0))
+    requested = max(0, int(max_new_tokens))
+    # The window this server executes (the one Pi and OpenCode are told).
+    window = int(served_execution_window(state).get("tokens") or 0)
+    answer_rows = requested + depth
+    if window > 0:
+        answer_rows = min(answer_rows, max(0, window - prompt_tokens))
+    slack_rows = int(growth.get("slack_bytes") or 0) // live_w
+    extra_rows = max(0, answer_rows - slack_rows)
+    if extra_rows <= 0:
+        return None
+    # The bank grows one layer at a time: the last growth holds one layer's
+    # new banks beside the old ones.
+    layers = max(1, _qwen4_qsa_layer_count(runtime))
+    transient = (
+        (prompt_tokens + answer_rows)
+        * _qwen4_fixed_m4_promotion_bytes_per_token(runtime)
+        // layers
+    )
+    need = extra_rows * live_w + transient
+    stats = _mlx_memory_stats_live()
+    if _allocator_reading_failure(stats) is not None:
+        return None
+    engine = int(stats.get("active_memory_bytes") or 0)
+    line = int(limit * _PREFILL_ADMISSION_PRESSURE_FRACTION)
+    after_prefill = engine + int(growth.get("decode_start_bytes") or 0)
+    reclaimable = 0
+    reclaim_fn = getattr(session_bank, "reclaimable_nbytes", None)
+    if callable(reclaim_fn):
+        keep = set(_in_flight_session_ids(state))
+        if session_id:
+            keep.add(str(session_id))
+        reclaimable = int(reclaim_fn(keep_session_ids=keep, protect_tokens=list(prompt_ids)))
+    room = line - after_prefill + reclaimable
+    if need <= room:
+        return None
+    receipt: dict[str, Any] = {
+        "action": "answer_room",
+        "prompt_tokens": int(prompt_tokens),
+        "requested_answer_tokens": int(requested),
+        "window_tokens": int(window) if window > 0 else None,
+        "answer_rows": int(answer_rows),
+        "slack_rows": int(slack_rows),
+        "need_bytes": int(need),
+        "room_bytes": int(room),
+        "reclaimable_bytes": int(reclaimable),
+        "engine_bytes": int(engine),
+        "after_prefill_bytes": int(after_prefill),
+        "line_bytes": int(line),
+        "limit_bytes": int(limit),
+    }
+    cap = slack_rows + max(0, (room - transient) // live_w) - depth
+    if cap >= min(requested, _ANSWER_ROOM_FLOOR_TOKENS):
+        receipt["answer_token_cap"] = int(min(cap, requested))
+        return receipt
+    receipt["refused"] = True
+    return receipt
+
+
+def _answer_room_refusal(receipt: Mapping[str, Any]) -> HTTPException:
+    """The 507 for a prompt that leaves no room for even a short answer."""
+
+    gib = float(1024**3)
+    short = max(0, int(receipt.get("need_bytes") or 0) - int(receipt.get("room_bytes") or 0))
+    message = (
+        "insufficient memory: this conversation "
+        f"({int(receipt.get('prompt_tokens') or 0):,} tokens) leaves no room "
+        f"for an answer; it needs about {short / gib:.1f} GiB more than the "
+        "engine can give it after releasing the other conversations' caches. "
+        "The request was refused before prefill. Start a new conversation, or "
+        "close other apps and try again."
+    )
+    return HTTPException(
+        status_code=507,
+        detail={
+            "message": message,
+            "code": "insufficient_memory",
+            "memory": _json_safe(dict(receipt)),
+        },
+    )
+
+
+def _lease_cache_shape(entry: Any) -> dict[str, Any] | None:
+    """What a lease of ``entry`` extends in place: its live cache's paged
+    layers, their allocated capacity and block size. None when the entry
+    holds no live cache to read; ``{"paged": False}`` when that cache has no
+    paged layers."""
+
+    cache = getattr(entry, "cache_ref", None)
+    if not isinstance(cache, (list, tuple)):
+        return None
+    capacities: list[int] = []
+    working: list[int] = []
+    block_size = 0
+    for layer in cache:
+        if getattr(layer, "allocated_blocks", None) is None:
+            continue
+        try:
+            capacities.append(int(layer.capacity))
+            block_size = int(layer.block_size)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        # Decode's working copy beside quantized pages (the q4 bank, the q8
+        # mirror): a lease extends the one it already holds.
+        rows_fn = getattr(layer, "kv_quant_working_rows", None)
+        working.append(int(rows_fn()) if callable(rows_fn) else 0)
+    if not capacities:
+        return {"paged": False}
+    return {
+        "paged": True,
+        "capacity_tokens": min(capacities),
+        "paged_layers": len(capacities),
+        "block_size": block_size,
+        "working_rows": min(working) if working else 0,
+    }
+
+
+def _admission_quant_working(
+    geometry: _AdmissionGeometry,
+    *,
+    bits: int,
+    prompt_tokens: int,
+    reused_tokens: int,
+    out_rows: int,
+    leased_paged: bool,
+    repages: bool,
+    capacity_tokens: int,
+    existing_rows: int,
+    block_size: int,
+    prefill_chunk_tokens: int | None,
+    verify_tokens: int,
+) -> tuple[int, dict[str, Any]]:
+    """What decode's working copy beside quantized pages adds for this
+    request, priced the way the cache builds it (the review of 23a94abf: the
+    whole prefix was charged whether the copy already existed or would never
+    be built; a 150K lease with its q4 bank was charged 2.75 GiB again, and
+    a one-token q8 extension on the kernel route 9.16 GiB of mirror).
+
+    The route latches at the request's first call on the quantized pages
+    (``cache_state.kv_quant_decode_route``): a lease's suffix prefill, from
+    the reused prefix; a repaged prompt's decode, from the prompt's end; a
+    prompt paged from the start, at its first chunk. q4 builds its
+    head-major bank only on the kernel route and keeps it across requests.
+    q8 builds its bf16 mirror on every call the kernel does not take (the
+    dequant route, or a call wider than the kernel's query rows: a suffix
+    prefill chunk, a verify burst), and a request that latches the kernel
+    releases the mirror it found. Growth follows the cache's own rule
+    (``kv_quant_working_copy_peak_rows``), so a copy that already holds the
+    request's reach adds nothing.
+    """
+
+    from mtplx.cache_state import (
+        kv_quant_decode_route,
+        kv_quant_kernel_q_len,
+        kv_quant_working_copy_peak_rows,
+    )
+
+    P = max(0, int(prompt_tokens))
+    R = min(P, max(0, int(reused_tokens)))
+    M = P - R
+    aux_w = max(0, int(geometry.aux_bytes_per_token))
+    if bits == 8:
+        width = max(0, int(geometry.live_bytes_per_token) - aux_w)
+    else:
+        width = max(0, int(geometry.paged_bytes_per_token) - aux_w)
+    verify = max(1, int(verify_tokens))
+    chunk = max(1, int(prefill_chunk_tokens)) if prefill_chunk_tokens else max(1, M)
+    reach = P + max(0, int(out_rows))
+    shape = geometry.attention_shape
+    if leased_paged:
+        # The suffix's body chunks, then its last token, on the pages.
+        body_q = min(max(0, M - 1), chunk)
+        route_offset = R + max(1, body_q)
+        prefill_offset: int | None = route_offset
+    elif repages:
+        # The prefill runs in the contiguous cache; decode is the first call.
+        body_q = 0
+        route_offset = P + verify
+        prefill_offset = None
+    else:
+        body_q = min(max(0, P - 1), chunk)
+        route_offset = max(1, body_q)
+        prefill_offset = route_offset
+    if shape is None:
+        # An unknown attention shape prices the route that builds most: the
+        # q4 bank (kernel), the q8 mirror (dequant).
+        route = "kernel" if bits == 4 else "dequant"
+    else:
+        route = kv_quant_decode_route(
+            bits, route_offset=route_offset, attention_shape=shape
+        )
+    kernel_q = (
+        kv_quant_kernel_q_len(bits, shape)
+        if route == "kernel" and shape is not None
+        else 0
+    )
+    detail: dict[str, Any] = {"route": route, "kernel_q_len": int(kernel_q)}
+    if bits == 4:
+        if route != "kernel":
+            return 0, {**detail, "builds": None, "rows": 0}
+        # Kernel calls (decode's, a lease's one-token tail) build the bank
+        # from the prompt's end and extend it through the reservation.
+        existing, first, last = int(existing_rows), P, reach
+        builds = "q4_head_major_bank"
+    elif route == "dequant":
+        existing = int(existing_rows)
+        first = prefill_offset if prefill_offset is not None else P + verify
+        last = reach
+        builds = "q8_bf16_mirror"
+    else:
+        prefill_declined = body_q > kernel_q
+        decode_declined = verify > kernel_q
+        if not (prefill_declined or decode_declined):
+            return 0, {**detail, "builds": None, "rows": 0}
+        # The latch released any earlier mirror; the declined calls rebuild
+        # it: through the prompt for a wide suffix chunk, through the
+        # reservation for a wide verify.
+        existing = 0
+        first = prefill_offset if prefill_declined and prefill_offset else P + verify
+        last = reach if decode_declined else P
+        builds = "q8_bf16_mirror"
+    rows = kv_quant_working_copy_peak_rows(
+        existing_rows=existing,
+        first_offset=first,
+        last_offset=last,
+        capacity_rows=max(int(capacity_tokens), 0),
+        block_size=max(1, int(block_size)),
+    )
+    return int(rows) * width, {
+        **detail,
+        "builds": builds,
+        "rows": int(rows),
+        "existing_rows": int(existing),
+    }
+
+
+def _admission_growth(
+    geometry: _AdmissionGeometry,
+    *,
+    prompt_tokens: int,
+    reused_tokens: int,
+    restore_copies_prefix: bool,
+    layout: str,
+    source_layout: str | None,
+    output_tokens: int,
+    publish: bool,
+    scratch_bytes: int,
+    lease: Mapping[str, Any] | None = None,
+    context_transient_bytes_per_token: int | None = None,
+    prefill_chunk_tokens: int | None = None,
+    verify_tokens: int = 1,
+    restore_fixed_bytes: int | None = None,
+    publish_bytes: int | None = None,
+    slack_rows: int = 0,
+) -> dict[str, Any]:
+    """New memory one request needs at its peak, on top of what is measured.
+
+    Three moments, and the largest is the request's growth. They do not
+    overlap: the prefill's scratch is freed before the repage, and the
+    contiguous copy before decode.
+
+      prefill end   the rows the prefill writes (the reused prefix too, when
+                    the restore copies it), the QSA dense-lane transient that
+                    grows with the context, and the family scratch;
+      repage        those rows plus the paged copy the repage fills
+                    (quantized KV, or a prompt past the dense ceiling), with
+                    the paged output reservation;
+      decode start  the decode cache, plus the copy decode's first write
+                    makes of every buffer a banked snapshot of the prompt
+                    still aliases (store-on-prefill, the prompt-prefix
+                    commit). With quantized KV, decode also keeps a working
+                    copy beside the pages (q8: a bf16 mirror at full width;
+                    q4: a head-major copy of the quantized pages), and the
+                    snapshot reads the cache's ``state``, which dequantizes
+                    to full width: 15.3 GiB for a 250K-token 27B prompt,
+                    not the 4.9 GiB of its q4 pages (the review of
+                    9c96dd9c). The working copy is charged only when
+                    this request builds or grows it
+                    (``_admission_quant_working``).
+
+    Nothing already resident is added again: the restore source's own
+    snapshot is inside the measured bytes, and a pure lease writes into the
+    rows it already holds. A lease of a paged cache (``lease``, read off the
+    live cache by ``_lease_cache_shape``) grows only when its allocated
+    capacity cannot hold the prompt or the request's reservation, and then
+    by the cache's own geometric step (``cache_state.paged_grown_blocks``),
+    with one layer's arrays copied at a time; zero when it fits (the review
+    of 9c96dd9c: a 196,608-token capacity grows to 262,144 for a
+    196,609-token prompt, 4 GiB on the 27B, where the old model charged three
+    rows, and a lease with room was charged its reservation again).
+
+    The one-copy store (``mtplx/one_copy.py``) changes two terms. Its prefill
+    writes the attention buffers at the verifier bank's rows, the answer's
+    reserve rounded up to the capacity bucket (``slack_rows`` past the
+    prompt), so those rows are allocated with the prompt. And it publishes a
+    prompt as a lease on the live cache plus one recurrent anchor
+    (``publish_bytes``): no snapshot aliases the buffers decode writes, so
+    nothing is copied at decode's first write.
+    """
+
+    P = max(0, int(prompt_tokens))
+    R = min(max(0, int(reused_tokens)), P)
+    M = P - R
+    live_w = max(0, int(geometry.live_bytes_per_token))
+    paged_w = max(0, int(geometry.paged_bytes_per_token))
+    restore_rows = R if restore_copies_prefix else 0
+    new_rows = restore_rows + M
+    contiguous = layout in {"contiguous_dense_decode", "contiguous_then_repage"}
+    lease = lease if (R > 0 and not restore_copies_prefix) else None
+    if lease is not None:
+        # The lease's own cache says whether it is paged.
+        leased_paged = bool(lease.get("paged"))
+    else:
+        # A lease of a cache that was already repaged extends it in place.
+        leased_paged = (
+            R > 0
+            and not restore_copies_prefix
+            and source_layout == "contiguous_then_repage"
+        )
+    repages = layout == "contiguous_then_repage" and not leased_paged
+    paged_live = repages or leased_paged or not contiguous
+    out_rows = max(0, int(output_tokens)) if paged_live else 0
+    lease_transient = 0
+    lease_capacity_after = None
+    if leased_paged and lease is not None and lease.get("capacity_tokens") is not None:
+        from mtplx.cache_state import paged_lease_capacity_after
+
+        aux_w = max(0, int(geometry.aux_bytes_per_token))
+        page_w = max(0, paged_w - aux_w)
+        capacity = int(lease["capacity_tokens"])
+        lease_capacity_after = paged_lease_capacity_after(
+            capacity,
+            int(lease.get("block_size") or 16),
+            prompt_tokens=P,
+            reserved_tokens=P + out_rows,
+            repages=layout == "contiguous_then_repage",
+        )
+        grown = max(0, lease_capacity_after - capacity)
+        if grown:
+            # Each layer's grow concatenates its pages with the new blocks:
+            # the old arrays live beside the new ones one layer at a time.
+            lease_transient = (
+                lease_capacity_after * page_w // max(1, int(lease.get("paged_layers") or 1))
+            )
+        row_width = paged_w
+        restore_fixed = 0
+        live_prefill = grown * page_w + (M + out_rows) * aux_w
+    elif contiguous and not leased_paged:
+        # A restored prefix is what the banked cache keeps (the resident
+        # width), with the part it keeps whatever the length (Gemma 4's
+        # windows); the rows this prefill writes are at the live width. A
+        # prefill whose live width leaves that part out (Gemma 4's chunked
+        # prefill) builds it in its own caches: the windows it leaves
+        # (``prefill_windows``: its last forward after the kept window, at
+        # this geometry's width). A restore copies the source entry's own
+        # windows (``restore_fixed_bytes``, which a wider chunk left
+        # larger), and the prefill's windows replace them layer by layer, so
+        # the larger of the two is held.
+        row_width = geometry.resident_width
+        own_windows = geometry.prefill_windows is not None
+        new_fixed = int(geometry.prefill_windows(P, M)) if own_windows and M else 0
+        restore_fixed = 0
+        if restore_rows:
+            restore_fixed = int(geometry.resident_fixed_bytes)
+            if own_windows and restore_fixed_bytes is not None:
+                restore_fixed = int(restore_fixed_bytes)
+            held_fixed = max(restore_fixed, new_fixed)
+        elif own_windows:
+            held_fixed = new_fixed
+        else:
+            held_fixed = int(geometry.prefill_fixed_bytes) if M else 0
+        live_prefill = restore_rows * row_width + held_fixed + M * live_w
+    else:
+        row_width = paged_w
+        restore_fixed = 0
+        live_prefill = (new_rows + out_rows) * paged_w
+    slack = max(0, int(slack_rows)) * live_w if M > 0 else 0
+    live_prefill += slack
+    transient_per_token = (
+        geometry.context_transient_bytes_per_token
+        if context_transient_bytes_per_token is None
+        else context_transient_bytes_per_token
+    )
+    context_transient = P * max(0, int(transient_per_token)) if M > 0 else 0
+    scratch = max(0, int(scratch_bytes))
+    prefill_end = live_prefill + context_transient + scratch + lease_transient
+    paged_copy = (P + out_rows) * paged_w if repages else 0
+    repage = live_prefill + paged_copy if repages else 0
+    quant = str(geometry.kv_quantization or "off").lower()
+    quantized = paged_live and quant in {"q4", "q8"}
+    quant_working = 0
+    quant_detail: dict[str, Any] = {}
+    if quantized:
+        if leased_paged and lease_capacity_after is not None:
+            capacity = int(lease_capacity_after)
+        elif leased_paged and lease is not None and lease.get("capacity_tokens"):
+            capacity = int(lease["capacity_tokens"])
+        else:
+            capacity = P + out_rows
+        quant_working, quant_detail = _admission_quant_working(
+            geometry,
+            bits=8 if quant == "q8" else 4,
+            prompt_tokens=P,
+            reused_tokens=R,
+            out_rows=out_rows,
+            leased_paged=leased_paged,
+            repages=repages,
+            capacity_tokens=capacity,
+            existing_rows=(
+                int(lease.get("working_rows") or 0)
+                if leased_paged and lease is not None
+                else 0
+            ),
+            block_size=int((lease or {}).get("block_size") or 16),
+            prefill_chunk_tokens=prefill_chunk_tokens,
+            verify_tokens=verify_tokens,
+        )
+    if repages:
+        live_decode = paged_copy + quant_working
+        live_total = paged_copy
+    elif paged_live:
+        live_decode = live_prefill + quant_working
+        live_total = (P + out_rows) * paged_w
+    else:
+        live_decode = live_prefill
+        windows_after = int(geometry.resident_fixed_bytes)
+        if contiguous and geometry.prefill_windows is not None:
+            # What the pre-decode clone keeps: the prefill's windows, or the
+            # restored entry's when nothing was prefilled.
+            if M:
+                windows_after = int(geometry.prefill_windows(P, M))
+            elif restore_rows and restore_fixed_bytes is not None:
+                windows_after = int(restore_fixed_bytes)
+        live_total = P * geometry.resident_width + windows_after
+    if quantized:
+        # The snapshot holds the prompt dequantized (q4), or views of the q8
+        # mirror that decode's first write copies: full width either way.
+        live_total = P * live_w
+    if not publish:
+        publish_copy = 0
+    elif publish_bytes is not None:
+        publish_copy = max(0, int(publish_bytes))
+    else:
+        publish_copy = live_total
+    decode_start = live_decode + publish_copy
+    return {
+        "layout": layout,
+        "reused_tokens": int(R),
+        "miss_tokens": int(M),
+        "restore_copy_bytes": int(restore_rows * row_width + restore_fixed),
+        "live_prefill_bytes": int(live_prefill),
+        "context_transient_bytes": int(context_transient),
+        "scratch_bytes": int(scratch),
+        "repage_copy_bytes": int(paged_copy),
+        "output_reserve_bytes": int(out_rows * paged_w),
+        "quant_working_bytes": int(quant_working),
+        "quant_working": quant_detail or None,
+        "publish_copy_bytes": int(publish_copy),
+        "slack_bytes": int(slack),
+        "lease_capacity_tokens": (
+            int(lease["capacity_tokens"])
+            if lease is not None and lease.get("capacity_tokens") is not None
+            else None
+        ),
+        "lease_capacity_after_tokens": lease_capacity_after,
+        "lease_grow_transient_bytes": int(lease_transient),
+        "prefill_end_bytes": int(prefill_end),
+        "repage_bytes": int(repage),
+        "decode_start_bytes": int(decode_start),
+        "growth_bytes": int(max(prefill_end, repage, decode_start)),
+    }
+
+
+def _live_session_prefix_tokens(
+    state: Any, prompt_ids: list[int], bank: Any
+) -> int:
+    """Reusable tokens the engine's live sessions serve for this prompt.
+
+    Asks the ladder session resolution asks (exact, then pending-postcommit
+    near prefix, then best common prefix), the non-exact answers rewound to
+    the block floor the bank estimate uses, so the reuse a request achieves
+    is never more optimistic than resolution's own match. A session is
+    credited only what the bank still holds for this prompt
+    (``SessionBank.session_coverage_tokens``), or its whole match while a
+    pending postcommit is about to put it: a session record keeps its
+    committed tokens after the bank lets go of the state behind them, and
+    those tokens alone would make a cold prefill look warm.
+
+    An image prompt is passed in its content-keyed view (the bank's view),
+    and no credit ever ends inside an image
+    (``vision.splice.image_safe_restore_len``, the rule every restore obeys).
+    """
+
+    from mtplx.vision.splice import image_safe_restore_len
+
+    sessions = getattr(state, "sessions", None)
+    if sessions is None:
+        return 0
+    coverage_fn = getattr(bank, "session_coverage_tokens", None)
+
+    def credit(session: Any, matched_tokens: int) -> int:
+        matched_tokens = image_safe_restore_len(
+            prompt_ids, matched_tokens, reforwards_last_token=True
+        )
+        session_id = getattr(session, "session_id", None)
+        if not callable(coverage_fn) or not session_id:
+            return int(matched_tokens)
+        pending = getattr(session, "has_pending_postcommit", None)
+        if callable(pending) and pending():
+            return int(matched_tokens)
+        return min(int(matched_tokens), int(coverage_fn(session_id, prompt_ids)))
+
+    live_tokens = 0
+    try:
+        exact_fn = getattr(sessions, "longest_prefix_session", None)
+        live = exact_fn(prompt_ids) if callable(exact_fn) else None
+        if live is not None:
+            live_tokens = credit(
+                live, len(getattr(live, "committed_token_ids", ()) or ())
+            )
+        if live_tokens <= 0:
+            near_fn = getattr(sessions, "pending_near_prefix_session", None)
+            if callable(near_fn):
+                near, matched = near_fn(prompt_ids)
+                if near is not None:
+                    live_tokens = credit(
+                        near, _block_restorable_prefix_tokens(int(matched))
+                    )
+        if live_tokens <= 0:
+            common_fn = getattr(sessions, "best_common_prefix_session", None)
+            if callable(common_fn):
+                shared, matched = common_fn(prompt_ids)
+                if shared is not None:
+                    live_tokens = credit(
+                        shared, _block_restorable_prefix_tokens(int(matched))
+                    )
+    except Exception:
+        live_tokens = 0
+    return int(live_tokens)
+
+
+def _in_flight_session_ids(state: Any) -> set[str]:
+    ids: set[str] = set()
+    try:
+        in_flight = getattr(getattr(state, "dashboard", None), "in_flight", None)
+        if in_flight is not None:
+            ids |= {str(sid) for sid in in_flight.session_ids() if sid}
+    except Exception:
+        pass
+    try:
+        fn = getattr(getattr(state, "sessions", None), "in_flight_session_ids", None)
+        if callable(fn):
+            ids |= {str(sid) for sid in fn() if sid}
+    except Exception:
+        pass
+    return ids
+
+
+def _merge_release_receipts(rounds: list[dict[str, Any]]) -> dict[str, Any]:
+    merged: dict[str, Any] = {
+        "rounds": len(rounds),
+        "sessions": [],
+        "entries": 0,
+        "held_bytes": 0,
+        "dropped_entries": 0,
+        "persistence_cancelled": 0,
+        "queued_persistence_entries": 0,
+        "queued_persistence_bytes": 0,
+        "session_records_dropped": [],
+        "postcommits_aborted": 0,
+    }
+    for receipt in rounds:
+        merged["sessions"].extend(receipt.get("sessions") or ())
+        for key in (
+            "entries",
+            "held_bytes",
+            "dropped_entries",
+            "persistence_cancelled",
+            "queued_persistence_entries",
+            "queued_persistence_bytes",
+            "postcommits_aborted",
+        ):
+            merged[key] += int(receipt.get(key) or 0)
+        merged["session_records_dropped"].extend(
+            receipt.get("session_records_dropped") or ()
+        )
+        for key in ("protected_restore_source_tokens", "kept_sessions"):
+            if receipt.get(key) is not None:
+                merged[key] = receipt.get(key)
+    merged["sessions"] = merged["sessions"][:16]
+    return merged
+
+
+def _admission_holders(
+    *,
+    bank: Any,
+    after: Mapping[str, Any],
+    geometry: _AdmissionGeometry,
+    session_id: str | None,
+    in_flight_ids: set[str],
+) -> dict[str, Any]:
+    """What holds the engine's memory once reclamation is done (the 507)."""
+
+    fields = after.get("fields") or {}
+    holders: dict[str, Any] = {
+        "weights_bytes": int(geometry.weights_bytes),
+        "allocator_active_bytes": int(after.get("active") or 0),
+        "allocator_pool_bytes": int(after.get("cache") or 0),
+        "host_overhang_bytes": fields.get("host_overhang_bytes"),
+        "host_allowance_bytes": fields.get("host_allowance_bytes"),
+        "host_overhang_charged_bytes": int(
+            fields.get("host_overhang_charged_bytes") or 0
+        ),
+        "bank_bytes": None,
+        "sessions": [],
+        "in_flight_bytes": 0,
+        "queued_persistence_bytes": 0,
+    }
+    if bank is None:
+        return holders
+    try:
+        holders["bank_bytes"] = int(bank.total_nbytes)
+        # Entries out of RAM a queued settle or SSD encode still holds (an
+        # in-flight session's, which reclamation spares): they go when the
+        # idle lane runs after the requests in flight finish.
+        holders["queued_persistence_bytes"] = int(
+            getattr(bank, "queued_persistence_bytes", 0) or 0
+        )
+        rows_fn = getattr(bank, "held_by_session", None)
+        rows = list(rows_fn()) if callable(rows_fn) else []
+    except Exception as exc:
+        holders["bank_error"] = repr(exc)
+        return holders
+    for row in rows:
+        sid = row.get("session_id")
+        if sid and sid == session_id:
+            why = "this_request"
+        elif sid and sid in in_flight_ids:
+            why = "in_flight"
+            holders["in_flight_bytes"] += int(row.get("held_bytes") or 0)
+        else:
+            why = "restore_source_or_not_reached"
+        holders["sessions"].append({**row, "held_because": why})
+    holders["sessions"] = holders["sessions"][:8]
+    return holders
+
+
+def _admission_retry_verdict(
+    receipt: Mapping[str, Any],
+    holders: Mapping[str, Any],
+    *,
+    limit: int,
+    growth: int,
+    weights: int,
+) -> tuple[bool, str]:
+    """Whether the same request can succeed later, and when.
+
+    Engine line: the weights plus this prompt's growth past the limit can
+    never fit; in-flight requests give their memory back when they finish,
+    and the queued SSD writes reclamation spared (an in-flight session's)
+    when the idle lane runs after them; host memory outside MLX past its
+    allowance shrinks as queued writes finish and all of it returns with a
+    restart, which a retry cannot count on; otherwise what is left is the
+    model, the prompt's own restore sources and requests in flight, and only
+    a shorter prompt fits. Whole-Mac line: in-flight work and queued writes
+    finishing, or other apps giving memory back.
+    """
+
+    in_flight = int(holders.get("in_flight_bytes") or 0)
+    queued = int(holders.get("queued_persistence_bytes") or 0)
+    later = in_flight + queued
+    if receipt.get("refusal_reason") == "projected_over_limit_after_reclamation":
+        over = int(receipt.get("projected_bytes_after") or 0) - int(limit)
+        if weights > 0 and weights + growth > limit:
+            return False, "never_at_this_limit"
+        if in_flight >= over:
+            return True, "after_in_flight_requests_finish"
+        if queued > 0 and later >= over:
+            return True, "after_background_work_finishes"
+        charged = int(holders.get("host_overhang_charged_bytes") or 0)
+        if charged > 0 and later + charged >= over:
+            return False, "after_host_memory_returns"
+        return False, "not_without_a_shorter_prompt"
+    short = int(receipt.get("system_shortfall_bytes_after") or 0)
+    if in_flight >= short > 0:
+        return True, "after_in_flight_requests_finish"
+    if queued > 0 and later >= short > 0:
+        return True, "after_background_work_finishes"
+    return True, "after_other_apps_free_memory"
+
+
+def _admission_kept_rows(
+    rows: Iterable[Mapping[str, Any]], *, reused_tokens: int
+) -> list[dict[str, Any]]:
+    """The one same-conversation entry the admission keeps: the one that
+    shares the most of the prompt, when that is more than the restore reuses
+    (the restore source is protected already, and a sibling holding no more
+    of the prompt duplicates state that stays). Of equals, the smaller entry
+    (it holds the same prompt state in fewer bytes), then the one in RAM."""
+
+    candidates = [
+        dict(row)
+        for row in rows
+        if int(row.get("shared_tokens") or 0) > int(reused_tokens or 0)
+    ]
+    if not candidates:
+        return []
+    best = max(
+        candidates,
+        key=lambda row: (
+            int(row.get("shared_tokens") or 0),
+            -int(row.get("tokens") or 0),
+            bool(row.get("resident")),
+        ),
+    )
+    return [best]
+
+
+def _admission_move_own_durable_entries(
+    session_bank: Any | None,
+    *,
+    session_id: str | None,
+    probe_ids: Sequence[int],
+    restore_keys: Any,
+    reused_tokens: int,
+) -> dict[str, Any] | None:
+    """This conversation's RAM entries that the SSD cache has published and
+    the prompt neither restores from nor continues (``restore_plan`` keys and
+    ``same_conversation_entries``), moved to the SSD cache: only RAM is
+    given up, a later restore reads them back. None when nothing moved.
+
+    Only while the SSD cache restores: a write-only one publishes but never
+    reads back, so there the RAM copy is the only one a later turn can use
+    (the review of 425ffc58)."""
+
+    if not bool(getattr(getattr(session_bank, "cold_tier", None), "restorable", False)):
+        return None
+    keys_fn = getattr(session_bank, "session_entry_keys", None)
+    move_fn = getattr(session_bank, "move_durable_entries_to_ssd", None)
+    if not session_id or not callable(keys_fn) or not callable(move_fn):
+        return None
+    keep = {tuple(key) for key in (restore_keys or ())}
+    same_conversation_fn = getattr(session_bank, "same_conversation_entries", None)
+    if callable(same_conversation_fn):
+        keep.update(
+            tuple(row["key"])
+            for row in _admission_kept_rows(
+                same_conversation_fn(session_id, list(probe_ids)) or (),
+                reused_tokens=reused_tokens,
+            )
+        )
+    keys = [key for key in keys_fn(session_id) if tuple(key) not in keep]
+    if not keys:
+        return None
+    moved = move_fn(keys, reason="prefill_admission_own_session_to_ssd")
+    if not int((moved or {}).get("entries") or 0):
+        return None
+    return dict(moved)
+
+
+def _release_own_unusable_entries(
+    *,
+    session_bank: Any | None,
+    session_id: str | None,
+    prompt_ids: Sequence[int],
+    vision_splice: Any | None,
+    restore_identity: Mapping[str, Any] | None,
+    reason: str,
+) -> dict[str, Any] | None:
+    """The admission's step 7 for a request already past it: this request's
+    own conversation's RAM entries that it does not restore from, other than
+    its same-conversation entry. Called from the request's own thread, which
+    holds the session's slot (no ownership hold)."""
+
+    release = getattr(session_bank, "release_sessions", None)
+    if session_bank is None or not session_id or not callable(release):
+        return None
+    probe_ids = list(prompt_ids)
+    if vision_splice is not None:
+        from mtplx.vision.splice import vision_bank_key_ids
+
+        keyed_ids = vision_bank_key_ids(list(prompt_ids), vision_splice)
+        if keyed_ids is None:
+            return None
+        probe_ids = list(keyed_ids)
+    kwargs: dict[str, Any] = {
+        "only_session_ids": {str(session_id)},
+        "protect_tokens": probe_ids,
+        "restore_identity": dict(restore_identity or {}),
+        "reason": reason,
+    }
+    same_conversation_fn = getattr(session_bank, "same_conversation_entries", None)
+    if callable(same_conversation_fn):
+        kept = _admission_kept_rows(
+            same_conversation_fn(session_id, probe_ids) or (), reused_tokens=0
+        )
+        kept_keys = {tuple(row["key"]) for row in kept}
+        if kept_keys:
+            kwargs["protect_keys"] = kept_keys
+    return release(None, **kwargs)
+
+
+def _kept_conversation_retry_verdict(
+    receipt: dict[str, Any],
+    kept_resident: list[Mapping[str, Any]],
+    *,
+    can_succeed: bool,
+    when: str,
+) -> tuple[bool, str]:
+    """The retry verdict when this conversation's own kept state is what
+    does not fit beside the request.
+
+    The admission never deletes a same-conversation entry: one the SSD cache
+    has published leaves RAM before a refusal, one still in RAM is not on disk
+    yet. When the generic verdict says nothing else would free enough, the
+    answer depends on that entry: its SSD write is queued (it runs once this
+    request is refused, and the retry then moves the entry out of RAM), or
+    nothing will put it on disk (the SSD cache is off, full, or refused it).
+    """
+
+    resident = int(sum(int(row.get("held_bytes") or 0) for row in kept_resident))
+    if resident <= 0:
+        return can_succeed, when
+    pending = any(bool(row.get("ssd_write_pending")) for row in kept_resident)
+    receipt["kept_session_entries_resident_after"] = {
+        "entries": len(kept_resident),
+        "held_bytes": resident,
+        "longest_shared_prefix_tokens": int(
+            max(int(row.get("shared_tokens") or 0) for row in kept_resident)
+        ),
+        "ssd_write_pending": pending,
+    }
+    over = int(receipt.get("projected_bytes_after") or 0) - int(
+        receipt.get("limit_bytes") or 0
+    )
+    if when != "not_without_a_shorter_prompt" or resident < over:
+        return can_succeed, when
+    if pending:
+        return True, "after_the_conversation_cache_reaches_ssd"
+    return False, "not_while_the_conversation_stays_in_memory"
+
+
+def _prefill_admission_shed(
+    state: "ServerState",
+    *,
+    prompt_ids: list[int],
+    session_bank: Any | None,
+    session_id: str | None,
+    vision_splice: Any | None = None,
+    max_new_tokens: int = 0,
+    mtp_depth: int = 0,
+    prefill_chunk_tokens: int | None = None,
+    restore_mode: str = "reference",
+    commit_prompt_prefix: bool = False,
+    restore_identity: dict[str, Any] | None = None,
+    pricing: dict[str, Any] | None = None,
+    prompt_scoring: bool = False,
+    wide_prefill_rungs: Sequence[int] = (),
+) -> dict[str, Any] | None:
+    """Price a request before its prefill; give back idle memory, or refuse.
+
+    #415: a Pi compaction's replacement prefill (a guaranteed cache miss)
+    started while the superseded 6.09 GiB snapshot of the old transcript sat
+    resident, crossed the Metal cap mid-prefill and died on the
+    sustained-pressure 507 half a minute later. #447: a warm 212K session
+    read as a full miss and a deep session's sibling snapshots were out of
+    reach. #450: admitting past the hard limit after a cache clear panicked
+    a 128 GB Mac four times. 2026-09-26 field report (128 GB, Flash-Next,
+    pi): the compaction arrives as a new session while the 114K conversation
+    it summarizes waits, nothing here could release that conversation, and
+    13 refusals in a row ended only with a restart; the projection counted
+    one copy of the new tokens and the whole-Mac check read a level figure
+    that counts every app's memory as available.
+
+    Every request is projected (a few kernel reads and arithmetic): the
+    growth model (``_admission_growth``) counts what the prefill writes, the
+    copy of the reused prefix a clone or aliased-lease restore makes, the
+    family's scratch, the repage copy, the paged output reservation and the
+    copy decode makes of a banked prompt snapshot, and takes the largest of
+    its three moments. The projection meets two lines: 0.97 of the Metal
+    limit for the engine (the process footprint past its allowance counts,
+    ``_footprint_floor``) and the whole Mac's floor
+    (``mtplx/system_memory.py``). Only a request that crosses one probes the
+    bank for its real reuse, and only a real deficit frees anything, in this
+    order, measuring again after each step:
+
+      0. a narrower prefill chunk, when the request's wide one is what
+         crosses the line;
+      1. the allocator pool;
+      2. this request's banked copy of its prompt, when that copy is what
+         crosses the line (the generation-final commit still banks the
+         conversation; the prompt-prefix commit is skipped, never replaced
+         by a live reference to a cache decode is about to mutate);
+         then the queued settles and SSD encodes of entries already out of
+         RAM (their arrays stay held until the idle lane runs them);
+      3. (removed 2026-09-30: the "superseded" clear of the session's own
+         entries; the session's same-conversation entries, those sharing at
+         least half of themselves with the prompt, are protected in every
+         step and their SSD writes are never cancelled);
+      4. idle entries of inactive sessions, least recently used first;
+      5. chain prefixes and sibling snapshots (``shrink_for_admission``);
+      6. whole idle conversations, leases and live caches included, least
+         recently used first, entries already on SSD first, the rest dropped
+         with their queued SSD encode cancelled
+         (``EngineSessionManager.release_idle_sessions``);
+      7. only when the request would otherwise be refused: the incoming
+         conversation's own entries other than its restore sources and its
+         same-conversation entries;
+      8. only when it would still be refused: the same-conversation entries
+         the SSD cache has published leave RAM. One not on disk yet stays,
+         priced, and the request is refused with that reason.
+
+    Never an in-flight session, never an entry the prompt restores from;
+    every step that evicts cancels the evicted entries' own queued jobs, and
+    the restore is priced again after it.
+    A projection still over the limit, or a Mac still short of its floor,
+    is refused before prefill with a structured 507 that names what holds
+    the memory and whether a retry can succeed (``--allow-swap`` admits it
+    anyway). Returns the receipt when it acted, else None; either way the
+    growth model it settled on lands in ``pricing["growth"]`` (the per-chunk
+    check reserves its ``chunk_bytes`` before every forward).
+
+    ``wide_prefill_rungs`` are the family's wider chunks for this prompt
+    (``generation.qwen4_wide_prefill_rungs``): priced like every other width,
+    so the width the request runs is chosen here, against what is live after
+    reclamation, by the one bill that also decides admission.
+    """
+
+    if not _prefill_admission_shed_enabled():
+        return None
+    try:
+        receipt = _run_prefill_admission(
+            state,
+            prompt_ids=prompt_ids,
+            session_bank=session_bank,
+            session_id=session_id,
+            vision_splice=vision_splice,
+            max_new_tokens=max_new_tokens,
+            mtp_depth=mtp_depth,
+            prefill_chunk_tokens=prefill_chunk_tokens,
+            restore_mode=restore_mode,
+            commit_prompt_prefix=commit_prompt_prefix,
+            restore_identity=restore_identity,
+            pricing=pricing,
+            prompt_scoring=prompt_scoring,
+            wide_prefill_rungs=wide_prefill_rungs,
+        )
+        _note_guard_health(state, where="prefill_admission", error=None)
+        return receipt
+    except Exception as exc:  # noqa: BLE001
+        # An admission guard that raises must not cost the request (the
+        # runtime backstops still apply: the per-chunk check, armed with the
+        # widest forward's reservation and the engine limit when there is no
+        # admission bill, the sustained-pressure abort, the allocation-failure
+        # shed), but it must not pass silently either: /health and the
+        # dashboard stream report guard_degraded with the exception, the
+        # receipt rides the request log and the guard events, and the console
+        # names it.
+        _note_guard_health(state, where="prefill_admission", error=exc)
+        receipt = {
+            "action": "prefill_admission_shed_error",
+            "error": repr(exc),
+            "admitted_unchecked": True,
+            "guard_degraded": True,
+        }
+        _record_guard_event(state, receipt)
+        try:
+            print("[mtplx] memory guard " + json.dumps(receipt), flush=True)
+        except Exception:
+            pass
+        return receipt
+
+
+_ADMISSION_NO_FIT = object()
+
+
+def _admission_prefill_widths(
+    runtime: Any, prompt_tokens: int, requested: int | None
+) -> list[int | None]:
+    """The rows one prefill forward may run for this request, widest first,
+    as the runtime runs them (``generation.prefill_forward_widths``).
+
+    ``None`` is the uncached part of the prompt forwarded whole: the
+    generation loop without chunked prefill, and Gemma 4 under
+    ``MTPLX_GEMMA4_PREFILL_CHUNK_TOKENS=whole``. Chunked (Gemma 4 always
+    otherwise), the request's own width comes first (the Flash-Next wide
+    chunk, a caller's override, ``--prefill-chunk-tokens``) and then the
+    profile's chunk when it is narrower: the width is a lever the admission
+    pulls before it evicts anyone's state or refuses.
+    """
+
+    from mtplx.generation import prefill_forward_widths
+
+    return prefill_forward_widths(runtime, prompt_tokens, requested)
+
+
+def _admission_narrow_widths(runtime: Any, widths: Sequence[int | None]) -> list[int]:
+    """The narrower chunks the admission may run a family this module chunks
+    (the 27B, Bonsai, the 4B and 9B) at, below its ladder
+    (``_ADMISSION_NARROW_PREFILL_WIDTHS``): a chunk's working memory grows
+    with its rows, so a Mac that cannot fit the profile's chunk runs a
+    narrower one instead of being refused (2.12.1 refused ordinary prompts on
+    16 and 32 GB Macs that a 1,024-row chunk fits). None for Flash-Next,
+    which keeps its own ladder, a backend that answers for its own widths,
+    or a prompt forwarded whole; 1,024 only for a family with routed
+    experts, whose 512-row chunks were not measured."""
+
+    if (
+        runtime is None
+        or not widths
+        or widths[-1] is None
+        or callable(getattr(runtime, "prefill_forward_widths", None))
+        or _runtime_has_qsa_indexer(runtime)
+    ):
+        return []
+    rungs = _ADMISSION_NARROW_PREFILL_WIDTHS
+    if _dense_prefill_bill(_runtime_text_args(runtime), 1) is None:
+        rungs = tuple(w for w in rungs if w >= _DENSE_PREFILL_FLAT_WIDTH)
+    return [w for w in rungs if w < int(widths[-1])]
+
+
+def _run_prefill_admission(
+    state: "ServerState",
+    *,
+    prompt_ids: list[int],
+    session_bank: Any | None,
+    session_id: str | None,
+    vision_splice: Any | None,
+    max_new_tokens: int,
+    mtp_depth: int,
+    prefill_chunk_tokens: int | None,
+    restore_mode: str,
+    commit_prompt_prefix: bool,
+    restore_identity: dict[str, Any] | None = None,
+    pricing: dict[str, Any] | None = None,
+    prompt_scoring: bool = False,
+    wide_prefill_rungs: Sequence[int] = (),
+) -> dict[str, Any] | None:
+    from mtplx.generation import (
+        _store_on_prefill_env_enabled,
+        _store_on_prefill_min_suffix,
+        prefill_cache_layout,
+    )
+    from mtplx.session_bank import QueuedPersistenceCancelError
+
+    prompt_tokens = len(prompt_ids)
+    if prompt_tokens <= 0:
+        return None
+    probe_ids = list(prompt_ids)
+    if vision_splice is not None:
+        # Admission must ask the same content-keyed question as restore.
+        # Raw image pads only match the text before the first image; that
+        # false miss can evict the very snapshot we need and refuse a warm
+        # request. Surrogates never reach the model input.
+        from mtplx.vision.splice import vision_bank_key_ids
+
+        keyed_ids = vision_bank_key_ids(prompt_ids, vision_splice)
+        if keyed_ids is None:
+            session_bank = None
+        else:
+            probe_ids = list(keyed_ids)
+    caps = getattr(state, "metal_memory_caps", None)
+    limit = 0
+    if isinstance(caps, dict):
+        value = caps.get("memory_limit_bytes")
+        if isinstance(value, int):
+            limit = value
+    if limit <= 0:
+        return None
+    allow_swap = bool(getattr(state, "allow_swap", False))
+
+    def measure() -> dict[str, Any]:
+        # #456 / two kernel panics: active + cache is MLX's own account and
+        # can sit below what the kernel holds for this process, so the
+        # footprint past the host allowance is charged (_footprint_floor).
+        # The engine line leaves the allocator pool out: MLX releases pooled
+        # buffers before an allocation takes it past its own limit, and the
+        # growth reuses them, so counting the pool as a need only cleared a
+        # warm allocator for nothing. The Mac is read again as well: what
+        # the engine gives back lands in the free pages.
+        stats = _mlx_memory_stats_live()
+        failure = _allocator_reading_failure(stats)
+        if failure is not None:
+            # Fail-open like any guard step that cannot run: the caller
+            # admits, reports guard_degraded, and the per-chunk check runs
+            # with its fallback reservation and the Mac's own lines.
+            raise _AllocatorReadingError(failure)
+        active = int(stats.get("active_memory_bytes") or 0)
+        cache = int(stats.get("cache_memory_bytes") or 0)
+        live, fields = _footprint_floor(
+            state, limit=limit, allocator_bytes=active + cache
+        )
+        return {
+            "active": active,
+            "cache": cache,
+            "live": int(live),
+            "engine": int(live) - cache,
+            "fields": fields,
+            "system": _read_system_memory(),
+        }
+
+    now = measure()
+    if now["active"] <= 0:
+        return None
+    geometry = _admission_geometry(state)
+    threshold = int(limit * _PREFILL_ADMISSION_PRESSURE_FRACTION)
+    runtime = getattr(state, "runtime", None)
+    layout = prefill_cache_layout(runtime, prompt_tokens)
+    widths = _admission_prefill_widths(runtime, prompt_tokens, prefill_chunk_tokens)
+    if prompt_scoring:
+        from mtplx.server.prefill_safety import (
+            prompt_scoring_forward_widths,
+            prompt_scoring_growth,
+        )
+
+        widths = prompt_scoring_forward_widths(runtime, prompt_tokens, prefill_chunk_tokens)
+    elif wide_prefill_rungs and None not in widths:
+        # The family's wider chunks join the ladder, widest first: the
+        # choice between them and the profile's chunk is made below, after
+        # reclamation, by the same pricing (2026-09-29: cold 123K prompts ran
+        # at 2,048 rows because the wide gate refused before a reclamation
+        # that left room for 4,096).
+        widths = sorted({*(int(rung) for rung in wide_prefill_rungs), *widths}, reverse=True)
+    # The narrower chunks a tight Mac may fall back to (the 27B, Bonsai, the
+    # 4B and 9B); ``cheapest`` below keeps them from running slower for
+    # nothing.
+    narrow_rungs = [] if prompt_scoring else _admission_narrow_widths(runtime, widths)
+    widths = list(widths) + narrow_rungs
+    output_tokens = int(
+        _dynamic_paged_kv_initial_new_token_budget(max_new_tokens)[0]
+    ) + max(0, int(mtp_depth or 0))
+    store_on_prefill = _store_on_prefill_env_enabled()
+    store_min_suffix = _store_on_prefill_min_suffix()
+    per_session_cap = getattr(session_bank, "per_session_max_bytes", None)
+    flags = {"skip_publish": False}
+
+    own_snapshot = bool(getattr(runtime, "keeps_prompt_snapshot_with_bank", False))
+    # The one-copy store publishes a prompt as a lease plus one recurrent
+    # anchor and sizes the prefill's buffers to the verifier bank's rows
+    # (mtplx/one_copy.py).
+    one_copy = one_copy_runtime(runtime)
+    anchor_bytes = one_copy_anchor_nbytes(runtime) if one_copy else None
+    slack_rows = (
+        one_copy_prefill_slack_rows(runtime, prompt_tokens, max_new_tokens)
+        if one_copy
+        else 0
+    )
+
+    def publishes(miss: int) -> bool:
+        if own_snapshot:
+            # The backend clones the prompt cache before decode whenever it
+            # will bank the turn; neither store-on-prefill nor the
+            # prompt-prefix commit decides it, so skipping them saves
+            # nothing here.
+            return session_bank is not None
+        if session_bank is None or flags["skip_publish"]:
+            return False
+        stored = store_on_prefill and miss >= store_min_suffix
+        committed = bool(commit_prompt_prefix and session_id) and miss > 0
+        if not (stored or committed):
+            return False
+        if one_copy:
+            # A lease holds no snapshot, so the per-session cap never
+            # refuses it.
+            return True
+        if isinstance(per_session_cap, int) and per_session_cap > 0:
+            # The snapshot's width: a dense decode cache, or a quantized one
+            # read back dequantized, is full width; plain pages are paged.
+            width = (
+                geometry.live_bytes_per_token
+                if layout == "contiguous_dense_decode"
+                or str(geometry.kv_quantization or "off").lower() in {"q4", "q8"}
+                else geometry.paged_bytes_per_token
+            )
+            # The put refuses a snapshot over the per-session cap, and both
+            # prompt commits pass keep_live_ref=False, so nothing is banked
+            # and nothing is copied.
+            if prompt_tokens * width > per_session_cap:
+                return False
+        return True
+
+    geometries: dict[Any, _AdmissionGeometry] = {None: geometry}
+
+    def geometry_at(width: int | None) -> _AdmissionGeometry:
+        # The backend's windows follow the chunk each candidate width runs.
+        if width not in geometries:
+            geometries[width] = _admission_geometry(state, prefill_width=width)
+        return geometries[width]
+
+    def growth(
+        reused: int,
+        copies: bool,
+        source_layout: str | None,
+        width: int | None,
+        lease: Mapping[str, Any] | None = None,
+        source: Any | None = None,
+    ) -> dict[str, Any]:
+        if prompt_scoring:
+            return prompt_scoring_growth(state, prompt_tokens=prompt_tokens, width=width)
+        miss = max(0, prompt_tokens - min(prompt_tokens, max(0, int(reused))))
+        at_width = geometry_at(width)
+        forward = _prefill_forward_bill(
+            state, new_tokens=miss, width=width, prompt_tokens=prompt_tokens, geometry=at_width
+        )
+        rows = int(forward["rows"])
+        scratch, scratch_source = int(forward["scratch"]), str(forward["source"])
+        transient_per_token = _admission_context_transient_per_token(
+            geometry, rows=max(1, int(forward["full_rows"])), scratch_source=scratch_source
+        )
+        # What the restore copies of the source entry's windows: the entry's
+        # own, which a wider chunk than this request's left larger.
+        source_windows = getattr(source, "window_nbytes", None) if copies else None
+        model = _admission_growth(
+            at_width,
+            prompt_tokens=prompt_tokens,
+            reused_tokens=reused,
+            restore_copies_prefix=copies,
+            layout=layout,
+            source_layout=source_layout,
+            output_tokens=output_tokens,
+            publish=publishes(miss),
+            scratch_bytes=scratch,
+            lease=lease,
+            context_transient_bytes_per_token=transient_per_token,
+            prefill_chunk_tokens=width,
+            verify_tokens=max(1, int(mtp_depth or 0) + 1),
+            restore_fixed_bytes=(
+                int(source_windows) if source_windows is not None and int(reused) > 0 else None
+            ),
+            publish_bytes=anchor_bytes,
+            slack_rows=slack_rows,
+        )
+        model["scratch_source"] = scratch_source
+        calibration = getattr(runtime, "prefill_scratch_calibration", None)
+        if calibration and scratch_source.startswith("geometry_calibrated"):
+            model["scratch_calibration"] = str(calibration)
+        model["scratch_rows"] = rows
+        model["prefill_chunk_tokens"] = width
+        model["chunk_bytes"] = int(forward["chunk_bytes"])
+        return model
+
+    def settle(model: Mapping[str, Any]) -> None:
+        if pricing is not None:
+            pricing["growth"] = dict(model)
+
+    def system_short(snapshot: Mapping[str, Any], growth_bytes: int, floor: str) -> int:
+        return _system_admission_shortfall_bytes(
+            snapshot["system"], growth_bytes=growth_bytes, floor=floor
+        )
+
+    def shed_deficit(snapshot: Mapping[str, Any], model: Mapping[str, Any]) -> int:
+        # Under 0.97 of the limit and above the Mac's shed floor after the
+        # growth, the request runs as it is.
+        g = int(model["growth_bytes"])
+        return max(
+            0,
+            int(snapshot["engine"]) + g - threshold,
+            system_short(snapshot, g, "shed"),
+        )
+
+    def refusal_deficit(snapshot: Mapping[str, Any], model: Mapping[str, Any]) -> int:
+        # Over the limit, or under the Mac's abort floor after the growth,
+        # once reclamation is done: refused (unless the operator chose swap).
+        if allow_swap:
+            return 0
+        g = int(model["growth_bytes"])
+        return max(
+            0,
+            int(snapshot["engine"]) + g - limit,
+            system_short(snapshot, g, "abort"),
+        )
+
+    # Cheap worst case first: nothing reused, the whole prompt new, a copy
+    # banked, at the request's own width. It bounds every split of this
+    # prompt, so when it clears both lines the request is admitted without
+    # probing the bank.
+    cheap = growth(0, True, None, widths[0])
+    if shed_deficit(now, cheap) <= 0:
+        settle(cheap)
+        return None
+
+    identity = dict(restore_identity or {})
+    plan_fn = getattr(session_bank, "restore_plan", None)
+
+    def plan_restore() -> dict[str, Any]:
+        """What the restore will read, asked of the bank now. Every release
+        step spares the entries named here, and the admission asks again
+        after any step that evicted something: a bill that kept its first
+        answer priced a warm extension after its source was gone (the
+        review of 9c96dd9c)."""
+
+        reused_tokens = 0
+        reused_mode = "none"
+        source_entry = None
+        keys: set[tuple[int, ...]] = set()
+        if session_bank is not None and callable(plan_fn):
+            # The bank answers with the restore's own lanes and gates (exact
+            # prefix; near prefix with recurrent boundaries, identity,
+            # epochs, lease usability), the same selection reclamation
+            # protects. An image prompt asks in its content-keyed view,
+            # partial matches included, as its restore does.
+            try:
+                plan = plan_fn(probe_ids, near_prefix=True, **identity)
+            except Exception:
+                plan = None
+            if plan:
+                keys = {tuple(key) for key in (plan.get("keys") or ())}
+            if plan and int(plan.get("reuse_tokens") or 0) > 0:
+                reused_tokens = int(plan["reuse_tokens"])
+                reused_mode = str(plan.get("mode") or "exact")
+                source_entry = plan.get("source")
+        elif session_bank is not None:
+            try:
+                entry = session_bank.longest_prefix(probe_ids)
+            except Exception:
+                entry = None
+            if entry is not None:
+                reused_tokens = len(entry.token_ids)
+                reused_mode = "exact"
+                source_entry = entry
+                keys = {tuple(entry.token_ids)}
+            # The restore path also serves prompts no entry is an exact
+            # prefix of: a block-prefix restore rewinds to the last safe
+            # boundary under the common prefix (the turn after a forced tool
+            # round, whose banked entry ends in the transient sentinel; a
+            # retokenized tail). Ask the bank the question the restore asks,
+            # or the estimate reads 0 and the session's own restorable entry
+            # is cleared as "superseded" (2.11 release gate,
+            # tool_result_forced: 41,901 tokens re-prefilled cold, 54 s, with
+            # a 41,391-token block restore available).
+            shared_fn = getattr(session_bank, "longest_shared_prefix_tokens", None)
+            if callable(shared_fn):
+                try:
+                    block_tokens = _block_restorable_prefix_tokens(shared_fn(probe_ids))
+                except Exception:
+                    block_tokens = 0
+                if block_tokens > reused_tokens:
+                    reused_tokens = block_tokens
+                    reused_mode = "block_prefix"
+                    source_entry = None
+        if session_bank is not None:
+            # The engine's live sessions serve a committed prefix too (a
+            # pending postcommit is about to bank one; #447: a warm 212K
+            # session read as a full miss, was cleared as "superseded", and
+            # every retry was a cold 211,807-token miss until a restart).
+            if _prefill_admission_live_prefix_enabled():
+                live_tokens = _live_session_prefix_tokens(state, probe_ids, session_bank)
+                if live_tokens > reused_tokens:
+                    reused_tokens = live_tokens
+                    reused_mode = "live_session"
+                    source_entry = None
+        copies = (
+            _admission_restore_copies_prefix(
+                source_entry,
+                # The near-prefix lane tries a lease first whenever the entry
+                # still owns its live cache.
+                restore_mode if reused_mode == "exact" else "reference",
+                session_id,
+            )
+            if reused_mode in {"exact", "near_prefix"}
+            else True
+        )
+        return {
+            "reused_tokens": int(reused_tokens),
+            "reused_mode": reused_mode,
+            "source_entry": source_entry,
+            "keys": keys,
+            "copies": bool(copies),
+            "source_layout": (
+                prefill_cache_layout(runtime, reused_tokens)
+                if reused_tokens > 0 and not copies
+                else None
+            ),
+            "lease": (
+                _lease_cache_shape(source_entry)
+                if reused_tokens > 0 and not copies and source_entry is not None
+                else None
+            ),
+        }
+
+    restore = plan_restore()
+    reused_tokens = restore["reused_tokens"]
+    reused_mode = restore["reused_mode"]
+    copies = restore["copies"]
+    miss_tokens = max(0, prompt_tokens - reused_tokens)
+
+    def price() -> dict[Any, dict[str, Any]]:
+        return {
+            w: growth(
+                restore["reused_tokens"],
+                restore["copies"],
+                restore["source_layout"],
+                w,
+                lease=restore["lease"],
+                source=restore["source_entry"],
+            )
+            for w in widths
+        }
+
+    def widest_fit(snapshot: Mapping[str, Any], models: Mapping[Any, Any]) -> Any:
+        for w in widths:
+            if shed_deficit(snapshot, models[w]) <= 0:
+                return w
+        return _ADMISSION_NO_FIT
+
+    def cheapest(models: Mapping[Any, Any]) -> Any:
+        # The width reclamation prices and a request that fits nowhere runs
+        # at. With the narrower rungs, the widest one within
+        # _NARROW_CHUNK_MIN_SAVING_BYTES of the least growth: when the
+        # request's peak is its repage or the start of its answer, or a
+        # 512-row chunk's context outgrows the 1,024-row one, a narrower
+        # chunk costs no less and only runs slower. Without them, the
+        # ladder's last width, as before.
+        if not narrow_rungs:
+            return widths[-1]
+        least = min(int(models[w]["growth_bytes"]) for w in widths)
+        for w in widths:
+            if int(models[w]["growth_bytes"]) <= least + _NARROW_CHUNK_MIN_SAVING_BYTES:
+                return w
+        return widths[-1]
+
+    models = price()
+    chosen = widest_fit(now, models)
+    early_pool_clear: dict[str, Any] | None = None
+    early_pool_clear_error: BaseException | None = None
+    if (
+        chosen is not _ADMISSION_NO_FIT
+        and chosen != widths[0]
+        and now["cache"] > 0
+        and system_short(now, int(models[widths[0]]["growth_bytes"]), "shed") > 0
+    ):
+        # The engine's own freed buffers go back before the request gives up
+        # its chunk width: clearing the pool takes nothing from anyone and
+        # costs a few milliseconds, while a narrower chunk slows the whole
+        # prefill (E1, 2026-09-29, macOS 27: a 16K cold prompt narrowed to
+        # 2,048 rows for a 0.67 GB shortfall with 4.4 GB in the pool, 1,339
+        # against 2.12.0's 1,574 tok/s). The engine line leaves the pool out;
+        # only the Mac's line asks for it.
+        cache_before = int(now["cache"])
+        try:
+            import mlx.core as _mx
+
+            _mx.clear_cache()
+            now = measure()
+            chosen = widest_fit(now, models)
+            early_pool_clear = {
+                "cache_bytes_before": cache_before,
+                "cache_bytes_after": int(now["cache"]),
+            }
+        except _AllocatorReadingError:
+            raise
+        except Exception as exc:
+            # Reported with the reclamation steps below (cache_clear_error,
+            # the guard's health), never dropped: the review of 4c9da1ba.
+            early_pool_clear = {"error": repr(exc)}
+            early_pool_clear_error = exc
+    own_moved: dict[str, Any] | None = None
+    if chosen is not _ADMISSION_NO_FIT and chosen != widths[0]:
+        # The same for this conversation's own entries that the prompt cannot
+        # restore from and the SSD cache already holds: they leave RAM before
+        # the request gives up its chunk width, and a later restore reads
+        # them from disk. A Pi turn after its compaction (2026-10-01) ran
+        # 2,048-row chunks beside the 2.79 GB lease of the compaction's
+        # summary prompt, 41 tokens in common. When no width fits, the same
+        # step runs after the pool, before anything is lost (below).
+        own_moved = _admission_move_own_durable_entries(
+            session_bank,
+            session_id=session_id,
+            probe_ids=probe_ids,
+            restore_keys=restore["keys"],
+            reused_tokens=reused_tokens,
+        )
+        if own_moved is not None and int(own_moved.get("entries") or 0) > 0:
+            try:
+                import mlx.core as _mx
+
+                _mx.clear_cache()
+            except Exception:
+                pass
+            now = measure()
+            chosen = widest_fit(now, models)
+    if chosen is not _ADMISSION_NO_FIT and chosen == widths[0]:
+        settle(models[chosen])
+        if early_pool_clear is not None or own_moved is not None:
+            steps0 = ["allocator_pool"] if early_pool_clear is not None else []
+            if own_moved is not None:
+                steps0.append("own_session_to_ssd")
+            return {
+                "action": (
+                    "prefill_admission_pool_clear"
+                    if early_pool_clear is not None
+                    else "prefill_admission_own_session_to_ssd"
+                ),
+                "prompt_tokens": int(prompt_tokens),
+                "prefill_chunk_requested": widths[0],
+                "prefill_chunk_tokens": widths[0],
+                "reclamation_steps": steps0,
+                **(early_pool_clear or {}),
+                **(
+                    {"own_session_moved_to_ssd": own_moved}
+                    if own_moved is not None
+                    else {}
+                ),
+            }
+        return None
+    narrow = cheapest(models)
+    current = models[narrow if chosen is _ADMISSION_NO_FIT else chosen]
+    receipt: dict[str, Any] = {
+        "action": "prefill_admission_shed",
+        "prompt_tokens": int(prompt_tokens),
+        "reusable_prefix_tokens": int(reused_tokens),
+        "reusable_prefix_mode": reused_mode,
+        "restore_copies_prefix": bool(copies) if reused_tokens > 0 else None,
+        "miss_tokens": int(miss_tokens),
+        "active_bytes": int(now["active"]),
+        "cache_bytes": int(now["cache"]),
+        **now["fields"],
+        "prefill_chunk_requested": widths[0],
+        "growth_by_chunk": {str(w): int(m["growth_bytes"]) for w, m in models.items()},
+        "growth": dict(models[widths[0]]),
+        "projected_bytes": int(now["engine"] + models[widths[0]]["growth_bytes"]),
+        "threshold_bytes": int(threshold),
+        "limit_bytes": int(limit),
+    }
+    if now["system"] is not None:
+        # The floors the request is held to: the Mac's, once its growth is
+        # wired (system_memory.admission_floors).
+        shed_floor, abort_floor = _system_admission_floors(
+            now["system"], int(models[widths[0]]["growth_bytes"])
+        )
+        receipt["system_available_bytes"] = int(now["system"].available_bytes)
+        receipt["system_shed_floor_bytes"] = int(shed_floor)
+        receipt["system_abort_floor_bytes"] = int(abort_floor)
+        receipt["system_shortfall_bytes"] = int(
+            system_short(now, int(models[widths[0]]["growth_bytes"]), "shed")
+        )
+        receipt["system_memory"] = now["system"].to_dict()
+    steps: list[str] = []
+    if early_pool_clear is not None and early_pool_clear_error is None:
+        steps.append("allocator_pool")
+        receipt["early_pool_clear"] = dict(early_pool_clear)
+    if own_moved is not None:
+        steps.append("own_session_to_ssd")
+        receipt["own_session_moved_to_ssd"] = own_moved
+    # A reclamation step that raises is recorded in the receipt and must not
+    # cost the request, but it must not pass silently either: the guard's
+    # health reports it (_note_guard_health) until a later admission gets
+    # through reclamation cleanly.
+    step_errors: list[BaseException] = []
+    # The session's entry that holds the most of this prompt beyond what the
+    # restore reuses (same_conversation_entries: in RAM or held by a queued
+    # SSD write, sharing at least half of itself with the prompt). It is the
+    # conversation's newest state even when the restore cannot use it for
+    # this prompt (a divergence the lookup cannot splice, a screenshot turn):
+    # no step deletes it or cancels its SSD write. Once published it may
+    # leave RAM for the SSD cache as the last step before a refusal; before
+    # that it is priced where it is, and when it and this request do not fit
+    # together the request is refused here. A sibling that holds no more of
+    # the prompt than the restore source or this entry is a duplicate and
+    # stays reclaimable.
+    kept_rows: list[dict[str, Any]] = []
+    same_conversation_fn = getattr(session_bank, "same_conversation_entries", None)
+    if session_bank is not None and session_id and callable(same_conversation_fn):
+        try:
+            kept_rows = _admission_kept_rows(
+                same_conversation_fn(session_id, probe_ids) or (),
+                reused_tokens=reused_tokens,
+            )
+        except Exception as exc:
+            receipt["same_conversation_error"] = repr(exc)
+            step_errors.append(exc)
+    kept_keys = {tuple(row["key"]) for row in kept_rows}
+    if kept_rows:
+        receipt["kept_session_entries"] = {
+            "entries": len(kept_rows),
+            "held_bytes": int(sum(int(row.get("held_bytes") or 0) for row in kept_rows)),
+            "longest_shared_prefix_tokens": int(
+                max(int(row.get("shared_tokens") or 0) for row in kept_rows)
+            ),
+            "resident_entries": sum(1 for row in kept_rows if row.get("resident")),
+            "durable_entries": sum(1 for row in kept_rows if row.get("durable")),
+            "ssd_write_pending_entries": sum(
+                1 for row in kept_rows if row.get("ssd_write_pending")
+            ),
+        }
+    if early_pool_clear_error is not None:
+        receipt["cache_cleared"] = False
+        receipt["cache_clear_error"] = repr(early_pool_clear_error)
+        receipt["early_pool_clear"] = dict(early_pool_clear or {})
+        step_errors.append(early_pool_clear_error)
+
+    def clear_pool() -> None:
+        # Freed buffers sit in the allocator pool until it is cleared; only
+        # then do they reach the free pages the next measurement reads.
+        try:
+            import mlx.core as _mx
+
+            _mx.clear_cache()
+            receipt.setdefault("cache_cleared", True)
+        except Exception as exc:
+            receipt["cache_cleared"] = False
+            receipt["cache_clear_error"] = repr(exc)
+            step_errors.append(exc)
+
+    def deficit(snapshot: Mapping[str, Any]) -> int:
+        # Reclamation prices the narrowest width: a request gives up its
+        # chunk width before anyone's state is taken.
+        return shed_deficit(snapshot, current)
+
+    def replan(step: str, evicted: Any) -> None:
+        # A step that evicted anything may have changed what the restore
+        # reads: ask again and price the request on the answer.
+        nonlocal restore, models, current, narrow
+        if not evicted:
+            return
+        before = restore
+        restore = plan_restore()
+        models = price()
+        narrow = cheapest(models)
+        current = models[narrow]
+        if (
+            restore["reused_tokens"] != before["reused_tokens"]
+            or restore["copies"] != before["copies"]
+        ):
+            receipt.setdefault("restore_replanned", []).append(
+                {
+                    "after": step,
+                    "reusable_prefix_tokens": int(restore["reused_tokens"]),
+                    "reusable_prefix_mode": restore["reused_mode"],
+                    "restore_copies_prefix": bool(restore["copies"]),
+                }
+            )
+
+    # Sessions generating, finalizing or being released: no step takes
+    # their state.
+    in_flight_ids = _in_flight_session_ids(state)
+
+    if chosen is not _ADMISSION_NO_FIT:
+        # A narrower chunk fits without taking anything from anyone: its
+        # smaller forward is the cheapest way to make room (2026-09-27
+        # validation, 128 GB, Flash-Next, 12 GB of apps open: the 4,096-row
+        # chunk of an 18K turn needed 6.8 GB, the 2,048-row one about 4 GB).
+        steps.append("narrower_prefill_chunk")
+    else:
+        # 1. The allocator pool, when the Mac's line needs its pages (the
+        # engine line already leaves the pool out) and it was not cleared
+        # above.
+        if (
+            "allocator_pool" not in steps
+            and now["cache"] > 0
+            and system_short(now, int(current["growth_bytes"]), "shed") > 0
+        ):
+            clear_pool()
+            now = measure()
+            steps.append("allocator_pool")
+            receipt["projected_bytes_after_cache_clear"] = int(
+                now["engine"] + current["growth_bytes"]
+            )
+
+        # 1b. This conversation's own entries that the prompt cannot restore
+        # from and the SSD cache has published: they leave RAM losing nothing
+        # (a later restore reads them from disk), before the steps below take
+        # anything that cannot come back.
+        if deficit(now) > 0:
+            try:
+                own_moved = _admission_move_own_durable_entries(
+                    session_bank,
+                    session_id=session_id,
+                    probe_ids=probe_ids,
+                    restore_keys=restore["keys"],
+                    reused_tokens=reused_tokens,
+                )
+            except Exception as exc:
+                receipt["own_session_to_ssd_error"] = repr(exc)
+                step_errors.append(exc)
+                own_moved = None
+            if own_moved is not None:
+                clear_pool()
+                now = measure()
+                steps.append("own_session_to_ssd")
+                receipt["own_session_moved_to_ssd"] = own_moved
+                replan("own_session_to_ssd", own_moved.get("entries"))
+
+        # 2. The banked copy of this prompt, when it is what crosses the line.
+        # Not the one-copy store's anchor: it is what lets a cancelled or
+        # edited answer restore at the prompt instead of prefilling it cold,
+        # and it is a fixed 115 MB.
+        if not one_copy and deficit(now) > 0 and current["publish_copy_bytes"] > 0:
+            flags["skip_publish"] = True
+            unpublished = price()
+            if unpublished[cheapest(unpublished)]["growth_bytes"] < current["growth_bytes"]:
+                models = unpublished
+                narrow = cheapest(models)
+                current = models[narrow]
+                receipt["prompt_publish_skipped"] = True
+                steps.append("prompt_publish")
+            else:
+                flags["skip_publish"] = False
+
+        # 2b. Queued settles and SSD encodes of entries already out of RAM
+        # (a budget or supersede eviction keeps the encode so the SSD tier
+        # still gets the entry): each holds its snapshot until the idle lane
+        # runs it, and the lane does not run while this engine is busy.
+        # Cancelling one costs only that entry's SSD copy, before anyone's
+        # RAM state is touched.
+        queued_fn = getattr(session_bank, "cancel_queued_persistence", None)
+        if (
+            session_bank is not None
+            and callable(queued_fn)
+            and deficit(now) > 0
+            and int(getattr(session_bank, "queued_persistence_bytes", 0) or 0) > 0
+        ):
+            try:
+                receipt["queued_persistence_release"] = queued_fn(
+                    deficit(now),
+                    # Never the SSD write of this conversation's own state.
+                    keep_session_ids=(
+                        in_flight_ids | {str(session_id)}
+                        if kept_rows
+                        else in_flight_ids
+                    ),
+                    reason="prefill_admission_queued_persistence",
+                )
+                clear_pool()
+                now = measure()
+                steps.append("queued_persistence")
+            except QueuedPersistenceCancelError as exc:
+                # Some jobs could not be cancelled and still hold their
+                # entries (the bank keeps counting them); what was let go is
+                # in the receipt, and the Mac is read again.
+                receipt["queued_persistence_error"] = repr(exc)
+                step_errors.append(exc)
+                if isinstance(exc.receipt, dict):
+                    receipt["queued_persistence_release"] = exc.receipt
+                clear_pool()
+                now = measure()
+                steps.append("queued_persistence")
+            except Exception as exc:
+                receipt["queued_persistence_error"] = repr(exc)
+                step_errors.append(exc)
+
+        if session_bank is not None and deficit(now) > 0:
+            try:
+                receipt["bank_bytes_before"] = int(session_bank.total_nbytes)
+                # 3. The superseded-session clear is gone (2026-09-30). It read
+                # "nothing restorable and a large miss" as a rewritten
+                # history and deleted the session's entries with their SSD
+                # write, but the restore lookup it asked excludes partial
+                # image matches: on 2026-09-29 it deleted the only 4 GB entry
+                # of a live Pi conversation four times, and each turn after
+                # re-read 123K-138K tokens cold. The same-conversation entries
+                # (kept_rows) are protected in every step below; an entry
+                # that shares less than half of itself with the prompt is
+                # reclaimed by those steps like any other.
+                if session_id and (reused_tokens > 0 or kept_rows):
+                    # A restorable prefix or the conversation's own state:
+                    # pin this session so the LRU pass below cannot evict it.
+                    session_bank.touch_sessions([session_id])
+                # 4. Idle entries of inactive sessions.
+                remaining = deficit(now)
+                bank_bytes_now = int(session_bank.total_nbytes)
+                if remaining > 0 and bank_bytes_now > 0:
+                    try:
+                        receipt["lru_entries_evicted"] = int(
+                            session_bank.shrink_to_bytes(
+                                max(0, bank_bytes_now - remaining),
+                                reason="prefill_admission",
+                                protect_active=True,
+                                protect_keys=set(restore["keys"]) | kept_keys,
+                                protect_session_ids=in_flight_ids,
+                            )
+                        )
+                    except QueuedPersistenceCancelError as exc:
+                        receipt["lru_entries_evicted"] = int(exc.receipt or 0)
+                        receipt["lru_persistence_error"] = repr(exc)
+                        step_errors.append(exc)
+                    clear_pool()
+                    now = measure()
+                    steps.append("lru_idle_entries")
+                    replan("lru_idle_entries", receipt["lru_entries_evicted"])
+                # 5. #447: a deep session's sibling snapshots (forked
+                # generations no put-time supersede collapses) are
+                # active-protected above; walk the chain prefixes, never an
+                # entry this prompt restores from, never a busy session's.
+                # No ownership hold: the walk drops bank entries only, never
+                # a session record or its live cache, and this admission
+                # runs inside the engine's generation lock, so no other
+                # request restores while it walks.
+                if _prefill_admission_chain_shed_enabled():
+                    remaining = deficit(now)
+                    bank_bytes_now = int(session_bank.total_nbytes)
+                    chain_fn = getattr(session_bank, "shrink_for_admission", None)
+                    if remaining > 0 and bank_bytes_now > 0 and callable(chain_fn):
+                        try:
+                            chain_evicted, terminal_evicted = chain_fn(
+                                max(0, bank_bytes_now - remaining),
+                                protect_tokens=probe_ids,
+                                reason="prefill_admission_chain",
+                                protect_keys=set(restore["keys"]) | kept_keys,
+                                protect_session_ids=in_flight_ids,
+                            )
+                        except QueuedPersistenceCancelError as exc:
+                            chain_evicted, terminal_evicted = exc.receipt or (0, 0)
+                            receipt["chain_persistence_error"] = repr(exc)
+                            step_errors.append(exc)
+                        receipt["chain_entries_evicted"] = int(chain_evicted)
+                        receipt["terminal_entries_evicted"] = int(terminal_evicted)
+                        clear_pool()
+                        now = measure()
+                        steps.append("chain_walk")
+                        replan("chain_walk", int(chain_evicted) + int(terminal_evicted))
+            except Exception as exc:
+                receipt["bank_error"] = repr(exc)
+                step_errors.append(exc)
+
+    # 6. Whole idle conversations (the 2026-09-26 report: pi's compaction is
+    # a new session and the conversation it summarizes is idle, holding a
+    # generation-final and a postcommit entry with a live cache each).
+    keep_ids = set(in_flight_ids)
+    if session_id:
+        keep_ids.add(str(session_id))
+    sessions = getattr(state, "sessions", None)
+    release_fn = getattr(sessions, "release_idle_sessions", None)
+    if chosen is _ADMISSION_NO_FIT and callable(release_fn) and deficit(now) > 0:
+        rounds: list[dict[str, Any]] = []
+        try:
+            # First round sized to the deficit (the bank's own byte count);
+            # the second, only if the measurement still does not fit,
+            # takes every idle session: shared buffers make a bank byte
+            # count an upper bound on what an eviction frees.
+            for target in (deficit(now), None):
+                if target is not None and target <= 0:
+                    continue
+                rounds.append(
+                    release_fn(
+                        target,
+                        keep_session_ids=keep_ids,
+                        protect_tokens=probe_ids,
+                        restore_identity=identity,
+                        reason="prefill_admission_idle_release",
+                    )
+                )
+                clear_pool()
+                now = measure()
+                replan("idle_sessions", rounds[-1].get("entries"))
+                if deficit(now) <= 0 or not rounds[-1].get("entries"):
+                    break
+            steps.append("idle_sessions")
+        except Exception as exc:
+            receipt["idle_release_error"] = repr(exc)
+            step_errors.append(exc)
+            partial = getattr(exc, "receipt", None)
+            if isinstance(partial, dict):
+                # The release ran; a queued job it could not cancel still
+                # holds its entry (QueuedPersistenceCancelError).
+                rounds.append(partial)
+                clear_pool()
+                now = measure()
+        if rounds:
+            receipt["idle_release"] = _merge_release_receipts(rounds)
+
+    # 7. Before refusing: the incoming conversation's own entries other
+    # than its restore sources (a sibling branch with a live cache, the
+    # other half of a generation-final/postcommit pair).
+    own_bank = session_bank
+    if own_bank is None:
+        own_bank = getattr(sessions, "bank", None)
+    own_fn = getattr(own_bank, "release_sessions", None)
+    if (
+        chosen is _ADMISSION_NO_FIT
+        and session_id
+        and callable(own_fn)
+        and refusal_deficit(now, current) > 0
+    ):
+        try:
+            # No ownership hold: this request holds the session's slot.
+            own_release_kwargs: dict[str, Any] = {
+                "only_session_ids": {str(session_id)},
+                "protect_tokens": probe_ids,
+                "restore_identity": identity,
+                "reason": "prefill_admission_own_session",
+            }
+            if kept_keys:
+                # The same-conversation entries and their SSD writes stay.
+                own_release_kwargs["protect_keys"] = kept_keys
+            receipt["own_session_release"] = own_fn(None, **own_release_kwargs)
+            clear_pool()
+            now = measure()
+            steps.append("own_session_siblings")
+            replan(
+                "own_session_siblings",
+                (receipt["own_session_release"] or {}).get("entries"),
+            )
+        except Exception as exc:
+            receipt["own_session_release_error"] = repr(exc)
+            step_errors.append(exc)
+            partial = getattr(exc, "receipt", None)
+            if isinstance(partial, dict):
+                receipt["own_session_release"] = partial
+                clear_pool()
+                now = measure()
+
+    # 8. Before refusing: the same-conversation entries the SSD cache has
+    # published leave RAM (a later restore reads them from disk). One not on
+    # disk yet stays where it is, priced, and its write is never cancelled.
+    move_fn = getattr(session_bank, "move_durable_entries_to_ssd", None)
+    if (
+        chosen is _ADMISSION_NO_FIT
+        and kept_keys
+        and callable(move_fn)
+        and refusal_deficit(now, current) > 0
+    ):
+        try:
+            moved = move_fn(kept_keys, reason="prefill_admission_moved_to_ssd")
+            receipt["kept_session_entries_moved_to_ssd"] = moved
+            if int((moved or {}).get("entries") or 0) > 0:
+                clear_pool()
+                now = measure()
+                steps.append("same_conversation_to_ssd")
+                replan("same_conversation_to_ssd", moved.get("entries"))
+        except Exception as exc:
+            receipt["kept_session_entries_move_error"] = repr(exc)
+            step_errors.append(exc)
+
+    # 9. Still refused: a same-conversation entry that nothing will put on
+    # disk (the SSD cache is off, full, or refused it) would refuse every
+    # request of its conversation that does not fit beside it. It is let go
+    # instead, and the request re-reads what it held.
+    release_fn = getattr(session_bank, "release_entries_no_disk_can_take", None)
+    if (
+        chosen is _ADMISSION_NO_FIT
+        and kept_keys
+        and callable(release_fn)
+        and refusal_deficit(now, current) > 0
+    ):
+        try:
+            released = release_fn(kept_keys, reason="prefill_admission_released_no_ssd")
+            receipt["kept_session_entries_released_no_ssd"] = released
+            if int((released or {}).get("entries") or 0) > 0:
+                clear_pool()
+                now = measure()
+                steps.append("same_conversation_released_no_ssd")
+                replan("same_conversation_released_no_ssd", released.get("entries"))
+        except Exception as exc:
+            receipt["kept_session_entries_release_error"] = repr(exc)
+            step_errors.append(exc)
+
+    if chosen is _ADMISSION_NO_FIT:
+        # Re-priced on what reclamation left: the widest chunk that now fits
+        # clear of both shed lines, else the narrowest one if it stays above
+        # the abort lines.
+        chosen = widest_fit(now, models)
+        if chosen is _ADMISSION_NO_FIT:
+            chosen = narrow
+    current = models[chosen]
+    settle(current)
+    receipt["prefill_chunk_tokens"] = chosen
+    receipt["growth"] = dict(current)
+    receipt["reclamation_steps"] = steps
+    if session_bank is not None:
+        try:
+            receipt["bank_bytes_after"] = int(session_bank.total_nbytes)
+        except Exception as exc:
+            receipt.setdefault("bank_error", repr(exc))
+            step_errors.append(exc)
+    growth_after = int(current["growth_bytes"])
+    projected_after = int(now["engine"]) + growth_after
+    receipt["active_bytes_after"] = int(now["active"])
+    receipt["cache_bytes_after"] = int(now["cache"])
+    receipt["phys_footprint_bytes_after"] = now["fields"].get("phys_footprint_bytes")
+    receipt["host_overhang_charged_bytes_after"] = now["fields"].get(
+        "host_overhang_charged_bytes", 0
+    )
+    receipt["growth_bytes_after"] = growth_after
+    receipt["projected_bytes_after"] = int(projected_after)
+    system_after = now["system"]
+    short_after = system_short(now, growth_after, "abort")
+    receipt["system_available_bytes_after"] = (
+        int(system_after.available_bytes) if system_after is not None else None
+    )
+    receipt["system_free_bytes_after"] = (
+        system_after.free_bytes if system_after is not None else None
+    )
+    if system_after is not None:
+        shed_after, abort_after = _system_admission_floors(system_after, growth_after)
+        receipt["system_shed_floor_bytes_after"] = int(shed_after)
+        receipt["system_abort_floor_bytes_after"] = int(abort_after)
+    receipt["system_shortfall_bytes_after"] = int(short_after)
+    refusal_reason = None
+    if not allow_swap and projected_after > limit:
+        # #450: admission past the hard limit is not "shed and hope". MLX's
+        # limit is soft, macOS compresses and swaps for minutes, and the
+        # reporter's Mac kernel-panicked four times before any 507 fired.
+        refusal_reason = "projected_over_limit_after_reclamation"
+    elif not allow_swap and short_after > 0:
+        # The same rule for the whole Mac's line, measured again after the
+        # engine gave back what it could: the rest would push the other apps
+        # into compression and swap.
+        refusal_reason = "system_memory_short_after_reclamation"
+    if refusal_reason is not None:
+        receipt["refused"] = True
+        receipt["refusal_reason"] = refusal_reason
+        holders = _admission_holders(
+            bank=own_bank,
+            after=now,
+            geometry=geometry,
+            session_id=session_id,
+            in_flight_ids=in_flight_ids - ({str(session_id)} if session_id else set()),
+        )
+        receipt["holders"] = holders
+        can_succeed, when = _admission_retry_verdict(
+            receipt,
+            holders,
+            limit=limit,
+            growth=growth_after,
+            weights=geometry.weights_bytes,
+        )
+        if kept_rows and callable(same_conversation_fn):
+            # What of the conversation's own state is still in RAM, and
+            # whether its SSD write is on the way (then a retry moves it).
+            try:
+                kept_after = [
+                    row
+                    for row in same_conversation_fn(session_id, probe_ids) or ()
+                    if row.get("resident") and tuple(row["key"]) in kept_keys
+                ]
+            except Exception as exc:
+                kept_after = []
+                receipt["same_conversation_error"] = repr(exc)
+                step_errors.append(exc)
+            can_succeed, when = _kept_conversation_retry_verdict(
+                receipt, kept_after, can_succeed=can_succeed, when=when
+            )
+        receipt["retry_can_succeed"] = bool(can_succeed)
+        receipt["retry_when"] = when
+    _note_guard_health(
+        state,
+        where="prefill_admission_reclamation",
+        error=step_errors[-1] if step_errors else None,
+    )
+    if step_errors:
+        receipt["guard_degraded"] = True
+    _record_guard_event(state, receipt)
+    try:
+        print("[mtplx] memory guard " + json.dumps(receipt, default=str), flush=True)
+    except Exception:
+        pass
+    return receipt
+
+
 def _allocator_pressure_level(state: "ServerState") -> tuple[int, float]:
-    """Engine-relative pressure: allocator footprint vs the Metal limit.
+    """Engine-relative pressure: real footprint vs the Metal limit.
 
     macOS's kern.memorystatus level fires only once the system is already
     compressing/swapping — on a 48 GB Mac that is minutes into the death
     spiral (#305: 61.8/48.0 GB before the first signal). The allocator
-    knows earlier: active+cache at >=97% of the configured Metal memory
-    limit means the next growth step swaps, so treat it as WARNING (2);
-    past the limit is CRITICAL-equivalent (4). Returns (level, fraction).
+    knows its allocation envelope earlier: active+cache at >=97% of the
+    configured Metal memory limit is treated as WARNING (2);
+    past the limit is CRITICAL-equivalent (4).
+
+    active+cache is MLX's own account of what it allocated through Metal,
+    and it can drift below what the kernel actually holds resident for this
+    process — touched-then-kept weight pages, non-Metal Python/NumPy heap,
+    thread stacks, the session bank's host-side buffers. Two independently
+    reported machines grew past this gate's limit while it still read
+    sub-WARNING, and both ended in a kernel panic (watchdog timeout, near-
+    zero free pages) rather than the sustained-pressure abort this loop is
+    meant to arm. ``phys_footprint_bytes()`` reads the same counter macOS's
+    own jetsam subsystem uses for this exact decision. Only the footprint
+    beyond what this seat normally holds outside Metal is added
+    (``_footprint_floor``), so the reading can only rise, never fall below
+    what the allocator already measured, and a healthy engine sees no
+    change. Returns (level, fraction).
     """
     caps = getattr(state, "metal_memory_caps", None)
     limit = 0
@@ -16389,7 +23927,10 @@ def _allocator_pressure_level(state: "ServerState") -> tuple[int, float]:
     cache = stats.get("cache_memory_bytes") or 0
     if not active:
         return 1, 0.0
-    fraction = float(int(active) + int(cache)) / float(limit)
+    live_bytes, _ = _footprint_floor(
+        state, limit=limit, allocator_bytes=int(active) + int(cache)
+    )
+    fraction = float(live_bytes) / float(limit)
     if fraction >= 1.02:
         return 4, fraction
     if fraction >= 0.97:
@@ -16421,6 +23962,8 @@ def _engine_busy_signal(state: "ServerState") -> bool:
 # Metal allocation error (the only prior 507 trigger) would ever fire.
 # Sustained critical means the shedding already ran and lost.
 _PRESSURE_ABORT_TICKS = 3
+# Guard-loop period while the desktop is under its shed floor (see the loop).
+_SYSTEM_SHORT_INTERVAL_S = 2.0
 
 
 def _pressure_abort_requested(state: "ServerState") -> bool:
@@ -16589,10 +24132,30 @@ async def _memory_pressure_loop(
       * mx.clear_cache() runs only when the bank actually evicted or at
         CRITICAL — routine allocator trimming is the default cache bound's
         job (_configure_mlx_cache_limit), not this loop's.
+
+    The whole Mac (2026-09-27): the loop reads what the kernel can hand out
+    without compressing (mtplx/system_memory.py) every 10 s, every 2 s while
+    that supply is under its shed floor, and keeps the readings of the last
+    ten seconds so free pages under the abort floor while the compressor or
+    swap grew fast since any of them (the death signature of the crash
+    receipts) reads CRITICAL, as does a quarter of RAM already compressed
+    with free pages under the abort floor (``compressor_full``). A WARNING from that supply waits for an idle
+    engine like the others: the admission already priced the running request
+    to stay above the abort floor, so a dip under the shed floor while it
+    runs is expected, and trimming then only disturbs the request. Within a
+    request, the per-chunk check reserves the next chunk against the abort
+    floor and the engine's limit. A WARNING trim halves what the
+    bank holds, not its budget, so it cannot be a no-op when the bank already
+    sits under half (#525: 421 WARNING trims in a row evicted nothing). The
+    sustained abort still needs three CRITICAL ticks; within a request, the
+    prefill reads the supply itself before every chunk (_PrefillSystemGuard)
+    and stops at once.
     """
 
     guard = _MemoryPressureGuard()
     abort_streak = 0
+    system_level = 1
+    system_window = _SystemReadingWindow()
     while True:
         try:
             level = await asyncio.to_thread(_memory_pressure_level)
@@ -16612,6 +24175,31 @@ async def _memory_pressure_loop(
                 # (no Metal limit configured, or zero active memory), so
                 # engine steadiness cannot be attested either way.
                 level_source = "unknown"
+            # What the rest of the Mac has left (mtplx/system_memory.py). The
+            # two signals above are blind to it: the engine can sit under its
+            # own Metal limit while the desktop has nothing left to give, and
+            # the macOS level stays "normal" until the swap storm has begun.
+            # It only ever raises the level.
+            system_memory = _read_system_memory()
+            earlier_system_memory = system_window.readings()
+            system_level = _system_pressure_level(
+                system_memory, earlier_system_memory
+            )
+            system_thrashing = _system_memory_thrashing(
+                system_memory, earlier_system_memory
+            )
+            system_compressor_full = _system_compressor_full(
+                system_memory, earlier_system_memory
+            )
+            system_window.add(system_memory)
+            if system_level > level:
+                level = system_level
+                level_source = "system_available"
+            state.dashboard.last_system_available_bytes = (
+                int(system_memory.available_bytes)
+                if system_memory is not None
+                else None
+            )
             state.dashboard.last_memory_pressure_level = level
             state.dashboard.last_memory_pressure_source = level_source
             state.dashboard.last_allocator_fraction = float(allocator_fraction)
@@ -16658,8 +24246,11 @@ async def _memory_pressure_loop(
                                     "bank_bytes_after": int(bank.total_nbytes),
                                 },
                             )
-                except Exception:
-                    pass
+                    _note_guard_health(state, where="dynamic_ceiling", error=None)
+                except Exception as exc:  # noqa: BLE001
+                    # A reclamation step that raises is reported (the review
+                    # of 23a94abf: a failed queued-job cancel passed silently).
+                    _note_guard_health(state, where="dynamic_ceiling", error=exc)
             busy = False
             if 2 <= level < 4:
                 busy = await asyncio.to_thread(_engine_busy_signal, state)
@@ -16677,16 +24268,47 @@ async def _memory_pressure_loop(
             if guard.decide(level, time.monotonic(), busy):
                 bank = getattr(getattr(state, "sessions", None), "bank", None)
                 evicted = 0
+                trim_error: BaseException | None = None
                 if bank is not None:
-                    target = 0 if level >= 4 else int(bank.max_bytes) // 2
-                    evicted = bank.shrink_to_bytes(
-                        target,
-                        reason=(
-                            "memory_pressure_critical"
-                            if level >= 4
-                            else "memory_pressure_warning"
-                        ),
+                    target = (
+                        0
+                        if level >= 4
+                        else min(int(bank.total_nbytes), int(bank.max_bytes)) // 2
                     )
+                    # Never a conversation that is generating, as in every
+                    # other reclamation step: its entries are what its next
+                    # turn restores from, and a lease's entry holds the very
+                    # cache the request is writing, so taking it gives back
+                    # nothing before the request ends and turns the next turn
+                    # into a cold prefill. The review of 23a94abf: after 60 s
+                    # of WARNING during a generation, an 8 GiB conversation
+                    # in a 16 GiB bank was evicted (half of what the bank
+                    # holds), where the old half-the-budget target took
+                    # nothing. The request's own growth is held by its
+                    # admission, the per-chunk check and the sustained abort.
+                    try:
+                        evicted = bank.shrink_to_bytes(
+                            target,
+                            reason=(
+                                "memory_pressure_critical"
+                                if level >= 4
+                                else "memory_pressure_warning"
+                            ),
+                            protect_session_ids=_in_flight_session_ids(state),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        # The trim gives back what it can (a queued job it
+                        # could not cancel still holds its entry, and the bank
+                        # keeps counting it), and the loop goes on; the failure
+                        # is reported, never silent (the review of 23a94abf).
+                        trim_error = exc
+                        receipt_evicted = getattr(exc, "receipt", None)
+                        evicted = (
+                            int(receipt_evicted)
+                            if isinstance(receipt_evicted, int)
+                            else 0
+                        )
+                    _note_guard_health(state, where="pressure_trim", error=trim_error)
                 if level >= 4:
                     # Under CRITICAL, shedding the buffer pool is not enough:
                     # retrieval weights are whole GB and reload in seconds, so
@@ -16717,12 +24339,26 @@ async def _memory_pressure_loop(
                     "level": level,
                     "level_source": level_source,
                     "allocator_fraction": round(allocator_fraction, 3),
+                    "system_available_bytes": (
+                        int(system_memory.available_bytes)
+                        if system_memory is not None
+                        else None
+                    ),
+                    "system_thrashing": bool(system_thrashing),
+                    "system_compressor_full": bool(system_compressor_full),
+                    "system_memory": (
+                        system_memory.to_dict() if system_memory is not None else None
+                    ),
+                    "phys_footprint_bytes": phys_footprint_bytes(),
                     "bank_entries_evicted": evicted,
                     "bank_bytes_after": int(
                         getattr(bank, "total_nbytes", 0) or 0
                     ),
                     "deferred_s": deferred_s,
                 }
+                if trim_error is not None:
+                    action_receipt["trim_error"] = repr(trim_error)
+                    action_receipt["guard_degraded"] = True
                 _record_guard_event(state, action_receipt)
                 print(
                     "[mtplx] memory pressure guard " + json.dumps(action_receipt),
@@ -16731,9 +24367,17 @@ async def _memory_pressure_loop(
         except asyncio.CancelledError:
             raise
         except Exception:
-            pass
+            system_level = 1
         try:
-            await asyncio.sleep(interval_s)
+            # A prefill adds about 0.1 GiB per second. While the desktop is
+            # under its shed floor the loop looks every two seconds, so the
+            # sustained-critical abort fires within seconds of the abort floor
+            # instead of half a minute later.
+            await asyncio.sleep(
+                min(interval_s, _SYSTEM_SHORT_INTERVAL_S)
+                if system_level >= 2
+                else interval_s
+            )
         except asyncio.CancelledError:
             raise
 
@@ -16977,7 +24621,15 @@ def _stream_progress_payload(
     completion_tokens: int,
     decode_started_s: float | None,
     now_s: float,
+    phase_meter: PhaseRateMeter | None = None,
 ) -> dict[str, Any]:
+    """Live decode figures for one progress frame.
+
+    ``decode_tok_s`` stays the cumulative rate since the first token, the
+    figure receipts keep. With a ``phase_meter`` the frame also carries the
+    current phase (reasoning, answer, tool call) and its own recent rate,
+    ``phase_tok_s``, which the live gauge shows."""
+
     decode_elapsed_s = (
         max(0.0, float(now_s) - float(decode_started_s))
         if decode_started_s is not None
@@ -16988,11 +24640,14 @@ def _stream_progress_payload(
         if completion_tokens > 0 and decode_elapsed_s > 0.0
         else None
     )
-    return {
+    payload: dict[str, Any] = {
         "completion_tokens": int(completion_tokens),
         "decode_elapsed_s": decode_elapsed_s,
         "decode_tok_s": decode_tok_s,
     }
+    if phase_meter is not None:
+        payload.update(phase_meter.snapshot(now_s))
+    return payload
 
 
 class _OwnerStallProbe:
@@ -17017,6 +24672,14 @@ class _OwnerStallProbe:
         self._last_value = progress()
         self._frozen_since_s = clock()
 
+    def rearm(self, now_s: float | None = None) -> None:
+        """Restart the frozen-since window from the current heartbeat.
+
+        Used when a probe that nobody was reading becomes live again, so an
+        idle gap is not charged against the newly arrived work."""
+        self._last_value = self._progress()
+        self._frozen_since_s = self._clock() if now_s is None else now_s
+
     def observe(self, now_s: float | None = None) -> float | None:
         """Return how long the owner has been frozen once past the deadline."""
         if self._deadline_s <= 0:
@@ -17032,6 +24695,82 @@ class _OwnerStallProbe:
         if frozen_for_s >= self._deadline_s:
             return frozen_for_s
         return None
+
+
+def _qwen4_install_reports(state: Any) -> dict[str, Any]:
+    """Load-time install receipts of the Flash-Next lanes, for /health.
+
+    The engagement proof of a stamped default must be readable without the
+    serve log: the stage-3 kernel report (with its two-kernel routing head
+    block), the fused rope glue's per-item verdicts, and the n-gram table
+    pre-read plan. Absent lanes read as null; nothing here touches the GPU.
+    """
+
+    runtime = getattr(state, "runtime", None)
+    if runtime is None:
+        return {}
+    out: dict[str, Any] = {}
+    stage3 = getattr(runtime, "qwen4_m4_stage3_report", None)
+    if isinstance(stage3, dict):
+        out["m4_stage3"] = stage3
+    glue = getattr(runtime, "_mtplx_qwen4_verify_glue", None)
+    if isinstance(glue, dict):
+        out["verify_glue"] = glue
+    try:
+        model = getattr(runtime, "model", None)
+        text = getattr(model, "language_model", model)
+        prewarm = None
+        for _name, module in getattr(text, "named_modules", lambda: [])():
+            sidecar = getattr(module, "_sidecar", None)
+            receipt = getattr(sidecar, "prewarm_at_load", None)
+            if isinstance(receipt, dict):
+                prewarm = receipt
+                break
+        if prewarm is not None:
+            out["ngram_prewarm"] = prewarm
+    except Exception:
+        pass
+    try:
+        from mtplx.models.qwen4_exp import verify_sdpa_head_chunk_report
+
+        # Present once the small-q_len verify SDPA has fired (like the other
+        # lanes: a receipt, not a null placeholder), so the battery can gate on
+        # the observable rather than the serve log. Its q_len/heads_per_chunk/
+        # chunks are the engagement proof for the 261K window.
+        receipt = verify_sdpa_head_chunk_report()
+        if receipt is not None:
+            out["verify_sdpa_head_chunk"] = receipt
+    except Exception:
+        pass
+    return out
+
+
+def _log_stream_commit_wait_deferred(
+    state: Any,
+    *,
+    response_id: str | None,
+    session_id: str | None,
+    waited_s: float,
+    streamed_tokens: int,
+) -> None:
+    """One structured line when a stream closes ahead of its postcommit (#425)."""
+
+    try:
+        print(
+            json.dumps(
+                {
+                    "event": "mtplx_stream_commit_wait_deferred",
+                    "response_id": response_id,
+                    "session_id": session_id,
+                    "waited_s": round(float(waited_s), 3),
+                    "completion_tokens": int(streamed_tokens),
+                    "deadline_s": STREAM_COMMIT_WAIT_MAX_S,
+                }
+            ),
+            flush=True,
+        )
+    except Exception:
+        pass
 
 
 def _log_stream_stall_break(
@@ -17384,7 +25123,13 @@ def _live_frontier_envelope_fields(
         request_observability.get("committed_reasoning_canonicalization") or {}
     )
     committed_len = canonicalization.get("committed_len")
-    cached = request_observability.get("cached_tokens")
+    # The caller passes the envelope's count (request_observability never
+    # carries one), so a partial restore reads as not extended.
+    cached = (
+        cached_tokens
+        if cached_tokens is not None
+        else request_observability.get("cached_tokens")
+    )
     if committed_len is not None and cached is not None:
         # live_frontier_hit is a legacy any-hit bool; this is the honest
         # signal — did the reusable prefix actually reach the committed
@@ -17426,6 +25171,10 @@ def _clear_mlx_cache_after_request(
                 "trigger": reason,
                 "error": repr(exc),
             }
+        # What the return costs the request's tail (the review of 4c9da1ba:
+        # the response's elapsed_s is taken before it): the wait for the
+        # GPU's queued work and the release itself.
+        started = time.perf_counter()
         synchronize = getattr(mx, "synchronize", None)
         if callable(synchronize):
             synchronize()
@@ -17437,7 +25186,11 @@ def _clear_mlx_cache_after_request(
                 "trigger": reason,
             }
         clear_cache()
-        return {"cleared": True, "reason": reason}
+        return {
+            "cleared": True,
+            "reason": reason,
+            "elapsed_s": round(time.perf_counter() - started, 6),
+        }
     except Exception as exc:
         return {
             "cleared": False,
@@ -17450,12 +25203,50 @@ def _clear_mlx_cache_after_request(
             lock.release()
 
 
+def _return_mlx_pool_when_owner_idle(state: Any) -> dict[str, Any]:
+    """The model owner has had no work for its idle grace (a second): hand
+    the MLX buffer pool back to macOS.
+
+    The pool keeps its full bound while work runs: a prefill reuses its
+    per-layer buffers inside every chunk, and a 2 GiB bound (3863e9d8, since
+    reverted) cost 6 to 10% of the 16K and 64K prefill rate when the prompt
+    followed earlier requests in the same boot (2026-09-29, 128 GB, Flash-Next,
+    A B B A: 16K 1,533/1,550 against 1,700/1,617 tok/s, 64K 1,403/1,384
+    against 1,549/1,545). Between bursts of work nothing reuses it, so it is
+    returned here: after a request, and after the postcommits and SSD
+    encodes that follow it. MTPLX_CLEAR_CACHE_AFTER_REQUEST=off keeps it."""
+
+    pool = _mlx_allocator_public_stats().get("cache_memory_bytes")
+    if pool == 0:
+        return {"cleared": False, "reason": "pool_empty", "pool_bytes": 0}
+    receipt = _clear_mlx_cache_after_request(state, reason="owner_idle")
+    receipt["pool_bytes"] = pool
+    return receipt
+
+
+def _wire_owner_idle_pool_return(state: Any, scheduler: Any) -> None:
+    """Point the owner thread's idle turn at ``_return_mlx_pool_when_owner_idle``."""
+
+    if hasattr(scheduler, "on_owner_idle"):
+        scheduler.on_owner_idle = lambda: _return_mlx_pool_when_owner_idle(state)
+
+
 def _auto_clear_mlx_cache_after_completed_request(
     state: Any,
     *,
     session_id: str | None,
     request_observability: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
+    # Every completed request returns the allocator's freed buffers to macOS
+    # (default "auto"). The pool holds what decode freed, up to the MLX cache
+    # limit (8 GiB on a 128 GB Mac): 0.5 GiB at the median and 3.5 GiB at
+    # p90 of 4,104 logged requests, max 8.0 GiB, resident through the
+    # client's whole think-and-tool time for nothing. Prefill clears the pool
+    # after every chunk already, and decode-sized buffers cannot serve the
+    # next prefill's shapes, so the next request re-allocates only its first
+    # decode rounds' small buffers. clear_cache never touches a live array:
+    # outputs are bit-identical. MTPLX_CLEAR_CACHE_AFTER_REQUEST=off keeps
+    # the pool; "aime" restricts the clear to that client.
     raw = (os.environ.get("MTPLX_CLEAR_CACHE_AFTER_REQUEST") or "auto").strip().lower()
     if raw in {"0", "false", "no", "off", "never"}:
         return None
@@ -17466,9 +25257,7 @@ def _auto_clear_mlx_cache_after_completed_request(
     if raw in {"1", "true", "yes", "always"}:
         reason = "after_request_forced"
     elif raw == "auto":
-        if client != "aime" or session_id is not None:
-            return None
-        reason = "aime_stateless_question"
+        reason = "after_request"
     elif raw == "aime":
         if client != "aime":
             return None
@@ -17654,9 +25443,13 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "context_copy_accepted_blocks",
     "context_copy_accepted_tokens",
     "context_copy_suspensions",
+    "context_copy_capacity_growths",
     "context_copy_suspended",
     "context_copy_backoff_tokens",
     "context_copy_disabled_reason",
+    "sampled_draft_chain_rounds",
+    "sampled_draft_chain_cuts",
+    "sampled_draft_chain_status",
     # Grammar-constrained decoding (response_format) counters.
     "constraint_active",
     "constraint_completed",
@@ -17697,6 +25490,7 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "session_prefill_store",
     "pre_first_token_setup_s",
     "session_restore_served",
+    "session_checkpoints",
     "prompt_state_total_time_s",
     "prompt_state_unattributed_time_s",
     "first_primary_sample_time_s",
@@ -17842,14 +25636,13 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "tool_fed_empty_retry_prompt_tokens",
     "tool_fed_empty_retry_completion_tokens",
     "tool_fed_empty_retry_finish_reason",
-    "stalled_agent_retry_attempted",
-    "stalled_agent_retry_succeeded",
-    "stalled_agent_retry_reason",
-    "stalled_agent_retry_first_completion_tokens",
-    "stalled_agent_retry_first_decode_tok_s",
-    "stalled_agent_retry_prompt_tokens",
-    "stalled_agent_retry_completion_tokens",
-    "stalled_agent_retry_finish_reason",
+    "tool_fed_empty_retry_reused_prompt_tokens",
+    "tool_fed_empty_retry_skipped",
+    "stream_attempts",
+    "stream_attempts_first_ttft_s",
+    "stream_attempts_prompt_eval_time_s",
+    "stream_attempts_new_prefill_tokens",
+    "stream_attempts_completion_tokens",
     "visible_reasoning_stripped",
     "nonstream_reasoning_content_routed",
     "tool_parse_success",
@@ -17959,6 +25752,7 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "transcript_compacted_repeated_read_inspection_chars",
     "request_session_keep_live_ref",
     "request_session_keep_live_ref_reason",
+    "request_session_cancel_handoff",
     "request_session_bank_bypass",
     "request_session_prefix_diagnostic",
     "live_frontier_candidate",
@@ -17972,6 +25766,16 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "live_frontier_unknown_tool_result_count",
     "dynamic_paged_kv",
     "session_prompt_prefix_commit",
+    # Where the time to first token went (mtplx/server/request_spans.py) and
+    # the attempt receipt: a response a retry or repair path regenerated
+    # says so, with the wall time of what it threw away.
+    "ttft_spans",
+    "attempts",
+    "discarded_attempt_wall_s",
+    "retry_path",
+    # What this request waited for the previous turn's commit, when that
+    # turn's terminal frame went out before it.
+    "response_tail_wait",
 )
 PUBLIC_POSTCOMMIT_KEYS = (
     "stored",
@@ -17995,6 +25799,18 @@ PUBLIC_POSTCOMMIT_KEYS = (
 )
 
 
+def _memory_stop_message(memory_stop: Mapping[str, Any]) -> str:
+    """What an answer the memory ended says to the person reading it."""
+
+    tokens = int(memory_stop.get("completion_tokens") or 0)
+    return (
+        f"The answer stopped after {tokens:,} tokens because the Mac ran out "
+        "of memory for this conversation to grow. Everything written so far "
+        "is kept. Close other apps or start a new conversation, then ask it "
+        "to continue."
+    )
+
+
 def _public_mtplx_stats(generated: dict[str, Any]) -> dict[str, Any]:
     stats = generated.get("stats") or {}
     public = {key: stats[key] for key in PUBLIC_MTPLX_STATS_KEYS if key in stats}
@@ -18007,6 +25823,21 @@ def _public_mtplx_stats(generated: dict[str, Any]) -> dict[str, Any]:
         reason = stats.get("repetition_stop_reason")
         if reason is not None:
             public["repetition_stop_reason"] = str(reason)
+    memory_stop = stats.get("memory_stop")
+    if isinstance(memory_stop, dict):
+        # Same quiet-envelope rule: a "length" finish the memory ended must
+        # be told apart from the client's own max_tokens, in plain words.
+        public["memory_stop"] = {
+            **memory_stop,
+            "message": _memory_stop_message(memory_stop),
+        }
+    # #414 telemetry: same quiet-envelope rule. finish_stop_origin is None
+    # on every length/aborted finish, so it joins the envelope only when a
+    # stop actually named its commit path; without this the origin exists
+    # on GenerationStats but never reaches the SSE payload.
+    stop_origin = stats.get("finish_stop_origin")
+    if stop_origin is not None:
+        public["finish_stop_origin"] = str(stop_origin)
     # Draft-sampler truth keys (same quiet-envelope idiom): stamped only
     # when the resolution ran, so AR responses — which carry no draft
     # telemetry at all — and legacy envelopes stay byte-stable.
@@ -18039,9 +25870,9 @@ def _merge_final_bridge_stats_into_latest_metrics(
     state: ServerState,
     stats: dict[str, Any],
 ) -> None:
-    if not getattr(state, "last_metrics", None):
+    latest = _metric_for_request(state, stats.get("request_id"))
+    if latest is None:
         return
-    latest = state.last_metrics[-1]
     for key in (
         "openai_bridge_mode",
         "tool_parser_source",
@@ -18146,6 +25977,113 @@ def _record_stream_cancellation_metric(
         pass
 
 
+def _stream_error_kind(error: BaseException) -> tuple[str, int | None]:
+    """Classify a worker-side terminal error for the request receipt.
+
+    ``memory_refusal`` covers the engine-health 507s (#393 pressure abort,
+    allocation-failure shed): the engine refused the request to protect
+    itself. Everything else keeps its HTTP status when it has one.
+    """
+
+    status: int | None = None
+    raw_status = getattr(error, "status_code", None)
+    if isinstance(raw_status, int):
+        status = raw_status
+    if status == 507 or _is_allocation_failure(error):
+        return "memory_refusal", 507
+    if status is not None:
+        return "http_error", status
+    return "engine_error", None
+
+
+def _stream_error_detail(error: BaseException) -> str:
+    detail = getattr(error, "detail", None)
+    if isinstance(error, HTTPException):
+        # A structured detail logs its message; the numbers ride the
+        # request row's own fields (prefill_admission_shed and friends).
+        text = _http_exception_message(error)
+    else:
+        text = str(detail) if detail is not None else str(error)
+    return text[:400]
+
+
+def _record_stream_error_metric(
+    state: ServerState,
+    *,
+    response_id: str,
+    session_id: str | None,
+    prompt_tokens: int,
+    streamed_completion_tokens: int,
+    stream_started_s: float,
+    error: BaseException,
+    request_observability: dict[str, Any],
+    client_disconnected: bool = False,
+    token_times: list[float] | None = None,
+    mode: str = "stream",
+) -> None:
+    """Honest receipt for a request the ENGINE failed or refused (#415).
+
+    Before this, a worker-side error unwound through the stream teardown,
+    which sets the cancel event, so the receipt claimed
+    ``request_cancelled=true / cancellation_reason="stream_cancelled"``
+    while the client had actually received a structured 507. A refusal the
+    operator cannot find in the request log is a refusal they cannot act
+    on; this row names it.
+    """
+
+    error_kind, error_status = _stream_error_kind(error)
+    elapsed_s = max(0.0, time.perf_counter() - stream_started_s)
+    streamed_tokens = int(streamed_completion_tokens)
+    partial_tok_s = streamed_tokens / elapsed_s if elapsed_s > 0.0 else 0.0
+    envelope: dict[str, Any] = {
+        "mode": mode,
+        "request_id": response_id,
+        "session_id": session_id,
+        "prompt_tokens": int(prompt_tokens),
+        "completion_tokens": streamed_tokens,
+        "generated_tokens": streamed_tokens,
+        "request_elapsed_s": elapsed_s,
+        "elapsed_s": elapsed_s,
+        "server_elapsed_s": elapsed_s,
+        "decode_elapsed_s": elapsed_s,
+        "request_cancelled": False,
+        "stream_cancelled_by_client": bool(client_disconnected),
+        "stream_error": True,
+        "error_kind": error_kind,
+        "error_status": error_status,
+        "error_detail": _stream_error_detail(error),
+        "memory_refusal": error_kind == "memory_refusal",
+        "streamed_completion_tokens": streamed_tokens,
+        "decode_tok_s": partial_tok_s,
+        "request_tok_s": partial_tok_s,
+        "tok_s": partial_tok_s,
+        "server_tok_s": partial_tok_s,
+        "partial_decode_tok_s": partial_tok_s,
+        "partial_request_tok_s": partial_tok_s,
+        "session_cache_hit": False,
+        "cache_miss_reason": None,
+    }
+    if token_times:
+        envelope.update(_producer_gap_census(token_times))
+    # Allocator truth at failure time — for memory refusals this is the
+    # diagnosis, not decoration.
+    envelope.update(_mlx_allocator_public_stats())
+    envelope.update(request_observability)
+    _record_request_metrics(state, envelope)
+    if not bool(envelope.get("warmup")):
+        state.last_request_at = time.time()
+    try:
+        state.dashboard.bus.publish(
+            {
+                "kind": "request_error",
+                "when_s": time.time(),
+                "envelope": dict(envelope),
+            }
+        )
+    except BaseException:
+        pass
+
+
 def _request_observability(
     request: ChatCompletionRequest,
     *,
@@ -18186,7 +26124,13 @@ def _request_observability(
             "x-mtplx-request-id",
         }
     }
-    return {
+    client_links = {}
+    for name in ("turn", "entry"):
+        value = str(headers.get(f"x-mtplx-client-{name}-id") or "")
+        if _CLIENT_REQUEST_ID_RE.fullmatch(value):
+            client_links[f"request_client_{name}_id"] = value
+    observability = {
+        **client_links,
         "request_message_count": len(request.messages),
         "request_message_roles": [message.role for message in request.messages],
         "request_message_chars": [
@@ -18217,6 +26161,7 @@ def _request_observability(
             else {}
         ),
     }
+    return observability
 
 
 def _last_user_text(messages: list[ChatMessage] | list[dict[str, Any]]) -> str:
@@ -18346,6 +26291,38 @@ def _opencode_launch_default_draft_policy(
         )
 
 
+def _bank_history_policy(state: "ServerState") -> str:
+    """The MTP-history policy every bank store, lookup and fingerprint uses.
+
+    MTP runtimes bank prefixes under ``committed`` (the committed MTP-history
+    cache shape). A target-only AR runtime (``--no-load-mtp``) has no MTP
+    head: generation degrades its prefill to the ``cycle`` path and the
+    postcommit store already banked under ``cycle`` — while the lookups, the
+    prefill store and the policy fingerprint kept saying ``committed``. The
+    bank compares the two strings, so every postcommit entry (the longest
+    prefix, the one the next turn matches) was refused with
+    ``policy_mismatch`` and an AR-only Hermes or Pi session re-prefilled its
+    whole prompt on every top-level turn (#465: 14.5k tokens, ~2 minutes per
+    turn on an M1 Max; the idle stall in #455 on an M3 Ultra). One answer per
+    runtime, derived here, used everywhere.
+
+    A backend that banks a different history shape declares it on its
+    descriptor and its restore side asks for that same string: Gemma 4's
+    ``assistant_shared_kv`` (the assistant reads the shared KV carried in
+    ``extra_state``; there is no committed MTP-history cache). Until PR #283
+    every server put site banked Gemma 4 under the Qwen strings while the
+    backend restored under its own, so no Gemma 4 turn ever restored warm.
+    """
+    declared = str(
+        getattr(getattr(state, "backend_descriptor", None), "mtp_history_policy", "")
+        or ""
+    )
+    if declared and declared != "committed":
+        return declared
+    runtime = getattr(state, "runtime", None)
+    return "committed" if bool(getattr(runtime, "mtp_enabled", True)) else "cycle"
+
+
 def _policy_fingerprint(
     state: ServerState,
     *,
@@ -18385,33 +26362,44 @@ def _policy_fingerprint(
         _reasoning_history_fingerprint_component(state),
         f"openai_bridge={_OPENAI_BRIDGE_POLICY_VERSION}",
         f"tool_prompt_mode={effective_tool_prompt_mode}",
+        # Per-request steering that rides a TRANSIENT TRAILING user turn --
+        # forced tool_choice, the post-tool answer contract, the read-only
+        # force-answer contract, the Pi convergence contract -- is excluded
+        # from the cache identity on purpose. Their bytes sit after the stable
+        # prefix the next turn resends (see _transient_trailing_user_sentinel_
+        # texts), so the KV of that prefix is identical with or without them;
+        # keying the bank on them made every transition round (Pi's
+        # convergence flip, a forced write, a force-answer turn) miss the whole
+        # session and re-prefill it cold, one harness at a time (agent-session
+        # gate, 2026-09-03: forced write round at 41k = 41 s + 44 s cold).
+        # A bank entry is exact for its token ids; the fingerprint only has to
+        # carry what changes the KV or the MTP history WITHOUT changing the
+        # tokens (model, draft head, depth policy, history policy).
         "tool_contract="
         + _tool_prompt_policy_version_for_request(
             tools_active=tools_active,
             tool_prompt_mode=effective_tool_prompt_mode,
             no_tools_contract_active=no_tools_contract_active,
-            read_only_force_answer_contract_active=read_only_force_answer_contract_active,
-            pi_convergence_contract_active=pi_convergence_contract_active,
-            post_tool_answer_contract_active=post_tool_answer_contract_active,
         ),
-        f"tool_choice={_tool_choice_policy_signature(tool_choice)}",
         f"no_tools_contract={int(bool(no_tools_contract_active))}",
-        f"post_tool_answer_contract={int(bool(post_tool_answer_contract_active))}",
-        "read_only_force_answer_contract="
-        f"{int(bool(read_only_force_answer_contract_active))}",
-        f"pi_convergence_contract={int(bool(pi_convergence_contract_active))}",
         f"simple_chat_contract={int(bool(simple_chat_contract_active))}",
         f"opencode_prompt_contract={opencode_prompt_contract_profile or 'none'}",
         f"generation_mode={effective_mode}",
         f"depth={effective_depth}",
         "hidden_variant=post_norm",
-        "mtp_history_policy=committed",
+        f"mtp_history_policy={_bank_history_policy(state)}",
         f"draft_head={state.draft_head_identity}",
         f"adaptive={json.dumps(adaptive, sort_keys=True, separators=(',', ':'))}",
         f"proposal_cache={json.dumps(proposal_cache, sort_keys=True, separators=(',', ':'))}",
         f"online_hidden={json.dumps(online_hidden, sort_keys=True, separators=(',', ':'))}",
     ]
     normalized_cache_scope = str(cache_scope or "").strip()
+    if _model_family_for_state(state) == "qwen4_exp":
+        from mtplx.models.qwen4_exp import vision_qsa_enabled
+
+        # Old vision entries used dense attention, including their text
+        # prefixes. They must not seed the corrected sparse model path.
+        parts.append(f"vision_attention=mrope_qsa_v1:{int(vision_qsa_enabled())}")
     mtp_batch_lane = getattr(state, "mtp_batch_lane", None)
     if mtp_batch_lane is not None:
         parts.extend(
@@ -18500,6 +26488,7 @@ def _tool_prompt_mode_for_request(
     metadata: Mapping[str, Any],
     tools_active: bool,
     backend: BackendDescriptor | None = None,
+    prefers_parallel_tool_calls: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     launch_mode = _tool_prompt_mode_from_args(args)
     requested_mode = _request_tool_prompt_mode_override(
@@ -18539,6 +26528,12 @@ def _tool_prompt_mode_for_request(
     elif tools_active and client_hint == "opencode":
         mode = _TOOL_PROMPT_MODE_COMPACT
         source = "client:opencode"
+    elif tools_active and client_hint is not None and prefers_parallel_tool_calls:
+        # PI and Hermes normally use the richer hybrid contract for agent
+        # choreography. The declarative sibling-call mode is more reliable
+        # with the tokenizer-native template.
+        mode = _TOOL_PROMPT_MODE_NATIVE
+        source = f"client:{client_hint}:parallel"
     elif tools_active and client_hint is not None:
         mode = _TOOL_PROMPT_MODE_HYBRID
         source = f"client:{client_hint}"
@@ -18679,6 +26674,47 @@ def _bridge_policy_observability(
     }
 
 
+def _engine_depth_policy(args: argparse.Namespace) -> dict[str, Any]:
+    """The depth policy the ENGINE serves, whatever the launcher asked for.
+
+    A saved app switch, a CLI table or a live setting can ask for an adaptive
+    depth policy on any model. On a family whose verify has a compiled route
+    for some draft depths only (Flash-Next: depth 3) every round the policy
+    stops early runs the eager verifier, so the engine resolves the request
+    to the static compiled depth and reports why (launch_lane, PX.1). The
+    rule reads the family capability ``compiled_verify_depths`` and lifts by
+    itself when more widths are compiled. Memoized per (policy, depth): the
+    family is read from config.json once, not per request.
+    """
+
+    key = (
+        str(getattr(args, "adaptive_policy", "none") or "none"),
+        int(getattr(args, "depth", 3) or 3),
+    )
+    cached = getattr(args, "_engine_depth_policy_cache", None)
+    if isinstance(cached, tuple) and cached and cached[0] == key:
+        return cached[1]
+    family = getattr(args, "_served_model_family_cache", None)
+    if not family:
+        family = _served_model_family(args)
+        try:
+            args._served_model_family_cache = family
+        except Exception:
+            pass
+    from mtplx.launch_lane import resolve_depth_policy
+
+    resolved = resolve_depth_policy(
+        family, requested_policy=key[0], requested_depth=key[1]
+    )
+    resolved["family"] = family
+    resolved["requested_policy"] = key[0]
+    try:
+        args._engine_depth_policy_cache = (key, resolved)
+    except Exception:
+        pass
+    return resolved
+
+
 def _adaptive_config(
     args: argparse.Namespace,
     *,
@@ -18687,6 +26723,14 @@ def _adaptive_config(
     policy = str(getattr(args, "adaptive_policy", "none") or "none")
     if policy == "none":
         return {"policy": "none"}
+    engine = _engine_depth_policy(args)
+    if engine["demoted"]:
+        return {
+            "policy": "none",
+            "requested_policy": policy,
+            "static_depth": engine["depth"],
+            "reason": engine["reason"],
+        }
     effective_max_depth = max(
         1,
         int(max_depth if max_depth is not None else getattr(args, "depth", 3)),
@@ -18751,6 +26795,9 @@ def _make_adaptive_policy(
     policy = str(getattr(args, "adaptive_policy", "none") or "none")
     if policy == "none":
         return None
+    if _engine_depth_policy(args)["demoted"]:
+        # No policy object: every round drafts the static compiled depth.
+        return None
     effective_max_depth = max(
         1,
         int(max_depth if max_depth is not None else getattr(args, "depth", 3)),
@@ -18800,6 +26847,12 @@ def _make_adaptive_policy(
             exploration_interval=int(args.adaptive_ev_exploration_interval),
         )
     raise ValueError(f"unknown adaptive policy: {policy}")
+
+
+def _bank_maintenance_reads(state: Any) -> Any:
+    """Context in which bank restores do not count as use (postcommit)."""
+    maintenance_reads = getattr(state.sessions.bank, "maintenance_reads", None)
+    return maintenance_reads() if maintenance_reads is not None else nullcontext()
 
 
 def _store_retokenized_history_snapshot(
@@ -18943,15 +26996,14 @@ def _store_retokenized_history_snapshot(
                 "best_prefix_nbytes": int(best_prefix_nbytes),
                 **prefix_probe,
             }
-            if session is not None and history_vision_splice is not None:
-                # The engine-session frontier is raw-token-id keyed and has
-                # no image identity, so a committed vision frontier lets a
-                # later request with DIFFERENT pixels but identical pad ids
-                # extend/restore another image's KV (the pillar alias leg).
-                # Vision turns keep their warm reuse through the bank lane,
-                # whose keys are content surrogates. Before the F39 frontier
-                # fix these turns never committed by accident; now they skip
-                # deliberately.
+            if (
+                session is not None
+                and history_vision_splice is not None
+                and not _vision_session_frontier_enabled()
+            ):
+                # An image history advances the frontier only in the keyed
+                # view (``_session_frontier_ids``), and only while both
+                # vision session switches are on.
                 outcome["session_commit"] = {
                     "committed": False,
                     "reason": "vision_session_frontier_skip",
@@ -18961,7 +27013,7 @@ def _store_retokenized_history_snapshot(
             if session is not None:
                 try:
                     commit = session.commit_retokenized_prefix(
-                        token_ids=history_ids,
+                        token_ids=history_bank_ids,
                         expected_revision=expected_session_revision,
                         nbytes=0,
                     )
@@ -19028,19 +27080,29 @@ def _store_retokenized_history_snapshot(
     # postcommit re-prefill through the AR (cycle) path instead: the trunk cache
     # is still banked for next-turn prefix reuse, and the stored policy metadata
     # stays consistent with what the next AR turn looks up. MTP runtimes keep
-    # the committed policy unchanged.
-    history_mtp_policy = "committed" if state.runtime.mtp_enabled else "cycle"
+    # the committed policy unchanged. The lookups and the prefill store derive
+    # the same answer from _bank_history_policy (#465).
+    history_mtp_policy = _bank_history_policy(state)
+    # One-copy store: the postcommit takes its own conversation's lease and
+    # extends it in place (a clone restore copied the whole conversation
+    # beside it). A lease it took and could not finish goes back to the bank
+    # at its restore point (one_copy.LeaseReturn), and one it did finish is
+    # banked before any yield below, so a preempted postcommit never drops
+    # the conversation.
+    one_copy = one_copy_runtime(state.runtime)
     try:
         try:
             if _abort_requested():
                 raise PostcommitAbort(_abort_reason())
-            with attention_phase("postcommit"):
+            with attention_phase("postcommit"), _bank_maintenance_reads(state):
                 prompt_state = restore_or_prefill_prompt_state(
                     state.runtime,
                     history_ids,
                     mtp_hidden_variant="post_norm",
                     mtp_history_policy=history_mtp_policy,
                     session_bank=state.sessions.bank,
+                    restore_mode="reference" if one_copy else "clone",
+                    session_id=session_id if one_copy else None,
                     template_hash=state.template_hash,
                     draft_head_identity=state.draft_head_identity,
                     policy_fingerprint=policy_fingerprint,
@@ -19055,21 +27117,29 @@ def _store_retokenized_history_snapshot(
                         False if oversized_nbytes_override is not None else None
                     ),
                 )
-            if _abort_requested():
+            # A one-copy prompt state holds the conversation's only copy: it
+            # is banked before the yield is honoured (a lease put copies
+            # nothing, so it costs milliseconds).
+            holds_lease = one_copy and "reference_lease" in str(
+                getattr(prompt_state, "restore_mode", "") or ""
+            )
+            if _abort_requested() and not holds_lease:
                 raise PostcommitAbort(_abort_reason())
             # Oversized regime: put() takes its nbytes_override branch, which
             # never reads mtp_history_snapshot (the lease carries live refs
             # instead) — snapshotting the MTP cache here would be pure waste.
             # Hand the live committed-MTP cache as a ref so the lease stays
             # restorable under the committed history policy (the same pairing
-            # the bank's lease restore trims and returns together).
+            # the bank's lease restore trims and returns together). The
+            # one-copy store hands it as a ref too.
+            mtp_by_ref = oversized_nbytes_override is not None or one_copy
             mtp_snapshot = (
                 snapshot_cache(prompt_state.committed_mtp_cache)
                 if prompt_state.committed_mtp_cache is not None
-                and oversized_nbytes_override is None
+                and not mtp_by_ref
                 else None
             )
-            if _abort_requested():
+            if _abort_requested() and not holds_lease:
                 raise PostcommitAbort(_abort_reason())
             entry = state.sessions.bank.put(
                 runtime=state.runtime,
@@ -19089,17 +27159,12 @@ def _store_retokenized_history_snapshot(
                 ),
                 mtp_history_snapshot=mtp_snapshot,
                 mtp_history_cache_ref=(
-                    prompt_state.committed_mtp_cache
-                    if oversized_nbytes_override is not None
-                    else None
+                    prompt_state.committed_mtp_cache if mtp_by_ref else None
                 ),
                 snapshot_epoch=len(history_ids),
                 mtp_snapshot_epoch=len(history_ids)
                 if mtp_snapshot is not None
-                or (
-                    oversized_nbytes_override is not None
-                    and prompt_state.committed_mtp_cache is not None
-                )
+                or (mtp_by_ref and prompt_state.committed_mtp_cache is not None)
                 else None,
                 nbytes_override=oversized_nbytes_override,
             )
@@ -19123,11 +27188,14 @@ def _store_retokenized_history_snapshot(
             **prefix_probe,
         }
     session_commit: dict[str, Any] | None = None
-    if session is not None and history_vision_splice is not None:
-        # Raw-id session frontiers carry no image identity; a committed
-        # vision frontier aliases DIFFERENT pixels behind identical pad ids
-        # (pillar alias leg). Vision reuse rides the surrogate-keyed bank
-        # entry stored above; the session frontier deliberately stays put.
+    if (
+        session is not None
+        and history_vision_splice is not None
+        and not _vision_session_frontier_enabled()
+    ):
+        # An image history advances the frontier only in the keyed view
+        # (``_session_frontier_ids``), and only while both vision session
+        # switches are on.
         session_commit = {
             "committed": False,
             "reason": "vision_session_frontier_skip",
@@ -19145,7 +27213,7 @@ def _store_retokenized_history_snapshot(
                     **prefix_probe,
                 }
             commit = session.commit_retokenized_prefix(
-                token_ids=history_ids,
+                token_ids=history_bank_ids,
                 expected_revision=expected_session_revision,
                 nbytes=int(entry.nbytes),
             )
@@ -19216,9 +27284,15 @@ def _history_ids_for_postcommit(
     strip_tool_call_preamble_text: bool = False,
     committed_stream_ids: Sequence[int] | None = None,
     session_committed_ids: Sequence[int] | None = None,
+    timing: dict[str, Any] | None = None,
 ) -> tuple[list[int], Any]:
     """Retokenized next-turn history ids, plus a VisionSplice when the
     history carries images.
+
+    ``timing`` (caller-owned dict) receives the wall of each phase --
+    flatten_s, canonicalize_s, committed_decode_s, render_encode_s,
+    vision_splice_s -- plus vision_images and the embed-cache hit/miss
+    counts, so a slow generation-final commit names its phase (#487).
 
     Image content parts flatten to vision placeholders exactly like the
     live request path, and the resulting single pad tokens are expanded to
@@ -19251,12 +27325,16 @@ def _history_ids_for_postcommit(
             tool_calls=assistant_tool_calls,
         ),
     ]
+    phase_started = time.perf_counter()
     try:
         history_messages, postcommit_vision_images = _vision_extract_and_flatten(
             history_messages
         )
     except ValueError:
         return [], None
+    phase_started = _record_phase(timing, "flatten_s", phase_started)
+    if timing is not None:
+        timing["vision_images"] = len(postcommit_vision_images)
     postcommit_transcript_stats: Any | None = None
     if tool_specs:
         # The generation prompt may compact the current large read as an
@@ -19282,6 +27360,7 @@ def _history_ids_for_postcommit(
             == _POSTCOMMIT_SENTINEL_CONTENT
         ):
             history_messages = history_messages[:-1]
+    phase_started = _record_phase(timing, "canonicalize_s", phase_started)
     # Committed-think substitution for the postcommit (audit F11 #3, the
     # issue #269 bug): the banked next-turn prefix must be built from the
     # SAME canonical encoding the next request will actually send. The next
@@ -19307,12 +27386,15 @@ def _history_ids_for_postcommit(
     ):
         try:
             committed_text = state.runtime.tokenizer.decode(
-                [int(token) for token in committed_stream_ids]
+                _decodable_ids(state, committed_stream_ids)
             )
         except Exception:
             committed_text = ""
         if committed_text:
-            committed_turns = _committed_assistant_turns(committed_text)
+            committed_gemma4 = _reasoning_parser_for_state(state) == "gemma4"
+            committed_turns = _committed_assistant_turns(
+                committed_text, gemma4=committed_gemma4
+            )
             # F11 #3 follow-up (founder-session receipt 2026-08-21): the
             # request-local stream renders an EMPTY think interior for any
             # history turn the committed-reasoning gate could not
@@ -19324,23 +27406,23 @@ def _history_ids_for_postcommit(
             if session_committed_ids:
                 try:
                     session_text = state.runtime.tokenizer.decode(
-                        [int(token) for token in session_committed_ids]
+                        _decodable_ids(state, session_committed_ids)
                     )
                 except Exception:
                     session_text = ""
                 if session_text:
-                    session_turns = _committed_assistant_turns(session_text)
+                    session_turns = _committed_assistant_turns(
+                        session_text, gemma4=committed_gemma4
+                    )
                     committed_turns = [
                         (
                             session_turns[index]
-                            if not interior
+                            if not turn[0]
                             and index < len(session_turns)
                             and session_turns[index][0]
-                            else (interior, gate, markup)
+                            else turn
                         )
-                        for index, (interior, gate, markup) in enumerate(
-                            committed_turns
-                        )
+                        for index, turn in enumerate(committed_turns)
                     ]
             if any(interior for interior, _gate, _markup in committed_turns):
                 history_messages, _substituted = (
@@ -19350,11 +27432,23 @@ def _history_ids_for_postcommit(
                         strip_tool_call_preamble_text=strip_tool_call_preamble_text,
                     )
                 )
+                if _reasoning_history_preserve_echo_active(state) and history_messages:
+                    # An older rewritten/interrupted turn can close the
+                    # history substitution walk. This response is owned by
+                    # this request: match its own visible/tool body before
+                    # carrying its reasoning, independently of older turns.
+                    # Full snapshot compatibility still compares every token.
+                    current, _ = _substitute_committed_reasoning_messages(
+                        history_messages[-1:], committed_turns[-1:],
+                        strip_tool_call_preamble_text=strip_tool_call_preamble_text,
+                    )
+                    history_messages[-1:] = current
                 substitution_walked = True
     if not substitution_walked:
         history_messages = [
             _scrub_inbound_committed_reasoning(message) for message in history_messages
         ]
+    phase_started = _record_phase(timing, "committed_decode_s", phase_started)
     next_turn_prefix_ids = _postcommit_next_turn_prefix_ids(
         state.runtime.tokenizer,
         history_messages,
@@ -19383,15 +27477,42 @@ def _history_ids_for_postcommit(
         # silently drops them and the prefix stops extending the session.
         allow_committed_reasoning=True,
     )
+    phase_started = _record_phase(timing, "render_encode_s", phase_started)
     if not postcommit_vision_images or not history_ids:
         return list(history_ids or []), None
     try:
         expanded_ids, history_splice = _materialize_vision_splice(
-            state, postcommit_vision_images, list(history_ids)
+            state, postcommit_vision_images, list(history_ids), timing=timing
         )
     except Exception:
         return [], None
+    finally:
+        _record_phase(timing, "vision_splice_s", phase_started)
     return expanded_ids, history_splice
+
+
+def _record_phase(
+    timing: dict[str, Any] | None, key: str, started: float
+) -> float:
+    """Store ``now - started`` under ``key`` (when timing is on); return now."""
+    now = time.perf_counter()
+    if timing is not None:
+        timing[key] = round(now - started, 6)
+    return now
+
+
+def _callable_accepts_keyword(fn: Any, name: str) -> bool:
+    """True when ``fn(..., name=...)`` is accepted (explicit or **kwargs)."""
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in parameters:
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
 
 
 def _generation_final_postcommit_compatibility(
@@ -19408,6 +27529,7 @@ def _generation_final_postcommit_compatibility(
     tool_prompt_mode: str | None = None,
     strip_tool_call_preamble_text: bool = False,
     session: Any | None = None,
+    timing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     # Tool-call turns are no longer refused a priori (the retired
     # "tool_call_history_rewrite" gate): the byte-compare below is the real
@@ -19426,12 +27548,6 @@ def _generation_final_postcommit_compatibility(
             "safe": False,
             "mode": "unsafe",
             "reason": "stats_footer_in_assistant_history",
-        }
-    if _reasoning_parser_for_state(state) == "gemma4" and thinking_enabled:
-        return {
-            "safe": False,
-            "mode": "unsafe",
-            "reason": "gemma4_reasoning_history_retokenize",
         }
     final_state = generated.get("_final_state")
     if final_state is None:
@@ -19462,6 +27578,7 @@ def _generation_final_postcommit_compatibility(
     final_token_ids = [int(token) for token in prompt_ids] + final_generated_tokens
     if not final_token_ids:
         return {"safe": False, "mode": "unsafe", "reason": "empty_generation_boundary"}
+    history_started = time.perf_counter()
     history_ids, history_vision_splice = _history_ids_for_postcommit(
         state,
         messages=messages,
@@ -19486,7 +27603,9 @@ def _generation_final_postcommit_compatibility(
             if session is not None
             else None
         ),
+        timing=timing,
     )
+    _record_phase(timing, "history_s", history_started)
 
     def _bank_view(token_ids: list[int]) -> list[int] | None:
         """Content-keyed ids for the bank; identity for text histories."""
@@ -19519,7 +27638,45 @@ def _generation_final_postcommit_compatibility(
                 "token_ids": bank_ids,
                 "history_suffix_tokens": len(history_ids) - len(final_token_ids),
             }
+    if _committed_token_splice_enabled():
+        spliced_history, splice_receipt = _splice_committed_token_ids(
+            history_ids, final_token_ids, state.runtime.tokenizer
+        )
+        if splice_receipt.get("spans"):
+            if spliced_history == final_token_ids:
+                bank_ids = _bank_view(final_token_ids)
+                if bank_ids is not None:
+                    return {
+                        "safe": True,
+                        "mode": "generation_final_exact",
+                        "reason": "token_identical_after_splice",
+                        "token_ids": bank_ids,
+                        "history_suffix_tokens": 0,
+                        "token_splice": splice_receipt,
+                    }
+            if (
+                len(spliced_history) >= len(final_token_ids)
+                and spliced_history[: len(final_token_ids)] == final_token_ids
+            ):
+                bank_ids = _bank_view(final_token_ids)
+                if bank_ids is not None:
+                    return {
+                        "safe": True,
+                        "mode": "generation_final_prefix",
+                        "reason": "generation_boundary_prefix_of_history_after_splice",
+                        "token_ids": bank_ids,
+                        "history_suffix_tokens": len(spliced_history) - len(final_token_ids),
+                        "token_splice": splice_receipt,
+                    }
     reason = "retokenized_history_mismatch"
+    divergence = _first_divergence(final_token_ids, history_ids)
+    _dump_postcommit_mismatch(
+        state,
+        prompt_ids=prompt_ids,
+        final_token_ids=final_token_ids,
+        history_ids=history_ids,
+        divergence=divergence,
+    )
     if bool(state.args.strip_assistant_reasoning_history) and thinking_enabled:
         reason = "reasoning_history_stripping_mismatch"
     elif _reasoning_history_scoped_active(state) and thinking_enabled:
@@ -19536,6 +27693,180 @@ def _generation_final_postcommit_compatibility(
         "reason": reason,
         "history_tokens": len(history_ids),
         "generation_boundary_tokens": len(final_token_ids),
+        "divergence_token": divergence,
+        "divergence_offset_in_turn": (
+            divergence - len(prompt_ids) if divergence is not None else None
+        ),
+    }
+
+
+def _first_divergence(left: Sequence[int], right: Sequence[int]) -> int | None:
+    """Index of the first differing token, or None when one is a prefix of the other."""
+    limit = min(len(left), len(right))
+    for index in range(limit):
+        if int(left[index]) != int(right[index]):
+            return index
+    return None
+
+
+def _dump_postcommit_mismatch(
+    state: ServerState,
+    *,
+    prompt_ids: Sequence[int],
+    final_token_ids: Sequence[int],
+    history_ids: Sequence[int],
+    divergence: int | None,
+) -> None:
+    """Write both token streams around the divergence when asked to.
+
+    MTPLX_DEBUG_POSTCOMMIT_MISMATCH_DIR=<dir> turns this on. A refused
+    generation-final snapshot is the single most expensive cache event an
+    agent turn can have (it routes to a GPU re-prefill of the whole assistant
+    turn), and without the two id lists side by side its cause -- a tool-call
+    re-serialisation, a stripped preamble, a BPE seam -- is a guess.
+    """
+
+    directory = (os.environ.get("MTPLX_DEBUG_POSTCOMMIT_MISMATCH_DIR") or "").strip()
+    if not directory:
+        return
+    try:
+        os.makedirs(directory, exist_ok=True)
+        tokenizer = state.runtime.tokenizer
+        at = int(divergence) if divergence is not None else min(len(final_token_ids), len(history_ids))
+        lo, hi = max(0, at - 24), at + 24
+
+        def _window(ids: Sequence[int]) -> dict[str, Any]:
+            ids = [int(t) for t in ids[lo:hi]]
+            try:
+                text = tokenizer.decode(ids)
+            except Exception:
+                text = ""
+            return {"ids": ids, "text": text}
+
+        record = {
+            "ts": time.time(),
+            "prompt_tokens": len(prompt_ids),
+            "generation_boundary_tokens": len(final_token_ids),
+            "history_tokens": len(history_ids),
+            "divergence_token": divergence,
+            "divergence_offset_in_turn": (
+                divergence - len(prompt_ids) if divergence is not None else None
+            ),
+            "window": [lo, hi],
+            "generated": _window(final_token_ids),
+            "history": _window(history_ids),
+        }
+        path = os.path.join(directory, f"postcommit-mismatch-{int(time.time() * 1000)}.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, ensure_ascii=False, indent=1)
+    except Exception:
+        # Diagnostics never fail a request.
+        pass
+
+
+def _bank_backend_id(state: ServerState) -> str:
+    """The backend whose restore side the bank identity strings must match."""
+    return str(
+        getattr(getattr(state, "backend_descriptor", None), "backend_id", "")
+        or getattr(getattr(state, "runtime", None), "backend_id", "")
+    )
+
+
+def _generation_final_bank_metadata(
+    state: ServerState,
+    final_state: Any,
+    *,
+    token_count: int,
+) -> dict[str, Any]:
+    """Bank identity and MTP-history payload for a generation-final put.
+
+    One identity per runtime, the one its restore side asks for: Gemma 4
+    restores its pre-norm hidden state under ``gemma4_pre_norm`` and carries
+    no committed MTP history (its assistant reads the shared KV in
+    ``extra_state``); every other runtime banks ``post_norm``. The history
+    policy is never a literal here: ``_bank_history_policy`` is the one
+    answer per runtime (#465 -- an AR-only runtime banks under ``cycle`` and
+    is looked up under ``cycle``).
+    """
+    backend_id = _bank_backend_id(state)
+    committed_mtp_cache = getattr(final_state, "final_committed_mtp_cache", None)
+    if committed_mtp_cache is not None and one_copy_runtime(state.runtime):
+        # One-copy store: the draft head's history rides the lease by
+        # reference, like the trunk; a snapshot here would be copied into the
+        # entry (session_bank live_ref_entry).
+        return {
+            "hidden_variant": (
+                "gemma4_pre_norm" if backend_id == GEMMA4_BACKEND else "post_norm"
+            ),
+            "mtp_history_policy": _bank_history_policy(state),
+            "mtp_history_snapshot": None,
+            "mtp_history_cache_ref": committed_mtp_cache,
+            "mtp_snapshot_epoch": token_count,
+        }
+    mtp_snapshot = (
+        snapshot_cache(committed_mtp_cache) if committed_mtp_cache is not None else None
+    )
+    return {
+        "hidden_variant": (
+            "gemma4_pre_norm" if backend_id == GEMMA4_BACKEND else "post_norm"
+        ),
+        "mtp_history_policy": _bank_history_policy(state),
+        "mtp_history_snapshot": mtp_snapshot,
+        "mtp_snapshot_epoch": token_count if mtp_snapshot is not None else None,
+    }
+
+
+def _generation_final_prompt_boundary_available(
+    state: ServerState,
+    final_state: Any,
+) -> bool:
+    backend_id = _bank_backend_id(state)
+    return bool(
+        backend_id == GEMMA4_BACKEND
+        and getattr(final_state, "prompt_boundary_cache", None) is not None
+        and getattr(final_state, "prompt_boundary_logits", None) is not None
+        and getattr(final_state, "prompt_boundary_hidden", None) is not None
+        and isinstance(
+            getattr(final_state, "prompt_boundary_extra_state", None),
+            dict,
+        )
+    )
+
+
+def _generation_final_bank_commit_safe(state: ServerState, final_state: Any) -> bool:
+    return bool(
+        getattr(final_state, "safe_to_commit", False)
+        or _generation_final_prompt_boundary_available(state, final_state)
+    )
+
+
+def _generation_final_bank_values(
+    state: ServerState,
+    final_state: Any,
+    *,
+    prompt_ids: Sequence[int],
+    final_token_ids: Sequence[int],
+) -> dict[str, Any]:
+    backend_id = _bank_backend_id(state)
+    prompt_cache = getattr(final_state, "prompt_boundary_cache", None)
+    if backend_id == GEMMA4_BACKEND and prompt_cache is not None:
+        return {
+            "token_ids": [int(token) for token in prompt_ids],
+            "cache": prompt_cache,
+            "logits": getattr(final_state, "prompt_boundary_logits", None),
+            "hidden": getattr(final_state, "prompt_boundary_hidden", None),
+            "extra_state": getattr(
+                final_state,
+                "prompt_boundary_extra_state",
+                None,
+            ),
+        }
+    return {
+        "token_ids": [int(token) for token in final_token_ids],
+        "cache": final_state.final_trunk_cache,
+        "logits": final_state.final_logits,
+        "hidden": final_state.final_hidden,
+        "extra_state": getattr(final_state, "extra_state", None),
     }
 
 
@@ -19569,6 +27900,11 @@ def _store_generation_final_history_snapshot(
                 session = peek(session_id)
             except Exception:
                 session = None
+    # Phase receipts (#487): a commit that normally takes 0.2 s took 20-25 s
+    # four times in one day on a 110-150k vision agent session, and the
+    # single elapsed_s could not say whether the history render, the
+    # vision tower, the tokenizer, or the bank put was the slow half.
+    timing: dict[str, Any] = {}
     started = time.perf_counter()
     compatibility = _generation_final_postcommit_compatibility(
         state,
@@ -19583,67 +27919,126 @@ def _store_generation_final_history_snapshot(
         tool_prompt_mode=tool_prompt_mode,
         strip_tool_call_preamble_text=strip_tool_call_preamble_text,
         session=session,
+        timing=timing,
     )
-    if not bool(compatibility.get("safe")):
-        return {
+    _record_phase(timing, "compat_s", started)
+    final_state = generated.get("_final_state")
+    prompt_boundary_safe = bool(
+        final_state is not None
+        and _generation_final_prompt_boundary_available(state, final_state)
+    )
+    if not bool(compatibility.get("safe")) and not prompt_boundary_safe:
+        outcome = {
             "stored": False,
             "mode": compatibility.get("mode", "unsafe"),
             "reason": compatibility.get("reason", "unsafe_history"),
             "elapsed_s": time.perf_counter() - started,
+            "timing": timing,
         }
-    final_state = generated["_final_state"]
-    token_ids = [int(token) for token in compatibility["token_ids"]]
+        for key in ("history_tokens", "generation_boundary_tokens"):
+            if key in compatibility:
+                outcome[key] = compatibility[key]
+        # The refusal is the expensive outcome -- it routes the turn to the
+        # retokenizing postcommit, a GPU re-prefill of the whole assistant
+        # turn racing the client's next request -- so it must be readable
+        # per turn. Before 2026-09-03 only the retokenizing job wrote a
+        # flight event; 83 of 83 postcommits in a day's flight log read
+        # "retokenized_history" with no record of WHY the O(1) snapshot
+        # was refused every time.
+        _flight(state).pc(session_id, {"action": "generation_final", **outcome})
+        return outcome
+    bank_values = _generation_final_bank_values(
+        state,
+        final_state,
+        prompt_ids=prompt_ids,
+        final_token_ids=compatibility.get("token_ids") or prompt_ids,
+    )
+    token_ids = bank_values.pop("token_ids")
+    lock_started = time.perf_counter()
     acquired = state.lock.acquire(blocking=False)
+    _record_phase(timing, "lock_wait_s", lock_started)
     if not acquired:
         return {
             "stored": False,
             "mode": "unsafe",
             "reason": "model_lock_busy_before_generation_final_commit",
             "elapsed_s": time.perf_counter() - started,
+            "timing": timing,
         }
     try:
-        mtp_snapshot = (
-            snapshot_cache(final_state.final_committed_mtp_cache)
-            if final_state.final_committed_mtp_cache is not None
-            else None
+        phase_started = time.perf_counter()
+        bank_metadata = _generation_final_bank_metadata(
+            state,
+            final_state,
+            token_count=len(token_ids),
         )
-        entry = state.sessions.bank.put(
+        phase_started = _record_phase(timing, "mtp_snapshot_s", phase_started)
+        bank = state.sessions.bank
+        put_kwargs: dict[str, Any] = dict(
             runtime=state.runtime,
             token_ids=token_ids,
-            cache=final_state.final_trunk_cache,
-            logits=final_state.final_logits,
-            hidden=final_state.final_hidden,
-            hidden_variant="post_norm",
             keep_live_ref=bool(keep_live_ref),
             session_id=session_id,
             template_hash=state.template_hash,
-            mtp_history_policy="committed",
             draft_head_identity=state.draft_head_identity,
             policy_fingerprint=policy_fingerprint,
-            mtp_history_snapshot=mtp_snapshot,
             snapshot_epoch=len(token_ids),
-            mtp_snapshot_epoch=len(token_ids) if mtp_snapshot is not None else None,
-            extra_state=getattr(final_state, "extra_state", None),
+            **bank_values,
+            **bank_metadata,
         )
+        # The bank's own per-phase receipt (trunk snapshot, entry build,
+        # cold-tier dispatch, settle dispatch); test doubles without the
+        # keyword keep their exact contract.
+        put_timing: dict[str, Any] = {}
+        if _callable_accepts_keyword(bank.put, "timing_out"):
+            put_kwargs["timing_out"] = put_timing
+        entry = bank.put(**put_kwargs)
+        _record_phase(timing, "put_s", phase_started)
+        if put_timing:
+            timing["put"] = put_timing
     finally:
         state.lock.release()
     if entry is None:
-        return {
+        outcome = {
             "stored": False,
             "mode": compatibility["mode"],
             "reason": "sessionbank_snapshot_skipped",
             "elapsed_s": time.perf_counter() - started,
+            "timing": timing,
         }
-    return {
+        _flight(state).pc(session_id, {"action": "generation_final", **outcome})
+        return outcome
+    outcome = {
         "stored": True,
-        "mode": compatibility["mode"],
-        "reason": compatibility["reason"],
+        "mode": (
+            "generation_prompt_boundary"
+            if prompt_boundary_safe
+            else compatibility["mode"]
+        ),
+        "reason": (
+            (
+                "prompt_boundary_retained"
+                if compatibility.get("safe")
+                else "prompt_boundary_before_unsafe_history"
+            )
+            if prompt_boundary_safe
+            else compatibility["reason"]
+        ),
         "prefix_len": entry.prefix_len,
         "nbytes": entry.nbytes,
         "elapsed_s": time.perf_counter() - started,
-        "history_suffix_tokens": int(compatibility.get("history_suffix_tokens") or 0),
+        "history_suffix_tokens": (
+            0
+            if prompt_boundary_safe
+            else int(compatibility.get("history_suffix_tokens") or 0)
+        ),
         "token_hash": entry.token_hash,
+        "timing": timing,
     }
+    if "token_splice" in compatibility:
+        outcome["token_splice"] = compatibility["token_splice"]
+    _flight(state).pc(session_id, {"action": "generation_final", **outcome})
+    return outcome
 
 
 _IDLE_POSTCOMMIT_MAX_WAIT_S = 30.0
@@ -19664,6 +28059,160 @@ def _postcommit_cross_session_yield_enabled() -> bool:
         str(os.environ.get("MTPLX_POSTCOMMIT_CROSS_SESSION_YIELD", "1")).strip().lower()
     )
     return raw not in {"0", "false", "off", "no"}
+
+
+def _stream_terminal_frame_before_commit_enabled() -> bool:
+    """Write a stream's terminal frame and [DONE] at its last token.
+
+    The generation-final commit (history re-render and encode, bank write,
+    then the prompt-prefix commit and the idle postcommit's scheduling) runs
+    after the frame on the stream worker, which keeps the session's
+    generation slot until it is done; the next request of the same session
+    waits for it before reading the session, so it reads exactly what it read
+    when the frame waited for the commit. Other sessions never wait. The
+    client's tool call starts while the commit runs instead of after it (the
+    commit took 18 ms at the median and 160 ms at p90 in the flight logs, and
+    up to 30 s when another client's prefill held the model thread, #425).
+    Only for a session the client named (see
+    `_session_named_by_client`). Default on;
+    MTPLX_STREAM_TERMINAL_FRAME_BEFORE_COMMIT=0 restores the wait. Adapted
+    from PR #557 (@jvmenen), without its admission barrier across sessions.
+    """
+    raw = os.environ.get("MTPLX_STREAM_TERMINAL_FRAME_BEFORE_COMMIT", "1")
+    return str(raw).strip().lower() not in {"0", "false", "off", "no"}
+
+
+# The delta keys a client counts as its first token (the chat stream writes
+# each delta as json.dumps of a one-key dict after this prefix).
+_SSE_VISIBLE_DELTA_PREFIXES = (
+    '"delta": {"content": "',
+    '"delta": {"reasoning_content": "',
+    '"delta": {"reasoning": "',
+    '"delta": {"tool_calls": [',
+)
+
+
+def _sse_chunk_carries_visible_delta(chunk: str) -> bool:
+    """Whether an SSE chunk carries a non-empty content, reasoning or
+    tool-call delta (not the role chunk, a progress or heartbeat chunk, or
+    the terminal frame)."""
+
+    for prefix in _SSE_VISIBLE_DELTA_PREFIXES:
+        at = chunk.find(prefix)
+        if at >= 0:
+            return chunk[at + len(prefix) : at + len(prefix) + 1] not in {'"', "]"}
+    return False
+
+
+def _session_named_by_client(session_source: str | None) -> bool:
+    """The client named this session (a header, request metadata, or the
+    user / chat / conversation field), so its next turn resolves to the same
+    session whether or not this turn's commit has landed.
+
+    A session found by prompt inference is found through its committed
+    stream: a next turn that arrived before the commit landed would match
+    the older frontier or none at all (a second turn would start a new
+    session and prefill cold), so those turns keep the frame after the
+    commit.
+    """
+    source = str(session_source or "")
+    return source.startswith(("header.", "metadata.")) or source in {
+        "user",
+        "chat_id",
+        "conversation_id",
+    }
+
+
+# What a stream's terminal frame says when it went out before the commit: the
+# real outcome lands in the request's metrics row and in the session's
+# ``last_response_tail``, and the next turn's ``response_tail_wait``.
+_RESPONSE_TAIL_SNAPSHOT_MARKER: dict[str, Any] = {
+    "stored": None,
+    "mode": "after_response",
+    "reason": "terminal_frame_before_commit",
+}
+
+
+async def _await_session_response_tail(session: Any) -> dict[str, Any] | None:
+    """Wait until the previous streamed turn's commit landed (its response
+    tail ended) before this request reads the session. None when no tail
+    was running.
+
+    The wait has no deadline: the parent held the previous turn's terminal
+    frame until that commit landed, however long it queued behind other
+    clients' work (the commit runs as foreground model work; the review of
+    4c9da1ba: another client's long prefill can hold it past 30 s), so the
+    client could not send this request before it. A request that stopped
+    waiting and read the session would plan its prompt against the older
+    frontier. Each round is bounded by ``STREAM_COMMIT_WAIT_MAX_S`` only so
+    the receipt counts them; a disconnected client cancels the wait with
+    its request."""
+
+    wait = getattr(session, "wait_for_response_tail", None)
+    if not callable(wait):
+        return None
+    round_s = STREAM_COMMIT_WAIT_MAX_S if STREAM_COMMIT_WAIT_MAX_S > 0 else 30.0
+    # A wedged model owner never lands the commit: the stream's stall
+    # watchdog (#86) bounded that wait when the frame waited for the commit,
+    # and it bounds it here, as a refusal, never as a read of the older
+    # frontier.
+    owner_stall_probe = _OwnerStallProbe(deadline_s=STREAM_STALL_DEADLINE_S)
+    waited_s = 0.0
+    rounds = 0
+    last: dict[str, Any] | None = None
+    while True:
+        outcome = await asyncio.to_thread(wait, round_s)
+        if outcome is None:
+            break
+        rounds += 1
+        waited_s += float(outcome.get("waited_s") or 0.0)
+        last = outcome
+        if outcome.get("finished"):
+            break
+        frozen_for_s = owner_stall_probe.observe()
+        if frozen_for_s is not None:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "message": (
+                        "this session's previous turn is still committing and "
+                        f"the model owner made no progress for {frozen_for_s:.0f}s "
+                        "(MTPLX_STREAM_STALL_DEADLINE_S); the request was not "
+                        "started, so it cannot read the session before that "
+                        "commit lands"
+                    ),
+                    "code": "session_commit_stalled",
+                    "waited_s": round(waited_s, 3),
+                },
+            )
+    if last is None:
+        return None
+    tail = last.get("tail") if last.get("finished") else None
+    if tail is None:
+        tail = dict(getattr(session, "last_response_tail", None) or {})
+    return {
+        "waited_s": round(waited_s, 6),
+        "finished": True,
+        "rounds": rounds,
+        "tail": tail,
+    }
+
+
+def _merge_response_tail_into_metrics(
+    state: Any, response_id: str | None, fields: Mapping[str, Any]
+) -> None:
+    """Land a response tail's commit outcome in that request's own metrics
+    row (the RAM ring the dashboard reads), found by its request id. Runs on
+    the event loop, the thread that reads and updates those rows."""
+
+    rows = getattr(state, "last_metrics", None)
+    if not rows or not response_id:
+        return
+    for row in reversed(rows):
+        if isinstance(row, dict) and row.get("request_id") == response_id:
+            for key, value in fields.items():
+                row[key] = _json_safe(value)
+            return
 
 
 def _idle_postcommit_foreground_grace_s() -> float:
@@ -19830,6 +28379,16 @@ def _schedule_idle_postcommit_snapshot(
         return "postcommit_abort_requested"
 
     def _postcommit_abort_check() -> bool:
+        # Every call is a chunk boundary the prefill just reached: stamp it
+        # so a same-session request waiting on this job can tell "still
+        # prefilling" from "wedged" and keep waiting for work it would
+        # otherwise redo from scratch (progress-gated wait, 2026-09-03).
+        record = pending_record_holder.get("record")
+        if record is not None and hasattr(record, "note_progress"):
+            try:
+                record.note_progress()
+            except BaseException:
+                pass
         # The pressure arm (#393): a postcommit prefill replays the same
         # deep forward that wedged the machine, so it must yield too. The
         # aborted job re-arms on the idle band and retries once pressure
@@ -20002,10 +28561,23 @@ def _schedule_idle_postcommit_snapshot(
     # times out the next request just falls through to a cold prefill.
     if session is not None:
         try:
+            # Seed the size from the session's committed frontier (#432).
+            # The exact history length only lands via update_token_count
+            # once the job has rendered the conversation, which for a 200k
+            # session is many seconds in - long after the interleaved
+            # foreign request that decides whether this commit survives.
+            # The committed prefix is a sound lower bound available now, so
+            # size-keyed policy (marathon protection) stops reading 0 for
+            # exactly the commits it exists to protect.
+            try:
+                seed_tokens = len(getattr(session, "committed_token_ids", ()) or ())
+            except BaseException:
+                seed_tokens = 0
             record = session.set_pending_postcommit(
                 future,
                 abort_event=abort_event,
                 reason=unsafe_reason,
+                token_count=seed_tokens,
             )
             pending_record_holder["record"] = record
         except BaseException:
@@ -20094,6 +28666,9 @@ def _reject_prompt_over_context(state: ServerState, prompt_token_count: int) -> 
                 "code": "context_length_exceeded",
             },
         )
+    if bool(getattr(state, "allow_swap", False)):
+        # #427: the operator asked for the pre-2.10 behavior past the fit.
+        return None
     plan = getattr(state, "memory_plan", None)
     if (
         plan is not None
@@ -20136,6 +28711,32 @@ def _generation_params(
     _reject_prompt_over_context(state, prompt_token_count)
     remaining_context = max(1, int(state.context_window) - int(prompt_token_count))
     request_max_tokens = None if max_tokens is None else int(max_tokens)
+    if (
+        request_max_tokens is not None
+        and request_max_tokens <= TINY_MAX_TOKENS_WARN_AT
+        and remaining_context >= TINY_MAX_TOKENS_ROOM_TOKENS
+    ):
+        # #436: a client whose own context budget is exhausted sends
+        # max_tokens=1 (Pi: contextWindow minus a chars/4 estimate of the
+        # transcript, which runs 2x to 3x over the real count on tool-heavy
+        # prompts). The server honors it, the answer stops after one token
+        # (finish_reason "length", often inside a tool call), and the client
+        # reports a truncated response. Nothing on the server side is wrong,
+        # so say so in one line instead of leaving a silent 1-token turn.
+        LOGGER.warning(
+            "max_tokens leaves no room to answer",
+            extra={
+                "requested_max_tokens": request_max_tokens,
+                "remaining_context_tokens": int(remaining_context),
+                "prompt_tokens": int(prompt_token_count),
+                "context_window": int(state.context_window),
+                "hint": (
+                    "the client capped the answer, not the server; raise the "
+                    "client's context window setting for this model (Pi: "
+                    "models.json contextWindow) or its max output tokens"
+                ),
+            },
+        )
     semantic_requested_max = (
         remaining_context if request_max_tokens is None else request_max_tokens
     )
@@ -20232,25 +28833,33 @@ def _generation_params(
 
 
 def _repetition_stop_enabled(generation_limits: dict[str, Any]) -> bool:
-    """Arm the literal-token-repetition stop on every request (#311).
+    """Whether the literal-token-repetition stops arm for this request.
 
-    The detector fires only on exact repeated token blocks (objectively
-    broken output) — it is not a thinking or length cap, so a client-sent
-    max_tokens is no reason to disarm it: Pi's 8,192-cap request burned
-    5,803 "!" tokens to budget with the guard sitting disabled. The old
-    uncapped-only predicate lived here from the guard's introduction; both
-    env names are honored (new one wins) and the historical name stays as
-    an alias for imports.
+    OFF BY DEFAULT since 2.12.0 (project policy, 2026-07-20: no
+    generation-policy intervention ships on). Exact repetition is not proof
+    of a loop: legitimate code repeats exactly. On 2026-09-22 the short-block
+    stop cut a Tetris board literal, an empty sudoku grid, a 256-entry zero
+    table, 64 identical board <div>s and two correct patches that made the
+    same edit at 5 and 15 call sites (it deletes every copy and ends the
+    turn, so the answer or tool call breaks), and the long-cycle stop cut a
+    platformer map with 8 identical empty rows. A replay over 301,194 saved
+    generations is in outputs/final-20260922/loopstop-replay/.
+
+    MTPLX_REPETITION_STOP=1 opts in; it then arms on every request, capped
+    or not (#311: Pi's 8,192-cap request burned 5,803 "!" tokens with the
+    old uncapped-only predicate). Both env names are honored (new one wins)
+    and the historical name stays as an alias for imports.
     """
     raw = (
         os.environ.get(
             "MTPLX_REPETITION_STOP",
-            os.environ.get("MTPLX_UNCAPPED_REPETITION_STOP", "1"),
+            os.environ.get("MTPLX_UNCAPPED_REPETITION_STOP", "0"),
         )
         .strip()
         .lower()
     )
-    return raw not in _UNCAPPED_RESPONSE_LEASE_DISABLED_VALUES
+    # A set-but-empty variable means "not set", which is off.
+    return bool(raw) and raw not in _UNCAPPED_RESPONSE_LEASE_DISABLED_VALUES
 
 
 # Historical name (pre-#311 the guard armed only for uncapped responses).
@@ -20337,6 +28946,46 @@ def _ar_batch_mtp_fallback_reason(state: ServerState) -> str | None:
         time.sleep(0.001)
 
 
+def _ar_batch_unavailable_reason(runtime: Any) -> str | None:
+    """Why the batched AR lane cannot serve this model family, or None.
+
+    mlx-lm's BatchGenerator merges the per-request caches of every prompt
+    it batches (PromptProcessingBatch -> _merge_caches), which requires
+    each cache entry to expose merge(). The Flash-Next family's QSACache
+    does not, so two concurrent requests under --scheduler-mode ar_batch
+    died with an unhandled ValueError while sequential requests were fine
+    (#420, reproduced 2026-09-02 on the M5 Max: 3 sequential OK, 2
+    concurrent 500). The app passes ar_batch for every family, so the lane
+    has to refuse itself for a family it cannot batch and let the solo
+    lane serve the requests one at a time.
+    """
+
+    # Probe exactly what the batch generator builds for a fresh request:
+    # mlx-lm's make_prompt_cache on the runtime's model object. This is not
+    # runtime.make_cache(): that one asks the inner language model and, for
+    # the 27B family, returns the paged KV classes the solo lane uses, which
+    # have no merge() either while the batch lane happily batches the 27B
+    # (verified 2026-09-02: the outer model has no make_cache, so mlx-lm
+    # builds stock KVCache entries for it).
+    try:
+        from mlx_lm.models.cache import make_prompt_cache
+
+        cache = make_prompt_cache(runtime.model)
+    except Exception as exc:
+        return f"cache probe failed: {exc!r}"
+    if cache is None:
+        return None
+    unmergeable = sorted(
+        {type(entry).__name__ for entry in cache if not hasattr(entry, "merge")}
+    )
+    if not unmergeable:
+        return None
+    return (
+        "this model's cache family cannot batch: "
+        f"{', '.join(unmergeable)} has no merge()"
+    )
+
+
 def _use_live_ar_batch(
     state: ServerState,
     *,
@@ -20347,6 +28996,10 @@ def _use_live_ar_batch(
         SchedulerMode.AR_BATCH,
         SchedulerMode.MTP_COHORT_EXPERIMENTAL,
     }:
+        return False, None
+    if getattr(state, "ar_batch_unavailable_reason", None):
+        # #420: the lane refused itself at startup for this cache family;
+        # every request rides the solo lane, serialized by the scheduler.
         return False, None
     if effective_mode == "ar":
         return True, "generation_mode_ar"
@@ -20443,6 +29096,9 @@ def _finalize_batched_ar_generation(
     envelope["mtp_depth"] = 0
     envelope["verify_calls"] = 0
     envelope["verify_time_s"] = 0.0
+    envelope["accepted_drafts"] = 0
+    envelope["rejected_drafts"] = 0
+    envelope["drafted_tokens"] = 0
     envelope["accepted_by_depth"] = []
     envelope["draft_time_s"] = 0.0
     for key in (
@@ -20541,6 +29197,9 @@ def _finalize_batched_ar_generation(
                     "scheduler_lane": "ar_batch",
                     "prompt_tokens": generated.get("prompt_tokens"),
                     "completion_tokens": completion_tokens,
+                    "max_tokens": stats.get("request_max_tokens"),
+                    "effective_max_tokens": stats.get("effective_max_tokens"),
+                    "finish_reason": generated.get("finish_reason"),
                     "elapsed_s": round(request_elapsed_s, 6),
                     "tok_s": round(float(generated.get("tok_s") or 0.0), 6),
                     "end_to_end_tok_s": round(float(generated["end_to_end_tok_s"]), 6),
@@ -20742,6 +29401,9 @@ def _finalize_mtp_batch_generation(
                     "scheduler_lane": "mtp_batch",
                     "prompt_tokens": len(prompt_ids),
                     "completion_tokens": completion_tokens,
+                    "max_tokens": stats.get("request_max_tokens"),
+                    "effective_max_tokens": stats.get("effective_max_tokens"),
+                    "finish_reason": generated.get("finish_reason"),
                     "elapsed_s": round(request_elapsed_s, 6),
                     "tok_s": round(float(generated.get("tok_s") or 0.0), 6),
                     "end_to_end_tok_s": round(float(generated["end_to_end_tok_s"]), 6),
@@ -20810,9 +29472,12 @@ def _validate_mtp_batch_request_contract(
     background_request: bool,
     depth: int | None,
     resolved_mtp_depth: int | None,
+    first_token_logprobs_top_k: int | None = None,
 ) -> None:
     if constraint_spec is not None:
         raise MTPBatchRequestError("mtp_batch does not support response_format")
+    if first_token_logprobs_top_k is not None:
+        raise MTPBatchRequestError("mtp_batch does not support logprobs")
     if vision_splice is not None:
         raise MTPBatchRequestError("mtp_batch does not support vision_splice")
     if background_request:
@@ -20891,7 +29556,7 @@ def _build_mtp_batch_session_hooks(
                 mtp_enabled=True,
                 hidden_variant="post_norm",
                 template_hash=template_hash,
-                mtp_history_policy="committed",
+                mtp_history_policy=_bank_history_policy(state),
                 draft_head_identity=state.draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
                 min_restore_tokens=min_restore_tokens,
@@ -20946,7 +29611,11 @@ def _build_mtp_batch_session_hooks(
                     restore_point=restore_point,
                     boundary_hidden=hidden,
                     inherited_boundaries=_inherited_gdn_boundaries(
-                        entry, restore_point
+                        entry,
+                        restore_point,
+                        budget_bytes=getattr(
+                            session_bank, "checkpoint_budget_bytes", None
+                        ),
                     ),
                 )
             return None
@@ -20990,7 +29659,7 @@ def _build_mtp_batch_session_hooks(
                 hidden_variant="post_norm",
                 session_id=session_id,
                 template_hash=template_hash,
-                mtp_history_policy="committed",
+                mtp_history_policy=_bank_history_policy(state),
                 draft_head_identity=state.draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
                 mtp_history_snapshot=mtp_snapshot,
@@ -21083,6 +29752,7 @@ def _run_mtp_batch_generation_dispatched(
         prompt_ids,
         response_max=response_max,
         constraint_spec=kwargs.get("constraint_spec"),
+        first_token_logprobs_top_k=kwargs.get("first_token_logprobs_top_k"),
         vision_splice=kwargs.get("vision_splice"),
         background_request=bool(kwargs.get("background_request")),
         depth=kwargs.get("depth"),
@@ -21327,10 +29997,16 @@ class _AuthRateLimitMiddleware:
             await self.app(scope, receive, send)
             return
         request = Request(scope)
+        path = str(scope.get("path") or "")
+        method = str(scope.get("method") or "GET").upper()
+        if _request_is_dashboard_bundle(method, path):
+            await self.app(scope, receive, send)
+            return
         api_key = self.state.args.api_key
-        if not _request_is_authorized(
-            request, api_key
-        ) and not _request_is_browser_auth_bootstrap(request, api_key):
+        # The browser sign-in route checks its own credential (query key,
+        # ticket, or posted key) and answers 401 itself; it still pays the
+        # rate limit below, so key guessing stays throttled.
+        if path != _BROWSER_AUTH_PATH and not _request_is_authorized(request, api_key):
             response = JSONResponse(
                 status_code=401,
                 content={
@@ -21360,6 +30036,361 @@ class _AuthRateLimitMiddleware:
         await self.app(scope, receive, send)
 
 
+class _OriginPolicyMiddleware:
+    """Same-origin-by-default browser gate, with CORS answered in one place.
+
+    Replaces the former ``CORSMiddleware(allow_origins=["*"],
+    allow_credentials=True)``, which let any web page the user visited drive
+    the local model (and, on a keyless localhost bind, read the answers and
+    clear sessions). Policy, per request carrying an ``Origin`` header:
+
+    - ``Origin`` equal to the origin the client used to reach us (scheme +
+      Host) is same-origin: allowed, credentials included.
+    - An origin listed in ``--cors-origin`` / ``MTPLX_CORS_ORIGINS`` is
+      allowed for the API, but never for the same-origin-only routes
+      (``/admin/*`` and the browser sign-in endpoints).
+    - Any other ``Origin`` (including ``null``) gets a 403 and no
+      ``Access-Control-Allow-*`` headers. Browsers attach ``Origin`` to
+      every cross-origin request, including "simple" POSTs whose response
+      they would not let the page read, so this also stops the
+      keep-the-GPU-busy variant.
+
+    Requests without ``Origin`` (the native app, OpenCode, Pi, Claude Code,
+    curl) pass through untouched: no wrapper, no per-chunk cost. Preflights
+    from allowed origins are answered here, including the private-network
+    grant Chromium asks for before a public page may call a loopback host.
+    Pure ASGI like the auth gate above, for the same streaming reason.
+    """
+
+    def __init__(self, app: Any, state: Any) -> None:
+        self.app = app
+        self.state = state
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
+        origin = request.headers.get("origin")
+        if origin is None:
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "")
+        method = str(scope.get("method") or "GET").upper()
+        same_origin = _request_origin_is_own(
+            origin, scheme=request.url.scheme, host_header=request.headers.get("host")
+        )
+        allowlisted = not same_origin and _origin_is_allowlisted(
+            origin, getattr(self.state.args, "cors_origins", None) or ()
+        )
+        allowed = same_origin or (allowlisted and not _path_is_same_origin_only(path))
+        if not allowed:
+            response = JSONResponse(
+                status_code=403,
+                content={
+                    "error": {
+                        "message": "cross-origin request refused",
+                        "type": "origin_error",
+                    }
+                },
+            )
+            await response(scope, receive, send)
+            return
+        preflight = method == "OPTIONS" and "access-control-request-method" in request.headers
+        if preflight:
+            headers = {
+                "Access-Control-Allow-Origin": origin,
+                "Access-Control-Allow-Credentials": "true",
+                "Access-Control-Allow-Methods": request.headers.get(
+                    "access-control-request-method", "GET"
+                ),
+                "Access-Control-Max-Age": "600",
+                "Vary": "Origin",
+            }
+            requested_headers = request.headers.get("access-control-request-headers")
+            if requested_headers:
+                headers["Access-Control-Allow-Headers"] = requested_headers
+            if request.headers.get("access-control-request-private-network", "").lower() == "true":
+                headers["Access-Control-Allow-Private-Network"] = "true"
+            response = Response(status_code=200, headers=headers)
+            await response(scope, receive, send)
+            return
+        if same_origin:
+            # Browsers do not apply CORS to same-origin requests; nothing to add.
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_cors_headers(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.append("Access-Control-Allow-Origin", origin)
+                headers.append("Access-Control-Allow-Credentials", "true")
+                headers.add_vary_header("Origin")
+            await send(message)
+
+        await self.app(scope, receive, send_with_cors_headers)
+
+
+def _logprobs_top_k_limit() -> int:
+    """Shared top-K cap for prompt scoring and first-token logprobs."""
+    return _env_int("MTPLX_PROMPT_LOGPROBS_MAX", 128) or 128
+
+
+def _reject_unservable_first_token_logprobs(
+    *,
+    top_k: int,
+    max_tokens: int | None,
+    stream: bool,
+    stop_sequences: Sequence[str],
+    top_k_field: str,
+) -> None:
+    """400 for every first-token logprobs request the engine cannot answer.
+
+    Decode-time logprobs cover the FIRST generated token only. Requiring
+    max_tokens=1 keeps the response honest: every returned token carries
+    its logprob, so no client mistakes a partial array for a full one.
+    """
+
+    if top_k < 0:
+        raise HTTPException(
+            status_code=400, detail=f"{top_k_field} must be >= 0, got {top_k}"
+        )
+    limit = _logprobs_top_k_limit()
+    if top_k > limit:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{top_k_field}={top_k} exceeds the logprobs limit of {limit} "
+                "(MTPLX_PROMPT_LOGPROBS_MAX)"
+            ),
+        )
+    if max_tokens is None or int(max_tokens) != 1:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "logprobs for generated tokens cover the first token only: "
+                "set max_tokens to 1 (on /v1/completions, echo=true with "
+                "max_tokens=0 scores the prompt instead)"
+            ),
+        )
+    if stream:
+        raise HTTPException(
+            status_code=400,
+            detail="logprobs are not supported with stream=true; omit stream",
+        )
+    if stop_sequences:
+        raise HTTPException(
+            status_code=400,
+            detail="logprobs cannot be combined with stop sequences; omit stop",
+        )
+
+
+def _require_first_token_logprobs(generated: Mapping[str, Any]) -> Any:
+    first = generated.get("first_token_logprobs")
+    if first is None:
+        raise HTTPException(
+            status_code=500,
+            detail="generation produced no first-token logprobs for this request",
+        )
+    return first
+
+
+def _chat_first_token_logprobs_top_k(request: Any) -> int | None:
+    """``top_logprobs`` K for a chat request that asked for logprobs, else None.
+
+    OpenAI chat semantics: ``logprobs=true`` turns logprobs on and
+    ``top_logprobs`` (default 0) sizes the alternatives list; ``top_logprobs``
+    without ``logprobs=true`` is a client error, not a silent no-op.
+    """
+
+    top_logprobs = request.top_logprobs
+    if not bool(request.logprobs):
+        if top_logprobs is not None and int(top_logprobs) > 0:
+            raise HTTPException(
+                status_code=400,
+                detail="top_logprobs requires logprobs=true",
+            )
+        return None
+    return int(top_logprobs or 0)
+
+
+def _completion_first_token_logprobs(tokenizer: Any, first: Any) -> dict[str, Any]:
+    """OpenAI /v1/completions ``choices[0].logprobs`` for one generated token.
+
+    ``top_logprobs[0]`` is string-keyed and always contains the sampled
+    token with its true value (OpenAI: "up to logprobs+1 entries");
+    ``token_ids`` rides along like on the prompt-scoring lane.
+    """
+
+    token_text = tokenizer.decode([int(first.token_id)])
+    top: dict[str, float] = {}
+    for token_id, logprob in first.top:
+        # Entries arrive sorted descending; keep the best of colliding keys.
+        top.setdefault(tokenizer.decode([int(token_id)]), float(logprob))
+    top[token_text] = float(first.logprob)
+    return {
+        "tokens": [token_text],
+        "token_logprobs": [float(first.logprob)],
+        "top_logprobs": [top],
+        "text_offset": [0],
+        "token_ids": [int(first.token_id)],
+    }
+
+
+def _chat_first_token_logprobs(tokenizer: Any, first: Any) -> dict[str, Any]:
+    """OpenAI /v1/chat/completions ``choices[0].logprobs`` for one token.
+
+    ``bytes`` are the token's own bytes (_token_bytes_reader), not the
+    UTF-8 of its decoded text: a byte-level token that holds part of a
+    character decodes to U+FFFD, whose UTF-8 is the same for every such
+    token and not the token's bytes.
+    """
+
+    token_bytes = _token_bytes_reader(tokenizer)
+
+    def entry(token_id: int, logprob: float) -> dict[str, Any]:
+        return {
+            "token": tokenizer.decode([int(token_id)]),
+            "logprob": float(logprob),
+            "bytes": token_bytes(int(token_id)),
+        }
+
+    sampled = entry(first.token_id, first.logprob)
+    sampled["top_logprobs"] = [
+        entry(token_id, logprob) for token_id, logprob in first.top
+    ]
+    return {"content": [sampled], "refusal": None}
+
+
+def _gpt2_byte_decoder() -> dict[str, int]:
+    """The inverse of GPT-2's bytes_to_unicode: the character byte-level BPE
+    vocabularies use for each byte, back to that byte."""
+    printable = [
+        *range(ord("!"), ord("~") + 1),
+        *range(ord("\u00a1"), ord("\u00ac") + 1),
+        *range(ord("\u00ae"), ord("\u00ff") + 1),
+    ]
+    decoder = {chr(byte): byte for byte in printable}
+    shifted = 0
+    for byte in range(256):
+        if byte not in decoder.values():
+            decoder[chr(256 + shifted)] = byte
+            shifted += 1
+    return decoder
+
+
+_GPT2_BYTE_DECODER = _gpt2_byte_decoder()
+_BYTE_FALLBACK_PIECE_RE = re.compile(r"<0x([0-9A-Fa-f]{2})>")
+
+
+def _token_bytes_reader(tokenizer: Any) -> Callable[[int], list[int] | None]:
+    """A function from token id to the bytes the token stands for, or None
+    when they cannot be established.
+
+    The bytes come from the Rust tokenizer's own decoder configuration,
+    applied to the token's string (an added token's content or the
+    vocabulary piece: the decoder handles both alike). A tokenizer without
+    a Rust decoder to read, or with a decoder step not modelled here, gets
+    None for every token, never a guess.
+    """
+    rust = _chat_rust_tokenizer(tokenizer)
+    rule = _token_byte_rule(rust)
+    if rule is None:
+        return lambda _token_id: None
+
+    def token_bytes(token_id: int) -> list[int] | None:
+        piece = rust.id_to_token(int(token_id))
+        return None if piece is None else rule(rust, int(token_id), piece)
+
+    return token_bytes
+
+
+def _token_byte_rule(
+    rust: Any | None,
+) -> Callable[[Any, int, str], list[int] | None] | None:
+    """How the decoder turns one token's string into bytes, or None when it
+    is not a configuration read exactly here.
+
+    ByteLevel (Qwen, LFM2.5, MiMo, Bonsai) maps each character back through
+    the GPT-2 byte table, and passes a token with a character outside the
+    table through as its UTF-8. A sequence of Replace of one character by a
+    space or Metaspace (that character is a space), then ByteFallback
+    (<0xNN> is that byte), then Fuse and a Strip after it (they only join
+    the tokens and trim the ends of the whole text) is read step by step:
+    Gemma 4 is Replace("\u2581", " "), ByteFallback, Fuse. "\u2581" is a
+    space only when such a step says so. No decoder at all leaves the
+    token's string as its text.
+    """
+    if rust is None:
+        return None
+    decoder = rust.decoder
+    if decoder is None:
+        return lambda _rust, _token_id, piece: list(piece.encode("utf-8"))
+    try:
+        description = json.loads(decoder.__getstate__())
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not isinstance(description, dict):
+        return None
+    if description.get("type") == "ByteLevel":
+        return _byte_level_token_bytes
+    steps = (
+        description.get("decoders")
+        if description.get("type") == "Sequence"
+        else [description]
+    )
+    if not isinstance(steps, list):
+        return None
+    space: str | None = None
+    byte_fallback = False
+    fused = False
+    for step in steps:
+        kind = step.get("type") if isinstance(step, dict) else None
+        if kind in {"Replace", "Metaspace"} and not (byte_fallback or fused):
+            if kind == "Replace":
+                pattern = step.get("pattern")
+                old = pattern.get("String") if isinstance(pattern, dict) else None
+                if step.get("content") != " ":
+                    return None
+            else:
+                old = step.get("replacement")
+            if not isinstance(old, str) or len(old) != 1 or space not in (None, old):
+                return None
+            space = old
+        elif kind == "ByteFallback" and not fused:
+            byte_fallback = True
+        elif kind == "Fuse":
+            fused = True
+        elif kind == "Strip" and fused:
+            continue
+        else:
+            return None
+
+    def piece_bytes(_rust: Any, _token_id: int, piece: str) -> list[int]:
+        if byte_fallback:
+            byte_piece = _BYTE_FALLBACK_PIECE_RE.fullmatch(piece)
+            if byte_piece is not None:
+                return [int(byte_piece.group(1), 16)]
+        if space is not None:
+            piece = piece.replace(space, " ")
+        return list(piece.encode("utf-8"))
+
+    return piece_bytes
+
+
+def _byte_level_token_bytes(rust: Any, token_id: int, piece: str) -> list[int] | None:
+    if all(char in _GPT2_BYTE_DECODER for char in piece):
+        data = bytes(_GPT2_BYTE_DECODER[char] for char in piece)
+    else:
+        data = piece.encode("utf-8")
+    # The decoder's own text for this token must agree (U+FFFD for a part
+    # of a character on both sides); if it does not, the bytes are unknown.
+    decoded = rust.decode([token_id], skip_special_tokens=False)
+    if data.decode("utf-8", errors="replace") != decoded:
+        return None
+    return list(data)
+
+
 async def _prompt_scoring_response(
     state: "ServerState",
     *,
@@ -21385,7 +30416,7 @@ async def _prompt_scoring_response(
     zero decode-hot-path involvement.
     """
 
-    max_top_k = _env_int("MTPLX_PROMPT_LOGPROBS_MAX", 128) or 128
+    max_top_k = _logprobs_top_k_limit()
     if top_k > max_top_k:
         raise HTTPException(
             status_code=400,
@@ -21410,10 +30441,11 @@ async def _prompt_scoring_response(
         state.begin_foreground()
         state.lock.acquire()
         try:
-            return score_prompt_logprobs(
-                state.runtime,
+            return score_prompt_with_memory_policy(
+                state,
                 list(prompt_ids),
                 top_k=int(top_k),
+                request_observability=request_observability,
             )
         finally:
             state.lock.release()
@@ -21507,6 +30539,7 @@ async def _prompt_scoring_response(
         },
         "mtplx_stats": {
             "mode": "prompt_scoring",
+            "prefill_chunk_tokens": scored.get("prefill_chunk_tokens"),
             "prompt_tokens": len(prompt_ids),
             "scored_positions": len(scored["positions"]),
             "top_k": int(top_k),
@@ -21534,6 +30567,14 @@ def _run_generation_dispatched(
     if response_id:
         request_observability_for_lane.setdefault("request_id", response_id)
     kwargs["request_observability"] = request_observability_for_lane
+    _ttft_clock = request_spans.clock_from_observability(request_observability_for_lane)
+    if _ttft_clock is not None:
+        if _ttft_clock.has_mark("dispatch"):
+            # A second generation for the same request: a repair or retry
+            # path threw the previous attempt away (its batch key names it).
+            _ttft_clock.discard_attempt(batch_key)
+        else:
+            _ttft_clock.mark("dispatch")
     if request_capture.capture_dir() and not bool(
         request_observability_for_lane.get("warmup")
     ):
@@ -21593,6 +30634,15 @@ def _run_generation_dispatched(
         request_observability_for_lane["scheduler_lane"] = "solo_constrained"
         request_observability_for_lane["ar_batch_bypass_reason"] = (
             "constrained_decoding"
+        )
+    elif kwargs.get("first_token_logprobs_top_k") is not None:
+        # The batched AR pump's per-job samplers do not report the raw
+        # distribution; logprobs requests ride the serial lanes.
+        use_ar_batch = False
+        mtp_disabled_reason = None
+        request_observability_for_lane["scheduler_lane"] = "solo_logprobs"
+        request_observability_for_lane["ar_batch_bypass_reason"] = (
+            "first_token_logprobs"
         )
     elif history_bypass_reason is not None:
         use_ar_batch = False
@@ -21960,6 +31010,7 @@ def _run_generation(
     vision_splice: Any | None = None,
     constraint_spec: Any | None = None,
     prefill_chunk_tokens: int | None = None,
+    first_token_logprobs_top_k: int | None = None,
 ) -> dict[str, Any]:
     response_max, sampler, generation_limits = _generation_params(
         state,
@@ -22016,12 +31067,35 @@ def _run_generation(
         and requested_depth > 0
     ):
         effective_depth = max(1, min(int(resolved_mtp_depth), int(requested_depth)))
-    started = time.perf_counter()
+    if effective_mode != "ar" and effective_depth > 0:
+        # An adaptive policy the engine resolved to static (a family with a
+        # compiled verifier at one depth only) drafts that depth, never a
+        # deeper one whose verify would run eager on every round.
+        _depth_policy = _engine_depth_policy(state.args)
+        if _depth_policy["demoted"] and _depth_policy.get("depth"):
+            effective_depth = min(effective_depth, int(_depth_policy["depth"]))
+    # Include admission and pending-history waits in user-facing TTFT/wall
+    # time. Decode still starts at the first produced token; throughput is
+    # unaffected. Previously a 39s postcommit wait vanished from the receipt.
+    started = float((request_observability or {}).get("request_received_monotonic_s") or time.perf_counter())
     token_times: list[float] = []
     lock_wait_time_s = 0.0
+    ttft_clock = request_spans.clock_from_observability(request_observability)
+    if ttft_clock is not None:
+        ttft_clock.mark("scheduler_queue")
+        _owner = getattr(state, "model_scheduler", None)
+        _receipt = (
+            _owner.active_item_receipt()
+            if _owner is not None and hasattr(_owner, "active_item_receipt")
+            else None
+        )
+        if _receipt:
+            ttft_clock.detail("scheduler", _json_safe(_receipt))
 
     def record_tokens(new_tokens: list[int]) -> None:
         now = time.perf_counter()
+        if ttft_clock is not None and not token_times:
+            ttft_clock.mark("engine_first_token", now)
         token_times.extend([now for _token in new_tokens])
         if token_callback is not None:
             token_callback(new_tokens)
@@ -22032,7 +31106,18 @@ def _run_generation(
         if streaming_response is None
         else bool(streaming_response)
     )
-    max_attempts = 1 if response_is_streaming else 1 + blank_retry_budget
+    # A blank retry only helps when a fresh seed can change the output. A
+    # greedy decode ignores the seed, so each retry replays the identical
+    # generation (a blank 1-token completion cost four full prefills).
+    # A logprobs request asks for the distribution, not for visible text: a
+    # whitespace or stop first token is a valid answer, never a blank to retry.
+    retry_can_change_output = float(sampler.temperature) > 0.0
+    retries_allowed = (
+        retry_can_change_output
+        and not response_is_streaming
+        and first_token_logprobs_top_k is None
+    )
+    max_attempts = 1 + blank_retry_budget if retries_allowed else 1
     last: dict[str, Any] | None = None
     trace_preview = (
         str((request_observability or {}).get("request_last_user_preview") or "")
@@ -22053,6 +31138,10 @@ def _run_generation(
         **(request_observability or {}),
     }
     for attempt in range(max_attempts):
+        # Usage and TTFT describe the returned attempt, not discarded ones.
+        token_times.clear()
+        if attempt and ttft_clock is not None:
+            ttft_clock.discard_attempt("blank_retry")
         generation_seed, seed_is_explicit = _resolve_seed(state, seed)
         lock_started = time.perf_counter()
         smart_fan_lease: str | None = None
@@ -22085,32 +31174,201 @@ def _run_generation(
             state.begin_foreground()
             state.lock.acquire()
         lock_wait_time_s += time.perf_counter() - lock_started
+        if ttft_clock is not None:
+            ttft_clock.mark("lock_wait")
         try:
             if cancel_event is not None and cancel_event.is_set():
                 raise _StreamCancelled("request cancelled before generation")
+            if request_observability is not None:
+                # Was the GPU working set resident when this prefill started?
+                # A cold `warm=false` is the ~9 ms/GiB residency rebuild
+                # inside prompt_eval_time_s; read it before blaming prefill.
+                _keepalive_scheduler = getattr(state, "model_scheduler", None)
+                if _keepalive_scheduler is not None and hasattr(
+                    _keepalive_scheduler, "keepalive_state"
+                ):
+                    _keepalive = _keepalive_scheduler.keepalive_state()
+                    request_observability["gpu_keepalive"] = {
+                        key: _keepalive.get(key)
+                        for key in ("armed", "attentive", "warm", "beats", "last_beat_age_s")
+                    }
+            # Callers may tighten the prefill chunk for this generation
+            # (warming runs use a small chunk so their foreground-yield
+            # abort — checked once per chunk — fires fast); the serve-wide
+            # setting stays the default for real requests. Resolved before
+            # the admission guard, which prices the rows each forward runs.
+            if prefill_chunk_tokens is None:
+                prefill_chunk_tokens = getattr(state.args, "prefill_chunk_tokens", None)
+            wide_prefill_rungs: list[int] = []
+            if prefill_chunk_tokens is None:
+                # The family's own wider chunk (Flash-Next on tensor-unit
+                # GPUs): its widths are candidates the admission prices below
+                # with the rest of the request, after anything it reclaims.
+                # An explicit flag or a caller's tighter chunk never reaches
+                # this line.
+                from mtplx.generation import qwen4_wide_prefill_rungs
+
+                wide_prefill_rungs = qwen4_wide_prefill_rungs(
+                    state.runtime, prompt_tokens=len(prompt_ids)
+                )
+            admission_pricing: dict[str, Any] = {}
+            answer_room: dict[str, Any] | None = None
+            admission_restore_identity = {
+                "model_path": (
+                    str(getattr(state.runtime, "model_path", "") or "") or None
+                ),
+                "mtp_enabled": getattr(state.runtime, "mtp_enabled", None),
+                "template_hash": session_template_hash,
+                "mtp_history_policy": (
+                    "cycle" if effective_mode == "ar" else _bank_history_policy(state)
+                ),
+                "draft_head_identity": session_draft_head_identity,
+                "policy_fingerprint": session_policy_fingerprint,
+            }
+            admission_shed = _prefill_admission_shed(
+                state,
+                prompt_ids=prompt_ids,
+                session_bank=session_bank,
+                session_id=session_id,
+                vision_splice=vision_splice,
+                max_new_tokens=response_max,
+                mtp_depth=effective_depth,
+                prefill_chunk_tokens=prefill_chunk_tokens,
+                restore_mode=_session_bank_restore_mode(session_restore_mode),
+                commit_prompt_prefix=bool(
+                    commit_prompt_prefix_to_bank and effective_mode != "ar"
+                ),
+                restore_identity=admission_restore_identity,
+                pricing=admission_pricing,
+                wide_prefill_rungs=wide_prefill_rungs,
+            )
+            if admission_shed is not None and request_observability is not None:
+                request_observability["prefill_admission_shed"] = admission_shed
+            if admission_shed is not None and admission_shed.get("refused"):
+                raise _prefill_admission_refusal(state, admission_shed)
+            if wide_prefill_rungs:
+                # The width the admission settled on after reclamation (or,
+                # when it priced nothing, the live-memory gate's answer).
+                _wide_chunk_receipt: dict[str, Any] = {}
+                prefill_chunk_tokens = settle_wide_prefill_chunk(
+                    state.runtime,
+                    prompt_tokens=len(prompt_ids),
+                    rungs=wide_prefill_rungs,
+                    pricing=admission_pricing,
+                    receipt=_wide_chunk_receipt,
+                )
+                if _wide_chunk_receipt and request_observability is not None:
+                    request_observability["prefill_wide_chunk"] = _wide_chunk_receipt
+            elif admission_shed is not None and admission_shed.get(
+                "prefill_chunk_tokens"
+            ) != admission_shed.get("prefill_chunk_requested"):
+                # The admission narrowed the chunk to fit this request (a
+                # smaller forward instead of evicting state or refusing).
+                prefill_chunk_tokens = int(admission_shed["prefill_chunk_tokens"])
+            # The admission may have dropped this request's banked copy of
+            # its prompt (the copy decode's first write makes is what crossed
+            # the line): no store-on-prefill snapshot, no prompt-prefix
+            # commit. The generation-final commit still banks the turn. The
+            # decision travels to generation as this request's own argument:
+            # it used to ride MTPLX_SESSION_STORE_ON_PREFILL=0 in the process
+            # environment for the length of the generation, where every
+            # other reader of that switch (a postcommit, the next admission's
+            # pricing) saw it too.
+            prompt_publish_skipped = bool(
+                admission_shed is not None
+                and admission_shed.get("prompt_publish_skipped")
+            )
+            store_prefix_snapshot = False if prompt_publish_skipped else None
+            # The whole answer, priced before the prefill: the one refusal
+            # comes here, never mid-stream; when only a shorter answer fits,
+            # the request runs with that limit and says so if it reaches it.
+            answer_room = _answer_room(
+                state,
+                prompt_ids=prompt_ids,
+                max_new_tokens=response_max,
+                mtp_depth=effective_depth,
+                session_bank=session_bank,
+                session_id=session_id,
+                growth=admission_pricing.get("growth"),
+            )
+            if answer_room is not None:
+                if request_observability is not None:
+                    request_observability["answer_room"] = answer_room
+                if answer_room.get("refused"):
+                    raise _answer_room_refusal(answer_room)
+                response_max = min(int(response_max), int(answer_room["answer_token_cap"]))
             dynamic_kv_reservation = _dynamic_paged_kv_reservation(
                 prompt_tokens=len(prompt_ids),
                 max_new_tokens=response_max,
                 mtp_depth=effective_depth,
             )
-            # Callers may tighten the prefill chunk for this generation
-            # (warming runs use a small chunk so their foreground-yield
-            # abort — checked once per chunk — fires fast); the serve-wide
-            # setting stays the default for real requests.
-            if prefill_chunk_tokens is None:
-                prefill_chunk_tokens = getattr(state.args, "prefill_chunk_tokens", None)
+            request_env = dict(dynamic_kv_reservation["env"])
+            def _own_session_shed(reason: str) -> dict[str, Any] | None:
+                return _release_own_unusable_entries(
+                    session_bank=session_bank,
+                    session_id=session_id,
+                    prompt_ids=prompt_ids,
+                    vision_splice=vision_splice,
+                    restore_identity=admission_restore_identity,
+                    reason=reason,
+                )
+
+            prefill_system_guard = make_prefill_system_guard(
+                state, prompt_tokens=len(prompt_ids), chunk_tokens=prefill_chunk_tokens,
+                priced=admission_pricing.get("growth"),
+                own_session_shed=_own_session_shed,
+            )
+
+            def _prefill_abort_check() -> bool:
+                if cancel_event is not None and cancel_event.is_set():
+                    return True
+                if _pressure_abort_requested(state):
+                    return True
+                return prefill_system_guard()
+
+            # The generation's prefill progress also tells the per-chunk
+            # check when the forwards are done.
+            _outer_prefill_callback = prefill_callback
+
+            def _guarded_prefill_callback(payload: dict[str, Any]) -> None:
+                prefill_system_guard.note_prefill_progress(payload)
+                if _outer_prefill_callback is not None:
+                    _outer_prefill_callback(payload)
             # Install the per-request live decode sink (flight recorder) so
             # _DecodeTrace publishes by-depth acceptance at 1 Hz mid-request.
             # Owner-thread module slot; cleared in the lock-release finally.
             from mtplx.generation import set_live_decode_sink
+            from mtplx.route_tape import set_route_tape_sink
 
             set_live_decode_sink(
                 _flight(state).live_depth_sink(
                     str((request_observability or {}).get("request_id") or "")
                 )
             )
+            # Route Tape: recorder-level sink; the server stamps the request id
+            # onto every record so generation stays rid-agnostic.
+            _rt_rid = str((request_observability or {}).get("request_id") or "")
+
+            def _emit_route_tape(rec: dict[str, Any]) -> None:
+                # Generation trace labels may contain a prompt preview. The
+                # canonical server request id is the sole telemetry identity.
+                rec["rid"] = _rt_rid
+                if rec.get("name") == "header":
+                    attrs = rec.setdefault("attrs", {})
+                    attrs["model_id"] = str(
+                        getattr(state.args, "model_id", None)
+                        or getattr(state.args, "model", None)
+                        or "unknown"
+                    )
+                    attrs["profile"] = getattr(state.args, "profile", None)
+                    attrs["generation_mode"] = effective_mode
+                _flight(state).emit_route(rec)
+
+            set_route_tape_sink(_emit_route_tape)
+            if ttft_clock is not None:
+                ttft_clock.mark("admission")
             with (
-                _temporary_env(dynamic_kv_reservation["env"]),
+                _temporary_env(request_env),
                 prefill_chunk_size_override(prefill_chunk_tokens),
             ):
                 constraint = (
@@ -22127,10 +31385,11 @@ def _run_generation(
                         max_tokens=response_max,
                         sampler=sampler,
                         seed=generation_seed,
+                        first_token_logprobs_top_k=first_token_logprobs_top_k,
                         token_callback=record_tokens,
                         trace_label=trace_label,
                         trace_metadata=trace_metadata,
-                        prefill_callback=prefill_callback,
+                        prefill_callback=_guarded_prefill_callback,
                         # The repetition trimmer retracts already-committed
                         # tokens, which would desync the grammar matcher;
                         # constrained output is schema-shaped, not freeform.
@@ -22154,16 +31413,8 @@ def _run_generation(
                         session_draft_head_identity=session_draft_head_identity,
                         session_policy_fingerprint=session_policy_fingerprint,
                         capture_final_state=session_bank is not None,
-                        abort_check=(
-                            (
-                                lambda: bool(
-                                    cancel_event.is_set()
-                                    or _pressure_abort_requested(state)
-                                )
-                            )
-                            if cancel_event is not None
-                            else (lambda: _pressure_abort_requested(state))
-                        ),
+                        abort_check=_prefill_abort_check,
+                        store_prefix_snapshot=store_prefix_snapshot,
                     )
                 else:
                     adaptive_policy = _make_adaptive_policy(
@@ -22178,16 +31429,8 @@ def _run_generation(
                         prompt_ids,
                         constraint=constraint,
                         vision_splice=vision_splice,
-                        abort_check=(
-                            (
-                                lambda: bool(
-                                    cancel_event.is_set()
-                                    or _pressure_abort_requested(state)
-                                )
-                            )
-                            if cancel_event is not None
-                            else (lambda: _pressure_abort_requested(state))
-                        ),
+                        first_token_logprobs_top_k=first_token_logprobs_top_k,
+                        abort_check=_prefill_abort_check,
                         max_tokens=response_max,
                         sampler=sampler,
                         draft_sampler=effective_draft_sampler,
@@ -22195,7 +31438,7 @@ def _run_generation(
                         seed=generation_seed,
                         mtp_hidden_variant="post_norm",
                         mtp_cache_policy="persistent",
-                        mtp_history_policy="committed",
+                        mtp_history_policy=_bank_history_policy(state),
                         verify_strategy=state.args.verify_strategy,
                         verify_core=state.args.verify_core,
                         draft_core=str(
@@ -22215,6 +31458,7 @@ def _run_generation(
                             commit_prompt_prefix_to_bank
                             and session_bank is not None
                             and session_id is not None
+                            and not prompt_publish_skipped
                         ),
                         # Prompt-prefix commits happen before decode mutates
                         # the same KV/MTP cache objects. They must snapshot or
@@ -22222,7 +31466,7 @@ def _run_generation(
                         commit_prompt_state_keep_live_ref=False,
                         trace_label=trace_label,
                         trace_metadata=trace_metadata,
-                        prefill_callback=prefill_callback,
+                        prefill_callback=_guarded_prefill_callback,
                         adaptive_policy=adaptive_policy,
                         repetition_stop=uncapped_repetition_stop,
                         loop_guard=_loop_guard_enabled(),
@@ -22257,29 +31501,51 @@ def _run_generation(
                         online_hidden_corrector_key=str(
                             state.args.online_hidden_corrector_key
                         ),
+                        store_prefix_snapshot=store_prefix_snapshot,
                     )
-        except PostcommitAbort:
-            # abort_check tripped inside the prefill. Two arms share it: a
+        except PostcommitAbort as _prefill_abort:
+            # abort_check tripped inside the prefill. Three arms share it: a
             # client disconnect reuses the exact cancellation path decode
-            # disconnects take, while the guard loop's sustained-critical
-            # pressure abort (#393) is an engine-health refusal the client
-            # must SEE — that one maps to the honest 507 (which also sheds
-            # caches) instead of a silent cancel.
-            if _pressure_abort_requested(state) and not (
-                cancel_event is not None and cancel_event.is_set()
-            ):
+            # disconnects take, while the per-chunk supply check and the
+            # guard loop's sustained-critical pressure abort (#393) are
+            # engine-health refusals the client must SEE — those map to the
+            # honest 507 (which also sheds caches) instead of a silent cancel.
+            # The abort's traceback owns the prefill's frames and their
+            # caches; carried as the context of the 507 through the response
+            # queue it kept 4.95 GB active after a refusal (2026-10-01).
+            _prefill_abort.__traceback__ = None
+            client_cancelled = cancel_event is not None and cancel_event.is_set()
+            if prefill_system_guard.tripped is not None and not client_cancelled:
+                if request_observability is not None:
+                    request_observability["prefill_system_abort"] = dict(
+                        prefill_system_guard.tripped
+                    )
+                raise _prefill_system_abort_exception(
+                    state, prefill_system_guard.tripped
+                )
+            if _pressure_abort_requested(state) and not client_cancelled:
+                desktop_short = (
+                    getattr(state.dashboard, "last_memory_pressure_source", None)
+                    == "system_available"
+                )
                 raise _allocation_failure_http_exception(
                     state,
                     RuntimeError(
                         "sustained critical memory pressure during prefill; "
                         "aborted before the allocator wall"
+                        if not desktop_short
+                        else "the Mac ran out of free memory during prefill "
+                        "(other apps hold the rest); aborted before the "
+                        "desktop started to swap"
                     ),
                 )
             raise _StreamCancelled("client disconnected during prefill")
         finally:
             from mtplx.generation import set_live_decode_sink
+            from mtplx.route_tape import set_route_tape_sink
 
             set_live_decode_sink(None)
+            set_route_tape_sink(None)
             state.lock.release()
             if not background_request:
                 state.end_foreground()
@@ -22295,6 +31561,14 @@ def _run_generation(
             completion_tokens=completion_tokens,
             elapsed_s=elapsed_s,
         )
+        if prefill_system_guard.shed is not None and request_observability is not None:
+            # The per-chunk check gave memory back and the request went on.
+            request_observability["prefill_shed_before_abort"] = dict(
+                prefill_system_guard.shed
+            )
+        _prefill_trajectory = prefill_system_guard.trajectory()
+        if _prefill_trajectory is not None and request_observability is not None:
+            request_observability["prefill_system_memory"] = _prefill_trajectory
         if effective_mode == "mtp":
             stats["requested_speculative_depth"] = int(requested_depth)
         if session_bank is not None:
@@ -22321,34 +31595,33 @@ def _run_generation(
             and session_bank is not None
             and session_id is not None
             and final_state is not None
-            and final_state.safe_to_commit
+            and _generation_final_bank_commit_safe(state, final_state)
             and final_commit_prompt_ids is not None
         ):
             final_token_ids = list(final_commit_prompt_ids) + list(out.tokens)
-            mtp_snapshot = (
-                snapshot_cache(final_state.final_committed_mtp_cache)
-                if final_state.final_committed_mtp_cache is not None
-                else None
+            bank_values = _generation_final_bank_values(
+                state,
+                final_state,
+                prompt_ids=final_commit_prompt_ids,
+                final_token_ids=final_token_ids,
+            )
+            bank_token_ids = bank_values.pop("token_ids")
+            bank_metadata = _generation_final_bank_metadata(
+                state,
+                final_state,
+                token_count=len(bank_token_ids),
             )
             session_bank.put(
                 runtime=state.runtime,
-                token_ids=final_token_ids,
-                cache=final_state.final_trunk_cache,
-                logits=final_state.final_logits,
-                hidden=final_state.final_hidden,
-                hidden_variant="post_norm",
+                token_ids=bank_token_ids,
                 keep_live_ref=bool(session_keep_live_ref),
                 session_id=session_id,
                 template_hash=session_template_hash,
-                mtp_history_policy="committed",
                 draft_head_identity=session_draft_head_identity,
                 policy_fingerprint=session_policy_fingerprint,
-                mtp_history_snapshot=mtp_snapshot,
-                snapshot_epoch=len(final_token_ids),
-                mtp_snapshot_epoch=len(final_token_ids)
-                if mtp_snapshot is not None
-                else None,
-                extra_state=getattr(final_state, "extra_state", None),
+                snapshot_epoch=len(bank_token_ids),
+                **bank_values,
+                **bank_metadata,
             )
             stats["sessionbank_snapshot_bytes"] = int(
                 getattr(session_bank, "last_put_nbytes", 0) or 0
@@ -22456,6 +31729,9 @@ def _run_generation(
                 "verify_eval_unattributed_time_s",
             ):
                 envelope[key] = 0 if key.endswith(("rows", "windows", "calls")) else 0.0
+            envelope["accepted_drafts"] = 0
+            envelope["rejected_drafts"] = 0
+            envelope["drafted_tokens"] = 0
             envelope["accepted_by_depth"] = []
             envelope["draft_time_s"] = 0.0
         if request_observability:
@@ -22479,6 +31755,7 @@ def _run_generation(
             # response (F8 — absent, not null-with-value).
             for key in [k for k in envelope if k.startswith("draft_sampler")]:
                 del envelope[key]
+        request_spans.publish(ttft_clock, envelope, stats=stats)
         cleanup = _auto_clear_mlx_cache_after_completed_request(
             state,
             session_id=session_id,
@@ -22552,6 +31829,38 @@ def _run_generation(
             # max_tokens truncation into "stop".
             else (getattr(out, "finish_reason", None) or "stop")
         )
+        memory_stop = stats.get("memory_stop")
+        if (
+            memory_stop is None
+            and answer_room is not None
+            and stats.get("finish_reason") == "length"
+            and completion_tokens >= int(answer_room.get("answer_token_cap") or 0)
+        ):
+            # The answer reached the limit the memory set before its prefill.
+            memory_stop = {
+                "reason": "answer_capped_for_memory",
+                "requested_tokens": int(answer_room.get("requested_answer_tokens") or 0),
+                "cap_tokens": int(answer_room.get("answer_token_cap") or 0),
+                "completion_tokens": int(completion_tokens),
+            }
+            stats["memory_stop"] = memory_stop
+        if isinstance(memory_stop, dict):
+            # The answer ended between rounds, whole, because the fast path's
+            # bank could not grow (generation, FixedM4GrowthRefused): the
+            # app's guard feed and the log say so.
+            _record_guard_event(
+                state,
+                {
+                    "action": "answer_memory_stop",
+                    "request_id": str((request_observability or {}).get("request_id") or ""),
+                    **memory_stop,
+                },
+            )
+            logging.getLogger("mtplx.server").warning(
+                "answer ended by memory after %s tokens: %s",
+                memory_stop.get("completion_tokens"),
+                memory_stop,
+            )
         _record_request_metrics(state, dict(envelope))
         if not bool(envelope.get("warmup")):
             # Same contract as the batch lanes: warm rungs never stamp the
@@ -22570,6 +31879,7 @@ def _run_generation(
             "end_to_end_tok_s": server_tok_s,
             "_final_state": final_state,
             "finish_reason": stats["finish_reason"],
+            "first_token_logprobs": getattr(out, "first_token_logprobs", None),
         }
         if seed_is_explicit or out.text.strip():
             break
@@ -22583,6 +31893,9 @@ def _run_generation(
                     "event": "mtplx_openai_generation",
                     "prompt_tokens": last["prompt_tokens"],
                     "completion_tokens": last["completion_tokens"],
+                    "max_tokens": last["stats"].get("request_max_tokens"),
+                    "effective_max_tokens": last["stats"].get("effective_max_tokens"),
+                    "finish_reason": last.get("finish_reason"),
                     "elapsed_s": round(float(last["elapsed_s"]), 6),
                     "tok_s": round(float(last["tok_s"]), 6),
                     "end_to_end_tok_s": round(float(last["end_to_end_tok_s"]), 6),
@@ -23161,6 +32474,12 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
 
 def _decode_timing(stats: dict[str, Any]) -> tuple[float, float]:
     generated_tokens = int(stats.get("generated_tokens") or 0)
+    # Native generators already separate restore, prompt-state construction
+    # and verifier setup. Recomputing from prefill compute alone charged that
+    # setup to decode a second time (11 s in the Hermes incident replay).
+    measured_decode_s = stats.get("decode_elapsed_s")
+    if measured_decode_s is not None and float(measured_decode_s) > 0.0:
+        return generated_tokens / float(measured_decode_s), float(measured_decode_s)
     elapsed_s = float(stats.get("elapsed_s") or 0.0)
     if "prompt_eval_time_s" in stats:
         prompt_eval_time_s = float(stats.get("prompt_eval_time_s") or 0.0)
@@ -23581,6 +32900,15 @@ class _ThinkingContentStreamSplitter:
         "</function>",
         "</tool_call>",
     )
+    # Inside a thinking block only these can begin a tool call. The closers
+    # and "<parameter=" appear in the middle of a call, never at its start,
+    # so a model that merely quotes one of them (a pasted traceback, a note
+    # about the protocol) must not leave the thinking state (2.11.3 leak:
+    # the rest of the think block streamed as visible chat text).
+    _THINKING_EXIT_OPENERS = ("<tool_call", "<function=")
+    # Lookahead bounds for deciding whether an opener is a real call.
+    _CALL_LOOKAHEAD_WHITESPACE_MAX = 64
+    _CALL_FUNCTION_NAME_MAX = 128
 
     def __init__(
         self,
@@ -23590,6 +32918,7 @@ class _ThinkingContentStreamSplitter:
         start_inside_thinking: bool = True,
         suppress_orphan_tool_markup: bool = False,
         trim_visible_content_edges: bool = False,
+        tool_names: Iterable[str] | None = None,
     ) -> None:
         # Live-SSE lanes only (stream/non-stream text parity): the
         # non-stream cleaner ends with a global strip(), so streamed
@@ -23616,10 +32945,27 @@ class _ThinkingContentStreamSplitter:
         # eat the rest of the turn (2.7.1 known issue).
         self._orphan_span_buffer = ""
         self._orphan_span_search_from = 0
+        # The closer the open span waits for. A `<tool_call>` span wraps a
+        # `<function=...>...</function>` body, so closing on the first closer
+        # of either kind ended the span at `</function>` and streamed the
+        # block's own `</tool_call>` to the user as visible text.
+        self._orphan_span_closer: str | None = None
         # Code-fence exemption state: content inside ``` fences streams
         # through unfiltered, mirroring _strip_orphan_tool_markup.
         self._orphan_fence_open = False
         self._inside_thinking = thinking_enabled and start_inside_thinking
+        # Tool names the request declared, as the stream lane knows them.
+        # None means the caller did not say (older construction sites and
+        # tests): a bare "<function=NAME>" is then judged by its shape alone.
+        self._tool_names: tuple[str, ...] | None = (
+            None if tool_names is None else tuple(tool_names)
+        )
+        # Where the current thinking block's text stands, so a tool-call
+        # opener is only honored where a call can really begin: at the start
+        # of a line, outside a code fence.
+        self._think_line_has_text = False
+        self._think_line_prefix = ""
+        self._think_fence_open = False
         self._inside_tool_call = False
         self._tool_call_tail = ""
         self._pending = ""
@@ -23800,14 +33146,23 @@ class _ThinkingContentStreamSplitter:
         """
         self._orphan_span_buffer += s
         lower = self._orphan_span_buffer.lower()
+        # Only the closer that matches the opener ends the span: a
+        # `<tool_call>` span runs through `</tool_call>` even though the
+        # `</function>` of its body arrives first (the non-stream
+        # _ORPHAN_TOOL_MARKUP_RE contract).
+        closers = (
+            (self._orphan_span_closer,)
+            if self._orphan_span_closer
+            else self._ORPHAN_CLOSERS
+        )
         close_at = -1
         close_len = 0
-        for closer in self._ORPHAN_CLOSERS:
+        for closer in closers:
             at = lower.find(closer, self._orphan_span_search_from)
             if at >= 0 and (close_at < 0 or at < close_at):
                 close_at, close_len = at, len(closer)
         if close_at < 0:
-            max_closer = max(len(closer) for closer in self._ORPHAN_CLOSERS)
+            max_closer = max(len(closer) for closer in closers)
             self._orphan_span_search_from = max(
                 0, len(self._orphan_span_buffer) - (max_closer - 1)
             )
@@ -23818,6 +33173,7 @@ class _ThinkingContentStreamSplitter:
         self._orphan_span_buffer = ""
         self._orphan_span_search_from = 0
         self._orphan_in_span = False
+        self._orphan_span_closer = None
         return remainder
 
     def _filter_orphan_tool_markup(self, text: str) -> str:
@@ -23852,10 +33208,12 @@ class _ThinkingContentStreamSplitter:
             fence_at = s.find(self._ORPHAN_FENCE)
             lower = s.lower()
             open_at = -1
-            for opener in self._ORPHAN_OPENERS:
+            open_closer: str | None = None
+            for opener, closer in zip(self._ORPHAN_OPENERS, self._ORPHAN_CLOSERS):
                 at = lower.find(opener)
                 if at >= 0 and (open_at < 0 or at < open_at):
                     open_at = at
+                    open_closer = closer
             if fence_at >= 0 and (open_at < 0 or fence_at < open_at):
                 out.append(s[: fence_at + len(self._ORPHAN_FENCE)])
                 self._orphan_fence_open = True
@@ -23866,6 +33224,7 @@ class _ThinkingContentStreamSplitter:
                 self._orphan_in_span = True
                 self._orphan_span_buffer = ""
                 self._orphan_span_search_from = 0
+                self._orphan_span_closer = open_closer
                 s = s[open_at:]
                 continue
             hold = self._marker_tail_hold(
@@ -23890,6 +33249,7 @@ class _ThinkingContentStreamSplitter:
             self._orphan_span_buffer = ""
             self._orphan_span_search_from = 0
             self._orphan_in_span = False
+            self._orphan_span_closer = None
             salvaged = _sanitize_orphan_span_interior(buffered)
             self.suppressed_tool_markup_chars += len(buffered) - len(salvaged)
             return salvaged
@@ -23924,6 +33284,107 @@ class _ThinkingContentStreamSplitter:
                     -2048:
                 ]
             chunks.append((field, cleaned))
+
+    def _reset_thinking_line_state(self) -> None:
+        self._think_line_has_text = False
+        self._think_line_prefix = ""
+        self._think_fence_open = False
+
+    def _note_thinking_text(self, text: str) -> None:
+        """Track line starts and code fences across the thinking block."""
+        for char in text:
+            if char == "\n":
+                if self._think_line_prefix.startswith(("```", "~~~")):
+                    self._think_fence_open = not self._think_fence_open
+                self._think_line_has_text = False
+                self._think_line_prefix = ""
+                continue
+            if char in " \t\r" and not self._think_line_has_text:
+                continue
+            self._think_line_has_text = True
+            if len(self._think_line_prefix) < 3:
+                self._think_line_prefix += char
+
+    def _emit_thinking_text(self, chunks: list[tuple[str, str]], text: str) -> None:
+        self._note_thinking_text(text)
+        self._append_chunk(chunks, "reasoning_content", text)
+
+    @classmethod
+    def _thinking_exit_opener_index(cls, text: str) -> int:
+        text_lower = text.lower()
+        indexes = [
+            index
+            for marker in cls._THINKING_EXIT_OPENERS
+            if (index := text_lower.find(marker)) >= 0
+        ]
+        return min(indexes) if indexes else -1
+
+    @classmethod
+    def _thinking_exit_opener_has_partial_prefix(cls, text: str) -> bool:
+        text_lower = text.lower()
+        return any(
+            marker.startswith(text_lower) for marker in cls._THINKING_EXIT_OPENERS
+        )
+
+    def _thinking_exit_verdict(self, *, final: bool) -> str:
+        """Judge the tool-call opener at the head of ``_pending``.
+
+        Returns "call" (a real tool call begins here: leave thinking), "text"
+        (the model is writing about the markup: it stays reasoning) or "hold"
+        (not decidable until more text arrives).
+
+        A call can begin only where the chat template puts one: the request
+        declared tools, the opener starts a line, the reasoning is not inside
+        a code fence, and the opener is shaped like a call. "<tool_call>" must
+        be followed by a JSON object or a "<function=" element; a bare
+        "<function=NAME>" must name a declared tool when the names are known.
+        """
+        if self._suppress_orphan_tool_markup:
+            # No tools declared: nothing the model writes can be a call.
+            return "text"
+        if self._think_line_has_text or self._think_fence_open:
+            return "text"
+        pending = self._pending
+        lower = pending.lower()
+        undecided = "text" if final else "hold"
+        if lower.startswith("<function="):
+            rest = pending[len("<function=") :]
+            match = re.match(r"([^\s<>]+)\s*>", rest)
+            if match is None:
+                name_so_far = re.match(r"[^\s<>]*\s*", rest)
+                complete_prefix = name_so_far is not None and name_so_far.end() == len(
+                    rest
+                )
+                if complete_prefix and len(rest) <= self._CALL_FUNCTION_NAME_MAX:
+                    return undecided
+                return "text"
+            name = match.group(1).strip("\"'")
+            if len(name) > self._CALL_FUNCTION_NAME_MAX:
+                return "text"
+            if self._tool_names is None:
+                return "call"
+            if _canonical_tool_name_among(name, self._tool_names) is not None:
+                return "call"
+            return "text"
+        rest = pending[len("<tool_call") :]
+        if not rest:
+            return undecided
+        if rest[0] != ">":
+            return "text"
+        after = rest[1:]
+        body = after.lstrip(" \t\r\n")
+        if len(after) - len(body) > self._CALL_LOOKAHEAD_WHITESPACE_MAX:
+            return "text"
+        if not body:
+            return undecided
+        if body[0] == "{":
+            return "call"
+        body_lower = body.lower()
+        if body_lower.startswith("<function="):
+            return "call"
+        if "<function=".startswith(body_lower):
+            return undecided
+        return "text"
 
     @classmethod
     def _tool_control_marker_index(cls, text: str) -> int:
@@ -24177,30 +33638,47 @@ class _ThinkingContentStreamSplitter:
                 pending_lower = self._pending.lower()
                 close_match = QWEN_STYLE_REASONING_CLOSE_RE.search(self._pending)
                 close_index = -1 if close_match is None else close_match.start()
-                tool_control_index = self._tool_control_marker_index(self._pending)
-                if tool_control_index >= 0 and (
-                    close_index < 0 or tool_control_index < close_index
+                opener_index = self._thinking_exit_opener_index(self._pending)
+                if opener_index >= 0 and (
+                    close_index < 0 or opener_index < close_index
                 ):
-                    if tool_control_index > 0:
-                        self._append_chunk(
-                            chunks,
-                            "reasoning_content",
-                            self._pending[:tool_control_index],
+                    if opener_index > 0:
+                        # Text ahead of the opener is reasoning whatever the
+                        # opener turns out to be; emitting it first also
+                        # brings the line and fence state up to the opener.
+                        self._emit_thinking_text(
+                            chunks, self._pending[:opener_index]
                         )
-                        self._pending = self._pending[tool_control_index:]
+                        self._pending = self._pending[opener_index:]
+                        continue
+                    verdict = self._thinking_exit_verdict(final=final)
+                    if verdict == "hold":
+                        break
+                    if verdict == "text":
+                        # Quoted or discussed markup: it stays reasoning.
+                        # Consume the opener so the scan moves past it.
+                        opener = next(
+                            marker
+                            for marker in self._THINKING_EXIT_OPENERS
+                            if pending_lower.startswith(marker)
+                        )
+                        self._emit_thinking_text(
+                            chunks, self._pending[: len(opener)]
+                        )
+                        self._pending = self._pending[len(opener) :]
                         continue
                     self._inside_thinking = False
                     self._inside_tool_call = True
                     self._tool_call_tail = ""
-                    # Exited thinking on a tool-control marker, not an
-                    # explicit close: the reasoning accumulated so far was
-                    # auto-routed pre-tool-call preamble (F40).
+                    # Exited thinking on a real tool call, not an explicit
+                    # close: the reasoning accumulated so far was auto-routed
+                    # pre-tool-call preamble (F40).
                     self._tool_call_interrupted_thinking = True
                     continue
                 if (
                     not final
                     and pending_lower
-                    and self._tool_control_marker_has_partial_prefix(pending_lower)
+                    and self._thinking_exit_opener_has_partial_prefix(pending_lower)
                 ):
                     break
                 open_match_at_start = QWEN_STYLE_REASONING_OPEN_RE.match(self._pending)
@@ -24221,16 +33699,13 @@ class _ThinkingContentStreamSplitter:
                     )
                     if emit_len <= 0:
                         break
-                    self._append_chunk(
-                        chunks, "reasoning_content", self._pending[:emit_len]
-                    )
+                    self._emit_thinking_text(chunks, self._pending[:emit_len])
                     self._pending = self._pending[emit_len:]
                     break
-                self._append_chunk(
-                    chunks, "reasoning_content", self._pending[:close_index]
-                )
+                self._emit_thinking_text(chunks, self._pending[:close_index])
                 self._pending = self._pending[close_match.end() :].lstrip()
                 self._inside_thinking = False
+                self._reset_thinking_line_state()
                 # An explicit close ended this block: the accumulated
                 # reasoning is a real think block, never recovered as
                 # content at finish (F40).
@@ -24298,6 +33773,7 @@ class _ThinkingContentStreamSplitter:
             self._append_chunk(chunks, "content", self._pending[: open_match.start()])
             self._pending = self._pending[open_match.end() :]
             self._inside_thinking = True
+            self._reset_thinking_line_state()
             self._reentry_count += 1
             self._saw_explicit_reasoning_marker = True
         return chunks
@@ -24323,6 +33799,7 @@ def _stream_splitter_for_state(
     recover_unclosed_reasoning_as_content: bool = True,
     start_inside_thinking: bool = True,
     suppress_orphan_tool_markup: bool = False,
+    tool_names: Iterable[str] | None = None,
 ) -> Any:
     parser = _reasoning_parser_for_state(state)
     if parser == "gemma4":
@@ -24333,18 +33810,52 @@ def _stream_splitter_for_state(
         start_inside_thinking=start_inside_thinking,
         suppress_orphan_tool_markup=suppress_orphan_tool_markup,
         trim_visible_content_edges=True,
+        tool_names=tool_names,
+    )
+
+
+def _generated_text_attempts_tool_call(
+    text: str,
+    *,
+    thinking_enabled: bool,
+    start_inside_thinking: bool,
+    tool_names: Iterable[str] | None,
+) -> bool:
+    """True when generated text holds tool markup where a call can begin.
+
+    Asks the thinking splitter, so there is one rule: markup the model only
+    quotes inside its thinking is prose, while a call that opens in thinking
+    (without ``</think>``) or any tool markup after the thinking block is an
+    attempt at a call, well formed or not, and belongs to the tool-parse
+    fallbacks.
+    """
+    probe = _ThinkingContentStreamSplitter(
+        thinking_enabled=thinking_enabled,
+        recover_unclosed_reasoning_as_content=False,
+        start_inside_thinking=start_inside_thinking,
+        suppress_orphan_tool_markup=False,
+        tool_names=tool_names,
+    )
+    chunks = [*probe.feed(text), *probe.finish()]
+    if probe._tool_call_interrupted_thinking:
+        return True
+    content = "".join(part for field, part in chunks if field == "content").lower()
+    return any(
+        marker in content
+        for marker in _ThinkingContentStreamSplitter._TOOL_CONTROL_MARKERS
     )
 
 
 def _finish_stream_splitter(
     splitter: Any, *, recover_unclosed_reasoning: bool
 ) -> list[tuple[str, str]]:
-    try:
-        return splitter.finish(
-            recover_unclosed_reasoning_as_content=recover_unclosed_reasoning
-        )
-    except TypeError:
-        return splitter.finish()
+    # Every splitter takes the keyword: it is part of the contract on
+    # ReasoningContentStreamSplitter. The former ``except TypeError`` retry
+    # hid the drift behind #517 and would also have swallowed a real
+    # TypeError raised inside a codec's finish().
+    return splitter.finish(
+        recover_unclosed_reasoning_as_content=recover_unclosed_reasoning
+    )
 
 
 def _reasoning_completion_repair_needed(
@@ -24385,6 +33896,7 @@ def _reasoning_completion_repair_prompt_ids(
         *[int(token) for token in generated_without_stop],
         *_encode_rendered_chat_text(tokenizer, repair_suffix),
     ]
+
 
 
 def _display_text(
@@ -24442,6 +33954,7 @@ def _nonstream_chat_message_parts(
     suppress_visible_reasoning: bool = False,
     footer_allowed: bool | None = None,
     recover_unclosed_reasoning: bool = False,
+    suppress_stats_footer: bool = False,
 ) -> tuple[str, str]:
     raw_text = _strip_generated_chat_template_sentinels(
         str(generated.get("text") or "")
@@ -24565,7 +34078,7 @@ def _nonstream_chat_message_parts(
         reasoning_text = ""
     if footer_allowed is None:
         footer_allowed = bool(getattr(state.args, "stats_footer", False))
-    if not footer_allowed:
+    if suppress_stats_footer or not footer_allowed:
         return display_text, reasoning_text
     footer = _stats_footer_text(state, generated)
     if not footer:
@@ -25703,7 +35216,7 @@ def _chat_ui_html(
       if (!progress) return;
       const tokens = Number(progress.completion_tokens ?? progress.generated_tokens);
       const elapsed = Number(progress.decode_elapsed_s ?? progress.elapsed_s);
-      const tps = Number(progress.decode_tok_s ?? progress.tok_s);
+      const tps = Number(progress.phase_tok_s ?? progress.decode_tok_s ?? progress.tok_s);
       if (Number.isFinite(tokens) && tokens >= 0) liveState.tokens = tokens;
       if (Number.isFinite(elapsed) && elapsed >= 0) liveState.elapsed = elapsed;
       if (Number.isFinite(tps) && tps >= 0) liveState.tps = tps;
@@ -26114,6 +35627,11 @@ _AGENT_THINKING_BUDGET_BY_EFFORT = {
 }
 
 
+def _thinking_guard_covers_chat() -> bool:
+    """``MTPLX_THINKING_GUARD_SCOPE``: "agent" (default) or "all" (plus chat)."""
+    return os.environ.get("MTPLX_THINKING_GUARD_SCOPE", "agent").strip().lower() == "all"
+
+
 def _thinking_guard_config_for_request(
     state: ServerState,
     *,
@@ -26130,9 +35648,13 @@ def _thinking_guard_config_for_request(
 
     Scope when enabled: requests that declare tools AND have thinking
     enabled (the OpenCode/agent tool loop) — plain chat and no-think
-    requests never get a guard. The guard is a surfaced budget (telemetry
-    key thinking_guard); below the budget decode is bit-exact. Mechanism
-    and the 2026-07-20 chess-marathon forensics: mtplx/thinking_guard.py.
+    requests never get a guard. ``MTPLX_THINKING_GUARD_SCOPE=all`` widens
+    the opt-in to plain chat with thinking enabled (xhigh chat marathons
+    and single-token collapses inside ``<think>`` have the same shape as
+    the agent-lane ones); no-think requests still never get a guard. The
+    guard is a surfaced budget (telemetry key thinking_guard); below the
+    budget decode is bit-exact. Mechanism and the 2026-07-20 chess-marathon
+    forensics: mtplx/thinking_guard.py.
     """
     obs = request_observability or {}
     if not bool(obs.get("request_enable_thinking")):
@@ -26141,7 +35663,7 @@ def _thinking_guard_config_for_request(
         tool_count = int(obs.get("request_tool_count") or 0)
     except (TypeError, ValueError):
         tool_count = 0
-    if tool_count <= 0:
+    if tool_count <= 0 and not _thinking_guard_covers_chat():
         return None
     raw = (
         str(getattr(state.args, "agent_thinking_budget", "off") or "off")
@@ -26500,6 +36022,9 @@ def create_app(state: ServerState) -> FastAPI:
         if dashboard is not None:
             dashboard.bus.attach_loop(asyncio.get_running_loop())
         bg_tasks: list[asyncio.Task[Any]] = []
+        # Thermal pressure for flight samples and receipts: a background
+        # thread keeps the level cached; readers never call the OS.
+        thermal_pressure_sampler = _thermal_pressure.start_process_sampler()
         if dashboard is not None and bool(
             getattr(state.args, "enable_thermal_poll", False)
         ):
@@ -26530,6 +36055,7 @@ def create_app(state: ServerState) -> FastAPI:
                 pass
             for task in bg_tasks:
                 task.cancel()
+            thermal_pressure_sampler.stop()
             # Issue #290: BEFORE the scheduler shutdown cancels queued
             # futures, give pending SSD session-cache writes a bounded
             # best-effort flush — a plain SIGTERM/Ctrl-C used to silently
@@ -26562,54 +36088,107 @@ def create_app(state: ServerState) -> FastAPI:
     # (the most recently added Starlette middleware runs first): fans only
     # ramp for requests that passed the API-key and rate-limit gates.
     app.add_middleware(_SmartFanArrivalMiddleware, state=state)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
 
-    # Registered LAST so it stays the OUTERMOST middleware, exactly where
-    # the previous @app.middleware("http") decorator put it. Pure ASGI on
-    # purpose (2026-08-18): the decorator form is Starlette
-    # BaseHTTPMiddleware, which relays every response chunk through a
-    # zero-buffer anyio memory channel across a task-group boundary —
-    # several extra event-loop turns per SSE frame at 60-120 frames/s,
-    # clumping stream delivery whenever the loop is busy. This gate only
-    # inspects the request head and otherwise passes the raw ASGI stream
-    # through untouched — zero per-chunk cost.
+    # Pure ASGI on purpose (2026-08-18): the @app.middleware("http")
+    # decorator form is Starlette BaseHTTPMiddleware, which relays every
+    # response chunk through a zero-buffer anyio memory channel across a
+    # task-group boundary — several extra event-loop turns per SSE frame at
+    # 60-120 frames/s, clumping stream delivery whenever the loop is busy.
+    # Both gates below only inspect the request head and otherwise pass the
+    # raw ASGI stream through untouched — zero per-chunk cost.
     app.add_middleware(_AuthRateLimitMiddleware, state=state)
+    # Registered LAST so it is OUTERMOST: a foreign browser origin is refused
+    # before it can spend a key check or a rate-limit slot, and CORS
+    # preflights (which never carry credentials) are answered before the
+    # key gate would 401 them.
+    app.add_middleware(_OriginPolicyMiddleware, state=state)
+    # Outside every gate: the request's time-to-first-token clock starts when
+    # the request reaches the server, before the gates, the body read and the
+    # JSON parse (request_spans).
+    app.add_middleware(request_spans.RequestArrivalClock)
+
+    browser_auth_tickets = _BrowserAuthTickets()
+
+    def _browser_auth_rejection() -> JSONResponse:
+        return JSONResponse(
+            status_code=401,
+            content={
+                "error": {
+                    "message": "missing or invalid API key",
+                    "type": "authentication_error",
+                }
+            },
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     @app.get(_BROWSER_AUTH_PATH)
     def browser_auth(request: Request) -> Response:
+        # Two bootstrap forms: `?mtplx_api_key=<key>` (the URL the CLI prints
+        # at startup for terminal users) and `?ticket=<t>` (a single-use,
+        # 60 s ticket minted by POST /mtplx/browser-auth/ticket, so an app
+        # that already holds the key never puts it in a URL).
         configured_api_key = getattr(state.args, "api_key", None)
-        if configured_api_key and not _request_is_browser_auth_bootstrap(
-            request, configured_api_key
-        ):
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "error": {
-                        "message": "missing or invalid API key",
-                        "type": "authentication_error",
-                    }
-                },
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+        if configured_api_key:
+            ticket = request.query_params.get(_BROWSER_AUTH_TICKET_QUERY_PARAM)
+            if ticket is not None:
+                if not browser_auth_tickets.consume(ticket):
+                    return _browser_auth_rejection()
+            elif not _request_is_browser_auth_bootstrap(request, configured_api_key):
+                return _browser_auth_rejection()
         next_path = _safe_browser_auth_next_path(request.query_params.get("next"))
         response = RedirectResponse(url=next_path, status_code=303)
         if configured_api_key:
-            response.set_cookie(
-                _BROWSER_AUTH_COOKIE,
-                configured_api_key,
-                max_age=_BROWSER_AUTH_COOKIE_MAX_AGE_SECONDS,
-                httponly=True,
-                samesite="lax",
-                secure=False,
-                path="/",
-            )
+            _set_browser_auth_cookie(response, request, configured_api_key)
         return response
+
+    @app.post(_BROWSER_AUTH_PATH)
+    def browser_auth_sign_in(request: Request, payload: dict[str, Any] = Body(default={})) -> Response:
+        # The page's own sign-in form: the key travels once, in a same-origin
+        # POST body, and comes back as the HttpOnly cookie.
+        configured_api_key = getattr(state.args, "api_key", None)
+        next_path = _safe_browser_auth_next_path(
+            payload.get("next") if isinstance(payload, dict) else None
+        )
+        if configured_api_key:
+            candidate = payload.get("api_key") if isinstance(payload, dict) else None
+            if not (
+                isinstance(candidate, str)
+                and candidate
+                and secrets.compare_digest(candidate, configured_api_key)
+            ):
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": {"message": "missing or invalid API key", "type": "auth"}},
+                )
+        response = JSONResponse(status_code=200, content={"ok": True, "next": next_path})
+        if configured_api_key:
+            _set_browser_auth_cookie(response, request, configured_api_key)
+        return response
+
+    @app.post(_BROWSER_AUTH_TICKET_PATH)
+    def browser_auth_ticket(request: Request, payload: dict[str, Any] = Body(default={})) -> Response:
+        # Reached only with a valid key (the auth gate above); mints the
+        # single-use ticket URL a client opens in the browser.
+        configured_api_key = getattr(state.args, "api_key", None)
+        next_path = _safe_browser_auth_next_path(
+            payload.get("next") if isinstance(payload, dict) else None
+        )
+        server_url = str(request.base_url).rstrip("/")
+        if not configured_api_key:
+            return JSONResponse(
+                status_code=200, content={"url": server_url + next_path, "expires_in": None}
+            )
+        ticket = browser_auth_tickets.mint()
+        query = urllib.parse.urlencode(
+            {_BROWSER_AUTH_TICKET_QUERY_PARAM: ticket, "next": next_path}
+        )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "url": f"{server_url}{_BROWSER_AUTH_PATH}?{query}",
+                "expires_in": _BROWSER_AUTH_TICKET_TTL_SECONDS,
+            },
+        )
 
     @app.get("/", response_class=HTMLResponse)
     def root(request: Request) -> HTMLResponse:
@@ -26649,7 +36228,10 @@ def create_app(state: ServerState) -> FastAPI:
         server_url = str(request.base_url).rstrip("/")
         return {
             "ok": True,
-            "name": "MTPLX OpenAI-compatible API",
+            "name": (
+                "MTPLX OpenAI-compatible API "
+                "(client function/custom/namespace Responses subset)"
+            ),
             "model": state.model_id,
             "message": "Do not use this as a browser chat page. Paste this URL into Open WebUI Settings > Connections as the OpenAI API Base URL.",
             "mtplx_api_base_url": f"{server_url}/v1",
@@ -26664,6 +36246,7 @@ def create_app(state: ServerState) -> FastAPI:
             "endpoints": {
                 "models": f"{server_url}/v1/models",
                 "chat_completions": f"{server_url}/v1/chat/completions",
+                "responses": f"{server_url}/v1/responses",
                 "health": f"{server_url}/health",
             },
         }
@@ -26738,6 +36321,7 @@ def create_app(state: ServerState) -> FastAPI:
                 fan_mode=fan_mode,
                 smart_status=smart_status,
             ),
+            "thermal_pressure": _thermal_pressure.process_sampler().health_payload(),
             "available_generation_modes": ["mtp", "ar"],
             "load_mtp": bool(state.args.load_mtp),
             "mtp_enabled": bool(
@@ -26762,6 +36346,9 @@ def create_app(state: ServerState) -> FastAPI:
                 state.args.strip_assistant_reasoning_history
             ),
             "context_window": state.context_window,
+            # What clients should configure: the window this server executes,
+            # which is also their answer ceiling (mtplx/server/served_window.py).
+            "execution_window": served_execution_window(state),
             "max_response_tokens": state.args.max_response_tokens,
             "api_key_required": bool(state.args.api_key),
             "api_key_source": str(
@@ -26770,6 +36357,7 @@ def create_app(state: ServerState) -> FastAPI:
             "paged_kv_quantization": _effective_paged_kv_quantization(),
             "paged_kv_quantization_detail": _paged_kv_quantization_detail(),
             "kernel_selfcheck": _kernel_selfcheck_health_payload(),
+            "memory_guard": _memory_guard_health(state),
             "rate_limit_per_minute": int(state.args.rate_limit),
             "stream_interval": int(state.args.stream_interval),
             "warmup": state.warmup_status,
@@ -26777,6 +36365,9 @@ def create_app(state: ServerState) -> FastAPI:
             "dashboard_active_requests": dashboard_active,
             "active_requests": active_requests,
             "scheduler": scheduler_state,
+            # Where recent requests' time to first token went (p50/p90 per
+            # span, retried requests, discarded attempt wall).
+            "ttft_spans": request_spans.health_summary(),
             "session_bank": (
                 state.sessions.bank.to_dict()
                 if hasattr(getattr(state, "sessions", None), "bank")
@@ -26797,6 +36388,7 @@ def create_app(state: ServerState) -> FastAPI:
                 if getattr(state, "last_request_at", 0.0) > 0
                 else None
             ),
+            "gpu_keepalive": _gpu_keepalive_health(state),
             "reasoning_parser": state.args.reasoning_parser,
             "load_time_s": getattr(state, "load_time_s", None),
             "draft_lm_head": state.draft_lm_head,
@@ -26808,6 +36400,7 @@ def create_app(state: ServerState) -> FastAPI:
             "draft_head_identity": state.draft_head_identity,
             "tokenizer_template_hash": state.template_hash,
             "fast_path_env": state.fast_path_env_status,
+            "qwen4_install_reports": _qwen4_install_reports(state),
             "profile_env": state.profile_env_status,
             "diagnostic_env_ablation": bool(state.args.diagnostic_env_ablation),
             "mtp_history_materialize_every": (
@@ -26972,6 +36565,11 @@ def create_app(state: ServerState) -> FastAPI:
             ),
             "mlx_cache_limit": state.mlx_cache_limit_status,
             "mlx_runtime": state.mlx_runtime_status,
+            # Page-cache residency of the streamed n-gram table decides 56 vs
+            # 68.8 tok/s on decode, so it belongs in the same truth block as
+            # the other clamps: a warm-looking box that skipped the pre-read
+            # is a slow box with no other symptom.
+            "ngram_prewarm": _ngram_prewarm_health_payload(),
             # Hardware fields surfaced for the dashboard's HardwareBanner
             # and MemoryStackedBar. Cached after the first lookup.
             **_machine_info(),
@@ -27923,6 +37521,11 @@ def create_app(state: ServerState) -> FastAPI:
                     "created": now,
                     "owned_by": "mtplx",
                     "capability": "chat",
+                    "supports_vision": _server_vision_spec(state) is not None,
+                    "modalities": {
+                        "input": ["text", "image"] if _server_vision_spec(state) is not None else ["text"],
+                        "output": ["text"],
+                    },
                     "context_length": state.context_window,
                     "max_context_length": state.context_window,
                     "max_model_len": state.context_window,
@@ -27932,6 +37535,11 @@ def create_app(state: ServerState) -> FastAPI:
         if retrieval is not None and wanted in ("embedding", "rerank"):
             for descriptor in retrieval.descriptors():
                 if descriptor["role"] != wanted:
+                    continue
+                # Never advertise a model the daemon cannot load. Startup
+                # refuses unresolvable references, so this covers the case
+                # startup cannot: a checkpoint deleted while the daemon runs.
+                if not descriptor.get("resolved", True):
                     continue
                 entries.append(
                     {
@@ -28072,15 +37680,23 @@ def create_app(state: ServerState) -> FastAPI:
     async def chat_completions(
         raw_request: Request, request: ChatCompletionRequest
     ) -> Any:
+        _handler_start_s = time.perf_counter()
+        request_received_monotonic_s = _handler_start_s
+        # The server-side TTFT starts at HTTP arrival (body read and parse
+        # included), the moment the client's clock is closest to.
+        _arrival_s = request_spans.arrival_s(raw_request)
+        if _arrival_s is not None and _arrival_s <= _handler_start_s:
+            request_received_monotonic_s = _arrival_s
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
-        if bool(request.logprobs) or int(request.top_logprobs or 0) > 0:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "logprobs/top_logprobs are not supported on "
-                    "/v1/chat/completions; omit them (support is planned)"
-                ),
+        first_token_logprobs_top_k = _chat_first_token_logprobs_top_k(request)
+        if first_token_logprobs_top_k is not None:
+            _reject_unservable_first_token_logprobs(
+                top_k=first_token_logprobs_top_k,
+                max_tokens=_request_max_tokens(request),
+                stream=bool(request.stream),
+                stop_sequences=_normalize_stop_sequences(request.stop),
+                top_k_field="top_logprobs",
             )
         headers = dict(raw_request.headers)
         metadata = _request_metadata(request)
@@ -28119,6 +37735,9 @@ def create_app(state: ServerState) -> FastAPI:
             headers=headers,
             metadata=metadata,
         )
+        ttft_clock = request_spans.open_clock(
+            response_id, arrival=_arrival_s, handler_start=_handler_start_s
+        )
         created = int(time.time())
         if _is_opencode_title_request(request):
             return _opencode_title_response(
@@ -28146,6 +37765,7 @@ def create_app(state: ServerState) -> FastAPI:
                 metadata=metadata,
                 endpoint="chat",
             )
+            ttft_clock.mark("policy")
         except BackgroundBusyBypass:
             return JSONResponse(
                 status_code=503,
@@ -28166,11 +37786,21 @@ def create_app(state: ServerState) -> FastAPI:
         # its closures read exactly as before the extraction.
         opencode_client = policy.opencode_client
         tool_specs = policy.tool_specs
+        prompt_tool_specs = policy.prompt_tool_specs
         tools_active = policy.tools_active
         agent_transcript_tools_active = policy.agent_transcript_tools_active
         read_only_force_answer_contract_active = (
             policy.read_only_force_answer_contract_active
         )
+        suppress_stream_tool_preamble = bool(
+            request.stream and tools_active and not read_only_force_answer_contract_active
+            and _is_hermes_client(headers=headers, metadata=metadata)
+        )
+        # The cache producer and next-turn reader must normalize exactly what
+        # the wire translator removes. Hermes suppresses these preambles too;
+        # comparing its empty echo to the raw preamble rejected the whole
+        # committed reasoning turn and re-prefilled tens of thousands of tokens.
+        strip_tool_call_preamble_text = opencode_client or suppress_stream_tool_preamble
         no_tools_contract_active = policy.no_tools_contract_active
         post_tool_answer_contract_active = policy.post_tool_answer_contract_active
         pi_convergence_contract_active = policy.pi_convergence_contract_active
@@ -28267,20 +37897,47 @@ def create_app(state: ServerState) -> FastAPI:
             strip_assistant_reasoning_history=state.args.strip_assistant_reasoning_history,
             scoped_reasoning_history=_reasoning_history_scoped_active(state),
             preserve_reasoning_history=_reasoning_history_preserve_echo_active(state),
-            tools=tool_specs if tools_active else None,
+            tools=prompt_tool_specs,
             tool_choice=request.tool_choice,
             tool_prompt_mode=template_tool_prompt_mode,
             template_observability=template_observability,
         )
+        ttft_clock.mark("encode")
         resolved_session_id: str | None = None
         resolved_session_source: str | None = None
+        resolved_session_diagnostic: dict[str, Any] = {}
         early_postcommit_handled = False
         early_postcommit_wait: dict[str, Any] | None = None
+        early_response_tail_wait: dict[str, Any] | None = None
         early_cross_session_yield: dict[str, Any] | None = None
+        # Image requests (2026-09-18): prompt_ids are still the TEXT ids here
+        # (one placeholder pad per image), so the session resolution and the
+        # committed-id splice below can run for them exactly as for a text
+        # request. They used to be skipped outright, and an image attached
+        # 158k tokens into a text session re-prefilled the whole history.
+        # The receipt says whether that ran and, if not, why.
+        vision_session_restore: dict[str, Any] | None = None
+        if vision_images:
+            _vision_restore_refusal: str | None = None
+            if not _vision_session_restore_enabled():
+                _vision_restore_refusal = "kill_switch"
+            elif not _vision_session_cache_enabled():
+                _vision_restore_refusal = "vision_session_cache_disabled"
+            elif background:
+                _vision_restore_refusal = "background_request"
+            elif cache_bypass:
+                _vision_restore_refusal = "cache_bypass"
+            elif aime_visible_working:
+                _vision_restore_refusal = "aime_visible_working"
+            vision_session_restore = {
+                "enabled": _vision_restore_refusal is None,
+                "canonicalized": False,
+                "refused": _vision_restore_refusal,
+            }
         if (
             not background
             and not cache_bypass
-            and not vision_images
+            and (vision_session_restore is None or vision_session_restore["enabled"])
             and not aime_visible_working
         ):
             # Resolve the session exactly once (audit F11 P2): the
@@ -28300,11 +37957,13 @@ def create_app(state: ServerState) -> FastAPI:
                         chat_id=_request_extra(request, "chat_id"),
                         conversation_id=_request_extra(request, "conversation_id"),
                         prompt_ids=prompt_ids,
+                        diagnostic_out=resolved_session_diagnostic,
                     )
                 )
             except Exception:
                 resolved_session_id = None
                 resolved_session_source = None
+            ttft_clock.mark("session_resolve")
             # Canon-after-wait (2026-08-21): the committed-reasoning gate
             # below peeks the session's committed stream, but the pending
             # postcommit sweep + wait used to run ~690 lines later — every
@@ -28315,7 +37974,15 @@ def create_app(state: ServerState) -> FastAPI:
             # foreground-pressure grace can no longer be tripped by the very
             # request waiting on it. Observability lands at the original
             # site below (request_observability binds later in the prologue).
-            if resolved_session_id is not None:
+            # An image request whose session came from prompt inference may
+            # still be moved onto the lineage of its pixel-keyed bank entry
+            # once the pads are expanded; its sweep and wait stay at the
+            # original site, which knows the final session, so the sweep
+            # here can never abort that lineage's own pending commit.
+            if resolved_session_id is not None and (
+                vision_session_restore is None
+                or resolved_session_source not in _VISION_LINEAGE_OVERRIDE_SOURCES
+            ):
                 early_postcommit_handled = True
                 _early_sweep = getattr(
                     getattr(state, "sessions", None),
@@ -28330,6 +37997,7 @@ def create_app(state: ServerState) -> FastAPI:
                         _early_sweep,
                         except_session_id=resolved_session_id,
                     )
+                ttft_clock.mark("postcommit_sweep")
                 _early_peek = getattr(
                     getattr(state, "sessions", None), "peek", None
                 )
@@ -28340,9 +38008,17 @@ def create_app(state: ServerState) -> FastAPI:
                     except Exception:
                         _pending_session = None
                 if _pending_session is not None:
+                    # The previous streamed turn's commit may still be
+                    # running after its terminal frame: read the session
+                    # only once it landed (and scheduled its postcommit).
+                    early_response_tail_wait = await _await_session_response_tail(
+                        _pending_session
+                    )
+                    ttft_clock.mark("response_tail_wait")
                     early_postcommit_wait = await asyncio.to_thread(
                         _pending_session.resolve_pending_postcommit_for_request
                     )
+                ttft_clock.mark("postcommit_wait")
             # Defect B (2.8 headline): if this conversation's session holds a
             # committed stream the raw encode diverges from inside a think
             # block, substitute the committed think bytes and re-encode so
@@ -28350,35 +38026,103 @@ def create_app(state: ServerState) -> FastAPI:
             # canonicalized encode provably matches the committed stream
             # further than the raw one; every derivation below runs on the
             # final ids exactly once.
-            _canonicalized = _maybe_canonicalize_committed_reasoning(
-                state,
-                messages=messages_for_generation,
-                prompt_ids=prompt_ids,
-                headers=headers,
-                metadata=metadata,
-                request=request,
-                thinking_enabled=thinking_enabled,
-                reasoning_effort=reasoning_effort,
-                tools=tool_specs if tools_active else None,
-                tool_choice=request.tool_choice,
-                tool_prompt_mode=template_tool_prompt_mode,
-                template_observability=template_observability,
-                # request_observability is bound later in the prologue on
-                # some branches; the outcome rides template_observability,
-                # which merges into the request stream downstream.
-                transcript_stats=policy.transcript_stats,
-                strip_tool_call_preamble_text=opencode_client,
-                session_id=resolved_session_id,
+            # A text request hands the gate its own observability dict, as
+            # always. An image request hands it a copy: the gate replaces the
+            # dict's contents when it serves a canonical encode, and that
+            # encode can still be refused below.
+            _canon_observability = (
+                template_observability
+                if vision_session_restore is None
+                else dict(template_observability)
             )
-            if _canonicalized is not None:
+            prompt_view = None
+            raw_keyed = None
+            raw_expanded_ids: list[int] = []
+            if vision_session_restore is not None:
+                from mtplx.vision.splice import unkeyed_ids
+                # An image request's images are materialized here, before the
+                # repair instead of after it: its session commits the
+                # content-keyed view of what it was served, so the repair
+                # compares in that view, which needs every image's rows, grid
+                # and position scheme. The same work, earlier, and off the
+                # event loop as below (#487).
+                try:
+                    raw_expanded_ids, vision_splice = await asyncio.to_thread(
+                        _materialize_vision_splice, state, vision_images, prompt_ids
+                    )
+                except ValueError as vision_error:
+                    raise HTTPException(status_code=400, detail=str(vision_error))
+                prompt_view = _image_prompt_view(vision_splice)
+                # The view must describe exactly the ids the materializer
+                # built; any disagreement (a placeholder count the splice
+                # does not know) leaves the raw encode standing, unrepaired.
+                raw_keyed = prompt_view(prompt_ids) if prompt_view is not None else None
+                if raw_keyed is None or unkeyed_ids(
+                    raw_keyed, int(vision_splice.image_pad_token_id)
+                ) != [int(token) for token in raw_expanded_ids]:
+                    prompt_view = None
+            _canonicalized = None
+            if vision_session_restore is None or prompt_view is not None:
+                _canonicalized = _maybe_canonicalize_committed_reasoning(
+                    state,
+                    messages=messages_for_generation,
+                    prompt_ids=prompt_ids,
+                    headers=headers,
+                    metadata=metadata,
+                    request=request,
+                    thinking_enabled=thinking_enabled,
+                    reasoning_effort=reasoning_effort,
+                    tools=prompt_tool_specs,
+                    tool_choice=request.tool_choice,
+                    tool_prompt_mode=template_tool_prompt_mode,
+                    template_observability=_canon_observability,
+                    # request_observability is bound later in the prologue on
+                    # some branches; the outcome rides template_observability,
+                    # which merges into the request stream downstream.
+                    transcript_stats=policy.transcript_stats,
+                    strip_tool_call_preamble_text=strip_tool_call_preamble_text,
+                    session_id=resolved_session_id,
+                    prompt_view=prompt_view,
+                )
+            if vision_session_restore is not None:
+                _served = (
+                    _vision_gate_canonicalization(
+                        state,
+                        raw_keyed=raw_keyed,
+                        canonicalized=_canonicalized,
+                        splice=vision_splice,
+                        canon_observability=_canon_observability,
+                        template_observability=template_observability,
+                        receipt=vision_session_restore,
+                        session_id=resolved_session_id,
+                    )
+                    if prompt_view is not None
+                    else None
+                )
+                if prompt_view is None:
+                    vision_session_restore["refused"] = "image_keying_failed"
+                if _served is not None:
+                    messages_for_generation, prompt_ids, vision_splice = _served
+                else:
+                    prompt_ids = raw_expanded_ids
+            elif _canonicalized is not None:
                 messages_for_generation, prompt_ids = _canonicalized
-        if vision_images:
+            ttft_clock.mark("canonicalize")
+        if vision_images and vision_splice is None:
+            # Off the event loop (#487): the tower forwards for every image
+            # of the prompt ran inside this coroutine, so a history whose
+            # screenshots missed the embed cache froze the whole server --
+            # /health included -- for as long as the tower took. The
+            # embeddings are evaluated before they cross threads, exactly
+            # as before; only the thread doing the work changes (the same
+            # to_thread pattern the non-stream generation path uses).
             try:
-                prompt_ids, vision_splice = _materialize_vision_splice(
-                    state, vision_images, prompt_ids
+                prompt_ids, vision_splice = await asyncio.to_thread(
+                    _materialize_vision_splice, state, vision_images, prompt_ids
                 )
             except ValueError as vision_error:
                 raise HTTPException(status_code=400, detail=str(vision_error))
+        if vision_images:
             # Alias-boundary receipt for QA gates: positions before the first
             # image pad carry no pixel influence (causal attention), so this
             # is the exact bar a restore must stay under for a different
@@ -28392,6 +38136,26 @@ def create_app(state: ServerState) -> FastAPI:
             )
             if _first_pad is not None:
                 template_observability["first_image_pad_position"] = int(_first_pad)
+            # The encoder counted the stable prefix (the tokens before a
+            # transient trailing hint) with one placeholder per image; the
+            # prefill's chunk edge and the session's prompt-prefix commit
+            # read it against the ids the model reads, each image its rows.
+            _stable_text = template_observability.get("stable_prefix_len")
+            if isinstance(_stable_text, int):
+                _stable_served = _expanded_position(
+                    prompt_ids,
+                    image_pad_id=_pad_id,
+                    pad_counts=list(vision_splice.pad_counts or ()),
+                    text_position=_stable_text,
+                )
+                if _stable_served is None:
+                    template_observability.pop("stable_prefix_len", None)
+                else:
+                    template_observability["stable_prefix_len"] = int(_stable_served)
+            if vision_session_restore is not None:
+                template_observability["request_vision_session_restore"] = (
+                    vision_session_restore
+                )
         if aime_visible_working:
             prompt_ids = [
                 *prompt_ids,
@@ -28453,7 +38217,7 @@ def create_app(state: ServerState) -> FastAPI:
             thinking_enabled=thinking_enabled,
             generation_mode=request_generation_mode,
             depth=effective_request_depth,
-            tools_active=tools_active,
+            tools_active=bool(prompt_tool_specs),
             tool_prompt_mode=tool_prompt_mode,
             tool_choice=request.tool_choice,
             no_tools_contract_active=no_tools_contract_active,
@@ -28478,11 +38242,7 @@ def create_app(state: ServerState) -> FastAPI:
                 thinking_enabled=thinking_enabled,
                 generation_mode=request_generation_mode,
                 depth=effective_request_depth,
-                tools_active=(
-                    bool(postcommit_tool_specs)
-                    if read_only_force_answer_contract_active
-                    else tools_active
-                ),
+                tools_active=bool(postcommit_tool_specs),
                 tool_prompt_mode=(
                     postcommit_tool_prompt_mode
                     if read_only_force_answer_contract_active
@@ -28509,11 +38269,21 @@ def create_app(state: ServerState) -> FastAPI:
             request_generation_mode=request_generation_mode,
             request_depth=request_depth,
         )
+        request_observability["request_received_monotonic_s"] = request_received_monotonic_s
         if constraint_spec is not None:
             request_observability["constrained_decoding"] = constraint_spec.source_type
         if vision_splice is not None:
             request_observability["request_vision_images"] = len(vision_images)
             request_observability["request_vision_rows"] = vision_splice.total_rows
+            # How the image tokens were positioned: "grid" when a position
+            # table rides the splice (Flash-Next, and the dense Qwen packs
+            # through mtplx.dense_mrope), "sequential" otherwise.
+            request_observability["request_vision_positions"] = (
+                "grid"
+                if getattr(vision_splice, "dense_mrope", None) is not None
+                or getattr(vision_splice, "mrope_table", None) is not None
+                else "sequential"
+            )
         # Receipt identity + resolved effort: request_id joins the receipt to
         # flight-recorder events (the cancellation lane already stamps it; this
         # covers the normal lane via envelope.update), and the resolved effort
@@ -28600,9 +38370,10 @@ def create_app(state: ServerState) -> FastAPI:
                 cache_miss_reason = "opencode_tool_history_cache_bypass"
                 session_restore_mode = "opencode_tool_history_bypass"
             if resolved_session_id is not None:
-                # Reuse the prologue's single resolution (F11 P2); the
-                # vision-keyed and aime arms never resolved early, so they
-                # keep the original call here.
+                # Reuse the prologue's single resolution (F11 P2). The aime
+                # arm never resolves early, nor does an image request with
+                # MTPLX_VISION_SESSION_RESTORE=0; they keep the original
+                # call here.
                 session_id, session_source = (
                     resolved_session_id,
                     resolved_session_source,
@@ -28615,7 +38386,18 @@ def create_app(state: ServerState) -> FastAPI:
                     chat_id=_request_extra(request, "chat_id"),
                     conversation_id=_request_extra(request, "conversation_id"),
                     prompt_ids=prompt_ids,
+                    diagnostic_out=resolved_session_diagnostic,
                 )
+            if (
+                vision_cache_keying
+                and session_source in _VISION_LINEAGE_OVERRIDE_SOURCES
+            ):
+                bank_session_id = _vision_bank_session_id(
+                    state.sessions.bank, prompt_ids, vision_splice
+                )
+                if bank_session_id:
+                    session_id, session_source = bank_session_id, "vision_bank_prefix"
+                    resolved_session_diagnostic.clear()
             session = state.sessions.get_or_create(session_id)
             session.last_cache_miss_reason = cache_miss_reason
             session.last_restore_mode = session_restore_mode
@@ -28648,10 +38430,9 @@ def create_app(state: ServerState) -> FastAPI:
             _record_tool_parse_event(state, event="tool_template_fallback")
         if request_observability.get("request_client_hint") == "android_studio":
             _record_tool_parse_event(state, event="android_studio_request_detected")
-        prefix_diagnostic = getattr(state.sessions, "last_prefix_diagnostic", None)
-        if isinstance(prefix_diagnostic, dict):
+        if resolved_session_diagnostic:
             request_observability["request_session_prefix_diagnostic"] = (
-                prefix_diagnostic
+                resolved_session_diagnostic
             )
         session_keep_live_ref = _session_keep_live_refs_for_request(
             session_source=session_source,
@@ -28775,6 +38556,11 @@ def create_app(state: ServerState) -> FastAPI:
         def _nonstream_on_tokens(new_tokens: list[int]) -> None:
             nonlocal nonstream_completion_tokens
             nonstream_completion_tokens += len(new_tokens)
+            # The flight recorder learned about tokens only from the SSE
+            # drain loop, so a non-streaming request decoding 24,000 tokens
+            # showed as "prefill, 0 tokens, 0 tok/s" on /v1/mtplx/flight and
+            # the dashboard for its whole life. Same hook, same clock.
+            _flight(state).on_tokens(response_id, len(new_tokens), time.perf_counter())
             cancel_message = (
                 "client disconnected"
                 if nonstream_client_disconnected
@@ -28801,8 +38587,17 @@ def create_app(state: ServerState) -> FastAPI:
                             nonstream_stop_monitor.matched_stop or ""
                         )
 
+        # Filled by generation_slot when this request had to wait for a
+        # generation the client had already cancelled to let go of the
+        # session (Stop, then send again under the same session id).
+        session_cancel_handoff: dict[str, Any] = {}
+
         def adopt_forked_session(acquired_session: Any) -> None:
             nonlocal session, session_id, session_keep_live_ref
+            if session_cancel_handoff:
+                request_observability["request_session_cancel_handoff"] = dict(
+                    session_cancel_handoff
+                )
             if acquired_session is session:
                 return
             session = acquired_session
@@ -28851,10 +38646,14 @@ def create_app(state: ServerState) -> FastAPI:
                         cancel_event=nonstream_cancel_event,
                         mtp_batch_finalize_ownership=mtp_batch_finalize_ownership,
                         streaming_response=False,
+                        first_token_logprobs_top_k=first_token_logprobs_top_k,
                     )
                 )
             with state.sessions.generation_slot(
-                session, source=session_source
+                session,
+                source=session_source,
+                cancel_event=nonstream_cancel_event,
+                handoff_out=session_cancel_handoff,
             ) as acquired_session:
                 adopt_forked_session(acquired_session)
                 generated_result = _run_generation_dispatched(
@@ -28890,16 +38689,15 @@ def create_app(state: ServerState) -> FastAPI:
                     cancel_event=nonstream_cancel_event,
                     mtp_batch_finalize_ownership=mtp_batch_finalize_ownership,
                     streaming_response=False,
+                    first_token_logprobs_top_k=first_token_logprobs_top_k,
                 )
                 generated_result = attach_response_observability(generated_result)
-                if vision_splice is None:
-                    # Raw-id session frontiers carry no image identity: a
-                    # committed vision frontier lets a same-text request
-                    # with DIFFERENT pixels adopt and restore this KV whole
-                    # (pillar alias leg). Vision reuse rides the
-                    # surrogate-keyed bank lane only.
+                # An image turn commits the content-keyed view of its prompt
+                # (never raw pad ids, which alias other pixels) or nothing.
+                frontier_prompt_ids = _session_frontier_ids(prompt_ids, vision_splice)
+                if frontier_prompt_ids is not None:
                     session.commit(
-                        prompt_ids=prompt_ids,
+                        prompt_ids=frontier_prompt_ids,
                         generated_ids=generated_result["tokens"],
                         finish_reason=generated_result.get("finish_reason", "stop"),
                     )
@@ -28934,9 +38732,27 @@ def create_app(state: ServerState) -> FastAPI:
                 reasoning_effort=reasoning_effort,
                 tool_specs=postcommit_tool_specs,
                 tool_prompt_mode=postcommit_tool_prompt_mode,
-                strip_tool_call_preamble_text=opencode_client,
+                strip_tool_call_preamble_text=strip_tool_call_preamble_text,
                 session=session,
             )
+            final_state = generated.get("_final_state")
+            if final_state is not None and _generation_final_prompt_boundary_available(
+                state,
+                final_state,
+            ):
+                generated["stats"]["session_postcommit_snapshot"] = {
+                    "stored": True,
+                    "mode": "generation_prompt_boundary",
+                    "reason": (
+                        "prompt_boundary_retained"
+                        if compatibility.get("safe")
+                        else "prompt_boundary_before_unsafe_history"
+                    ),
+                    "prefix_len": len(prompt_ids),
+                    "elapsed_s": time.perf_counter() - started,
+                    "history_suffix_tokens": 0,
+                }
+                return
             if compatibility.get("safe"):
                 generated["stats"]["session_postcommit_snapshot"] = {
                     "stored": True,
@@ -28988,7 +38804,7 @@ def create_app(state: ServerState) -> FastAPI:
                         expected_session_revision=getattr(session, "revision", None),
                         keep_live_ref=session_keep_live_ref,
                         tool_prompt_mode=postcommit_tool_prompt_mode,
-                        strip_tool_call_preamble_text=opencode_client,
+                        strip_tool_call_preamble_text=strip_tool_call_preamble_text,
                         committed_stream_ids=postcommit_committed_stream,
                     )
                 )
@@ -29008,7 +38824,7 @@ def create_app(state: ServerState) -> FastAPI:
                         tool_specs=postcommit_tool_specs,
                         keep_live_ref=session_keep_live_ref,
                         tool_prompt_mode=postcommit_tool_prompt_mode,
-                        strip_tool_call_preamble_text=opencode_client,
+                        strip_tool_call_preamble_text=strip_tool_call_preamble_text,
                         committed_stream_ids=postcommit_committed_stream,
                     ),
                     batch_key=f"postcommit.inline:{session_id or 'stateless'}",
@@ -29050,6 +38866,8 @@ def create_app(state: ServerState) -> FastAPI:
                     except BaseException:
                         pass
             postcommit_wait_outcome = early_postcommit_wait
+            if early_response_tail_wait is not None:
+                request_observability["response_tail_wait"] = early_response_tail_wait
             if postcommit_wait_outcome is not None:
                 request_observability["postcommit_wait"] = postcommit_wait_outcome
         else:
@@ -29072,6 +38890,7 @@ def create_app(state: ServerState) -> FastAPI:
                     _cross_session_sweep,
                     except_session_id=session_id,
                 )
+                ttft_clock.mark("postcommit_sweep")
                 if cross_yield is not None:
                     request_observability["postcommit_cross_session_yield"] = (
                         cross_yield
@@ -29092,9 +38911,15 @@ def create_app(state: ServerState) -> FastAPI:
                         except BaseException:
                             pass
         if not early_postcommit_handled and session is not None:
+            if hasattr(session, "wait_for_response_tail"):
+                response_tail_wait = await _await_session_response_tail(session)
+                ttft_clock.mark("response_tail_wait")
+                if response_tail_wait is not None:
+                    request_observability["response_tail_wait"] = response_tail_wait
             postcommit_wait_outcome = await asyncio.to_thread(
                 session.resolve_pending_postcommit_for_request
             )
+            ttft_clock.mark("postcommit_wait")
             request_observability["postcommit_wait"] = postcommit_wait_outcome
             if (
                 postcommit_wait_outcome is not None
@@ -29116,11 +38941,13 @@ def create_app(state: ServerState) -> FastAPI:
                 except BaseException:
                     pass
 
+        ttft_clock.mark("prologue")
         if request.stream:
 
             async def event_stream():
                 stream_started_s = time.perf_counter()
                 last_sse_sent_s = stream_started_s
+                first_delta_marked = False
                 last_token_s: float | None = None
                 # Enqueue stamp of the token item currently being drained
                 # (generation-thread perf_counter). The census subtracts it
@@ -29131,8 +38958,17 @@ def create_app(state: ServerState) -> FastAPI:
                 sse_keepalive_interval_s = _sse_keepalive_interval_s()
 
                 def mark_sse_sent(chunk: str) -> str:
-                    nonlocal last_sse_sent_s
+                    nonlocal last_sse_sent_s, first_delta_marked
                     last_sse_sent_s = time.perf_counter()
+                    if not first_delta_marked and _sse_chunk_carries_visible_delta(
+                        chunk
+                    ):
+                        # The client's TTFT ends at its first non-empty
+                        # content, reasoning or tool-call delta, whichever
+                        # path writes it (a tool call held until its markup
+                        # is whole goes out after the engine's first token).
+                        first_delta_marked = True
+                        ttft_clock.mark("first_delta_sent")
                     if _STREAM_CENSUS_DIR is not None:
                         _stream_census_record(
                             response_id,
@@ -29160,7 +38996,8 @@ def create_app(state: ServerState) -> FastAPI:
                 }
                 yield mark_sse_sent(f"data: {json.dumps(first)}\n\n")
 
-                queue = _LoopFedStreamQueue(asyncio.get_running_loop())
+                stream_loop = asyncio.get_running_loop()
+                queue = _LoopFedStreamQueue(stream_loop)
                 cancel_event = _AttributedCancelEvent()
                 # Register this request in the dashboard's in-flight registry
                 # so external cancel (`POST /v1/mtplx/cancel/{id}`) can flip
@@ -29186,15 +39023,25 @@ def create_app(state: ServerState) -> FastAPI:
                     stream=True,
                 )
                 decoder = _IncrementalTokenDecoder(state.runtime.tokenizer)
-                splitter = _stream_splitter_for_state(
-                    state,
-                    thinking_enabled=thinking_enabled,
-                    recover_unclosed_reasoning_as_content=False,
-                    start_inside_thinking=not aime_visible_working,
-                    # No declared tools: raw tool-call XML must not stream
-                    # to the user as visible content (#160).
-                    suppress_orphan_tool_markup=not tools_active,
-                )
+
+                def new_stream_splitter() -> Any:
+                    return _stream_splitter_for_state(
+                        state,
+                        thinking_enabled=thinking_enabled,
+                        recover_unclosed_reasoning_as_content=False,
+                        start_inside_thinking=not aime_visible_working,
+                        # No declared tools: raw tool-call XML must not stream
+                        # to the user as visible content (#160).
+                        suppress_orphan_tool_markup=not tools_active,
+                        # Declared names let the splitter tell a real call
+                        # from tool markup the model is only quoting in its
+                        # thinking.
+                        tool_names=(
+                            _tool_names(tool_specs) if tools_active else None
+                        ),
+                    )
+
+                splitter = new_stream_splitter()
                 # Client stop sequences gate the visible content channel.
                 # Forced final-answer turns own their visibility through the
                 # buffered marker path, so they bypass stop monitoring (the
@@ -29217,6 +39064,10 @@ def create_app(state: ServerState) -> FastAPI:
                     )
 
                 stream_interval = max(1, int(state.args.stream_interval))
+                pacer_enabled = _stream_pacer_enabled()
+                pacer_min_tokens = _stream_pacer_min_tokens()
+                pacer_gap_ema_s = 0.0
+                pacer_last_batch_s = 0.0
                 content_tool_translator = (
                     _ToolAwareContentStreamTranslator(
                         tools=tool_specs,
@@ -29225,10 +39076,7 @@ def create_app(state: ServerState) -> FastAPI:
                         repair_unclosed_complete=(
                             str(raw_request.url.path or "") != "/v1/messages"
                         ),
-                        suppress_tool_call_preamble=_is_hermes_client(
-                            headers=headers,
-                            metadata=metadata,
-                        ),
+                        suppress_tool_call_preamble=suppress_stream_tool_preamble,
                     )
                     # Forced final-answer turns stream sanitized visible text
                     # through the buffered marker path; the tool-call
@@ -29289,6 +39137,65 @@ def create_app(state: ServerState) -> FastAPI:
                         request_id=response_id,
                         session_id=session_id,
                         payload=progress,
+                    )
+
+                def served_retry_prompt_ids(
+                    repair_messages: list[ChatMessage],
+                    template_observability: dict[str, Any],
+                ) -> tuple[list[int] | None, dict[str, Any]]:
+                    """A recovery pass's prompt on the ids this request was
+                    served, with the repair turn in place of the generation
+                    prompt (mtplx/server/retry_prompt.py). None when no exact
+                    prompt exists; the caller then keeps its first pass.
+
+                    Both renders take the served encode's arguments, so the
+                    template's own tail is compared like for like. Repair
+                    re-encodes run on the gate's canonical messages: without
+                    allow_committed_reasoning the substituted think interiors
+                    are dropped (audit F11 #5). Everything before the repair
+                    turn comes from the served ids, never from these renders.
+                    """
+
+                    encode_kwargs: dict[str, Any] = {
+                        "enable_thinking": thinking_enabled,
+                        "reasoning_effort": reasoning_effort,
+                        "strip_assistant_reasoning_history": (
+                            state.args.strip_assistant_reasoning_history
+                        ),
+                        "scoped_reasoning_history": _reasoning_history_scoped_active(
+                            state
+                        ),
+                        "preserve_reasoning_history": (
+                            _reasoning_history_preserve_echo_active(state)
+                        ),
+                        "tools": prompt_tool_specs,
+                        "tool_choice": request.tool_choice,
+                        "tool_prompt_mode": template_tool_prompt_mode,
+                    }
+                    plain_ids = _encode_messages(
+                        state.runtime.tokenizer,
+                        messages_for_generation,
+                        allow_committed_reasoning=True,
+                        **encode_kwargs,
+                    )
+                    appended_ids = _encode_messages(
+                        state.runtime.tokenizer,
+                        repair_messages,
+                        template_observability=template_observability,
+                        allow_committed_reasoning=True,
+                        **encode_kwargs,
+                    )
+                    return served_prompt_with_appended_turn(
+                        prompt_ids,
+                        plain_ids,
+                        appended_ids,
+                        served_suffix_ids=(
+                            _encode_rendered_chat_text(
+                                state.runtime.tokenizer, f"{THINK_CLOSE}\n"
+                            )
+                            if aime_visible_working
+                            else ()
+                        ),
                     )
 
                 def maybe_retry_degenerate_read_only_inspection(
@@ -29368,22 +39275,7 @@ def create_app(state: ServerState) -> FastAPI:
                     retry_stats.update(retry_observability)
                     retry_succeeded = bool(retry_text.strip())
                     retry_stats["inspection_empty_retry_succeeded"] = retry_succeeded
-                    if state.last_metrics:
-                        state.last_metrics[-1].update(
-                            {
-                                "inspection_empty_retry_attempted": True,
-                                "inspection_empty_retry_succeeded": retry_succeeded,
-                                "inspection_empty_retry_reason": (
-                                    "empty_tool_fed_read_only_inspection"
-                                ),
-                                "inspection_empty_retry_first_completion_tokens": (
-                                    first_completion_tokens
-                                ),
-                                "inspection_empty_retry_first_decode_tok_s": (
-                                    first_stats.get("decode_tok_s")
-                                ),
-                            }
-                        )
+                    _update_recovery_metrics(state, retry_stats)
                     return retry_generated
 
                 def maybe_retry_degenerate_tool_fed_empty_completion(
@@ -29394,6 +39286,7 @@ def create_app(state: ServerState) -> FastAPI:
                         or read_only_inspection_request
                         or not tool_result_history_present
                         or request.seed is not None
+                        or not _steering_retries_allowed()
                     ):
                         return generated
                     first_text = _strip_mtplx_internal_continuation_markers(
@@ -29403,6 +39296,14 @@ def create_app(state: ServerState) -> FastAPI:
                     )
                     retry_reason = _tool_fed_degenerate_completion_reason(first_text)
                     if retry_reason is None:
+                        return generated
+                    if _tool_fed_retry_is_parsed_call(
+                        state,
+                        first_text,
+                        retry_reason=retry_reason,
+                        thinking_enabled=thinking_enabled,
+                        tool_specs=tool_specs,
+                    ):
                         return generated
                     first_stats = dict(generated.get("stats") or {})
                     repair_messages = list(messages_for_generation)
@@ -29422,28 +39323,19 @@ def create_app(state: ServerState) -> FastAPI:
                         )
                     )
                     repair_observability: dict[str, Any] = {}
-                    repair_prompt_ids = _encode_messages(
-                        state.runtime.tokenizer,
-                        repair_messages,
-                        enable_thinking=thinking_enabled,
-                        reasoning_effort=reasoning_effort,
-                        strip_assistant_reasoning_history=state.args.strip_assistant_reasoning_history,
-                        scoped_reasoning_history=_reasoning_history_scoped_active(
-                            state
-                        ),
-                        preserve_reasoning_history=(
-                            _reasoning_history_preserve_echo_active(state)
-                        ),
-                        tools=tool_specs,
-                        tool_prompt_mode=tool_prompt_mode,
-                        template_observability=repair_observability,
-                        # Repair re-encodes run on the gate's canonical
-                        # messages: without this flag the substituted think
-                        # interiors are dropped and the repair prompt
-                        # re-poisons what canonicalization just fixed
-                        # (audit F11 #5).
-                        allow_committed_reasoning=True,
+                    repair_prompt_ids, retry_prompt = served_retry_prompt_ids(
+                        repair_messages, repair_observability
                     )
+                    if repair_prompt_ids is None:
+                        # A fresh render would drop the committed-token
+                        # repair and re-prefill the conversation from its
+                        # first seam; the first pass stands, and says why.
+                        skipped_stats = generated.setdefault("stats", {})
+                        skipped_stats["tool_fed_empty_retry_skipped"] = str(
+                            retry_prompt.get("reason")
+                        )
+                        _update_recovery_metrics(state, skipped_stats)
+                        return generated
                     retry_observability = dict(request_observability)
                     retry_observability.update(
                         {
@@ -29458,9 +39350,15 @@ def create_app(state: ServerState) -> FastAPI:
                             "tool_fed_empty_retry_prompt_tokens": len(
                                 repair_prompt_ids
                             ),
+                            "tool_fed_empty_retry_reused_prompt_tokens": int(
+                                retry_prompt.get("reused_served_tokens") or 0
+                            ),
                         }
                     )
-                    queue.put(("reset_orphan_stream_guards", None))
+                    # The degenerate attempt is thrown away and the turn is
+                    # generated again from a prompt that re-opens <think>:
+                    # the stream starts over too (guards, decoder, splitter).
+                    queue.put(("discard_stream_attempt", None))
                     retry_generated = _run_generation_dispatched(
                         state,
                         repair_prompt_ids,
@@ -29510,23 +39408,8 @@ def create_app(state: ServerState) -> FastAPI:
                     retry_stats["tool_fed_empty_retry_finish_reason"] = str(
                         retry_generated.get("finish_reason") or "stop"
                     )
-                    if state.last_metrics:
-                        state.last_metrics[-1].update(
-                            {
-                                "tool_fed_empty_retry_attempted": True,
-                                "tool_fed_empty_retry_succeeded": retry_succeeded,
-                                "tool_fed_empty_retry_reason": retry_reason,
-                                "tool_fed_empty_retry_first_completion_tokens": int(
-                                    generated.get("completion_tokens") or 0
-                                ),
-                                "tool_fed_empty_retry_first_decode_tok_s": first_stats.get(
-                                    "decode_tok_s"
-                                ),
-                                "tool_fed_empty_retry_prompt_tokens": len(
-                                    repair_prompt_ids
-                                ),
-                            }
-                        )
+                    retry_generated[_ATTEMPT_PROMPT_IDS_KEY] = repair_prompt_ids
+                    _update_recovery_metrics(state, retry_stats)
                     return retry_generated
 
                 def maybe_repair_tool_fed_reasoning_only_completion(
@@ -29579,17 +39462,19 @@ def create_app(state: ServerState) -> FastAPI:
                     )
                     if not first_text.strip():
                         return generated
-                    # Tool-control markup — even unclosed — belongs to the
-                    # established tool-parse fallback machinery
-                    # (orphan/unclosed_tool_call), not this repair. The
-                    # thinking splitter classifies markup after a pre-opened
-                    # <think> as reasoning, which would otherwise read here
-                    # as a reasoning-only turn.
-                    if any(
-                        marker in first_text
-                        for marker in (
-                            _ThinkingContentStreamSplitter._TOOL_CONTROL_MARKERS
-                        )
+                    # An attempted tool call, even an unclosed one, belongs
+                    # to the established tool-parse fallback machinery
+                    # (orphan/unclosed_tool_call), not this repair. Markup
+                    # the model only QUOTES in its thinking is not an
+                    # attempt: before 2.12.0 any tool tag in the raw text
+                    # stood this repair down, so a turn that quoted
+                    # "</parameter>" from a pasted traceback and then hit
+                    # end-of-turn inside thinking reached the client empty.
+                    if _generated_text_attempts_tool_call(
+                        first_text,
+                        thinking_enabled=thinking_enabled,
+                        start_inside_thinking=not aime_visible_working,
+                        tool_names=_tool_names(tool_specs) if tools_active else None,
                     ):
                         return generated
                     raw_reasoning_text, raw_content_text = _tool_extraction_text_parts(
@@ -29618,9 +39503,15 @@ def create_app(state: ServerState) -> FastAPI:
                     ):
                         return generated
                     first_stats = dict(generated.get("stats") or {})
+                    # Continue the pass from the prompt that generated its
+                    # tokens: after a tool-fed retry that is the retry prompt,
+                    # not the request's own.
+                    attempt_prompt_ids = (
+                        generated.get(_ATTEMPT_PROMPT_IDS_KEY)
+                    ) or prompt_ids
                     repair_prompt_ids = _reasoning_completion_repair_prompt_ids(
                         state.runtime.tokenizer,
-                        prompt_ids,
+                        attempt_prompt_ids,
                         [int(token) for token in generated.get("tokens") or []],
                     )
                     retry_observability = dict(request_observability)
@@ -29718,203 +39609,7 @@ def create_app(state: ServerState) -> FastAPI:
                     retry_stats["reasoning_completion_repair_decode_tok_s"] = (
                         retry_stats.get("decode_tok_s")
                     )
-                    if state.last_metrics:
-                        state.last_metrics[-1].update(
-                            {
-                                "reasoning_completion_repair_attempted": True,
-                                "reasoning_completion_repair_succeeded": (
-                                    retry_succeeded
-                                ),
-                                "reasoning_completion_repair_reason": (
-                                    "tool_fed_reasoning_only_completion"
-                                ),
-                                "reasoning_completion_repair_first_completion_tokens": int(
-                                    generated.get("completion_tokens") or 0
-                                ),
-                                "reasoning_completion_repair_first_decode_tok_s": (
-                                    first_stats.get("decode_tok_s")
-                                ),
-                                "reasoning_completion_repair_prompt_tokens": len(
-                                    repair_prompt_ids
-                                ),
-                            }
-                        )
-                    return retry_generated
-
-                def maybe_retry_stalled_agent_tool_promise(
-                    generated: dict[str, Any],
-                ) -> dict[str, Any]:
-                    if (
-                        not tools_active
-                        or not tool_result_history_present
-                        or request.seed is not None
-                    ):
-                        return generated
-                    raw_text = _strip_mtplx_internal_continuation_markers(
-                        _strip_generated_chat_template_sentinels(
-                            str(generated.get("text") or "")
-                        )
-                    )
-                    if not raw_text.strip():
-                        return generated
-                    raw_reasoning_text, raw_content_text = _tool_extraction_text_parts(
-                        state,
-                        raw_text,
-                        thinking_enabled=thinking_enabled,
-                    )
-                    extraction = omlx_extract_tool_calls_with_thinking(
-                        raw_reasoning_text,
-                        raw_content_text,
-                        state.runtime.tokenizer,
-                        tool_specs,
-                    )
-                    if extraction.tool_calls:
-                        return generated
-                    visible_candidate = (
-                        "\n\n".join(
-                            part.strip()
-                            for part in (raw_reasoning_text, raw_content_text)
-                            if part and part.strip()
-                        )
-                        or raw_text
-                    )
-                    if not _looks_like_stalled_agent_tool_promise(visible_candidate):
-                        return generated
-
-                    repair_messages = list(messages_for_generation)
-                    repair_messages.append(
-                        ChatMessage(
-                            role="user",
-                            content=(
-                                "Continue the active coding task now. Your previous "
-                                "draft ended by promising to inspect, run, edit, or "
-                                "check more work, but it did not include a tool call. "
-                                "If more work is needed, emit exactly one declared "
-                                "tool call now. If no more tool is needed, answer "
-                                'with concrete final results. Do not say "let me" '
-                                "and do not quote MTPLX internal notes."
-                            ),
-                        )
-                    )
-                    repair_observability: dict[str, Any] = {}
-                    repair_prompt_ids = _encode_messages(
-                        state.runtime.tokenizer,
-                        repair_messages,
-                        enable_thinking=thinking_enabled,
-                        reasoning_effort=reasoning_effort,
-                        strip_assistant_reasoning_history=state.args.strip_assistant_reasoning_history,
-                        scoped_reasoning_history=_reasoning_history_scoped_active(
-                            state
-                        ),
-                        preserve_reasoning_history=(
-                            _reasoning_history_preserve_echo_active(state)
-                        ),
-                        tools=tool_specs,
-                        tool_prompt_mode=tool_prompt_mode,
-                        template_observability=repair_observability,
-                        # Repair re-encodes run on the gate's canonical
-                        # messages: without this flag the substituted think
-                        # interiors are dropped and the repair prompt
-                        # re-poisons what canonicalization just fixed
-                        # (audit F11 #5).
-                        allow_committed_reasoning=True,
-                    )
-                    first_stats = dict(generated.get("stats") or {})
-                    retry_observability = dict(request_observability)
-                    retry_observability.update(
-                        {
-                            "stalled_agent_retry_attempted": True,
-                            "stalled_agent_retry_reason": "tool_promise_without_tool_call",
-                            "stalled_agent_retry_first_completion_tokens": int(
-                                generated.get("completion_tokens") or 0
-                            ),
-                            "stalled_agent_retry_first_decode_tok_s": first_stats.get(
-                                "decode_tok_s"
-                            ),
-                            "stalled_agent_retry_prompt_tokens": len(repair_prompt_ids),
-                        }
-                    )
-                    retry_generated = _run_generation_dispatched(
-                        state,
-                        repair_prompt_ids,
-                        batch_key="chat.stream.stalled_agent_retry",
-                        response_id=response_id,
-                        max_tokens=request_max_tokens,
-                        temperature=sampler_temperature,
-                        top_p=sampler_top_p,
-                        top_k=sampler_top_k,
-                        presence_penalty=sampler_presence_penalty,
-                        frequency_penalty=sampler_frequency_penalty,
-                        seed=None,
-                        draft_sampler=request_draft_sampler,
-                        generation_mode=request_generation_mode,
-                        constraint_spec=constraint_spec,
-                        depth=request_depth,
-                        resolved_mtp_depth=effective_request_depth,
-                        token_callback=on_tokens,
-                        session_id=session_id,
-                        cache_miss_reason=cache_miss_reason,
-                        session_restore_mode=session_restore_mode,
-                        session_bank=session_bank_for_generation,
-                        session_template_hash=state.template_hash,
-                        session_draft_head_identity=state.draft_head_identity,
-                        session_policy_fingerprint=session_restore_policy_fingerprint,
-                        background_request=background,
-                        commit_final_state_to_bank=False,
-                        commit_prompt_prefix_to_bank=commit_prompt_prefix,
-                        session_keep_live_ref=session_keep_live_ref,
-                        vision_splice=vision_splice,
-                        request_observability=retry_observability,
-                        prefill_callback=on_prefill,
-                        cancel_event=cancel_event,
-                    )
-                    retry_text = _strip_mtplx_internal_continuation_markers(
-                        _strip_generated_chat_template_sentinels(
-                            str(retry_generated.get("text") or "")
-                        )
-                    )
-                    retry_reasoning, retry_content = _tool_extraction_text_parts(
-                        state,
-                        retry_text,
-                        thinking_enabled=thinking_enabled,
-                    )
-                    retry_extraction = omlx_extract_tool_calls_with_thinking(
-                        retry_reasoning,
-                        retry_content,
-                        state.runtime.tokenizer,
-                        tool_specs,
-                    )
-                    retry_stats = retry_generated.setdefault("stats", {})
-                    retry_stats.update(retry_observability)
-                    retry_succeeded = bool(
-                        retry_extraction.tool_calls
-                    ) or not _looks_like_stalled_agent_tool_promise(retry_text)
-                    retry_stats["stalled_agent_retry_succeeded"] = retry_succeeded
-                    retry_stats["stalled_agent_retry_completion_tokens"] = int(
-                        retry_generated.get("completion_tokens") or 0
-                    )
-                    retry_stats["stalled_agent_retry_finish_reason"] = str(
-                        retry_generated.get("finish_reason") or "stop"
-                    )
-                    if state.last_metrics:
-                        state.last_metrics[-1].update(
-                            {
-                                "stalled_agent_retry_attempted": True,
-                                "stalled_agent_retry_succeeded": retry_succeeded,
-                                "stalled_agent_retry_reason": (
-                                    "tool_promise_without_tool_call"
-                                ),
-                                "stalled_agent_retry_first_completion_tokens": int(
-                                    generated.get("completion_tokens") or 0
-                                ),
-                                "stalled_agent_retry_first_decode_tok_s": first_stats.get(
-                                    "decode_tok_s"
-                                ),
-                                "stalled_agent_retry_prompt_tokens": len(
-                                    repair_prompt_ids
-                                ),
-                            }
-                        )
+                    _update_recovery_metrics(state, retry_stats)
                     return retry_generated
 
                 def maybe_retry_read_only_force_answer(
@@ -29966,25 +39661,22 @@ def create_app(state: ServerState) -> FastAPI:
                         )
                     )
                     repair_observability: dict[str, Any] = {}
-                    repair_prompt_ids = _encode_messages(
-                        state.runtime.tokenizer,
-                        repair_messages,
-                        enable_thinking=thinking_enabled,
-                        reasoning_effort=reasoning_effort,
-                        strip_assistant_reasoning_history=state.args.strip_assistant_reasoning_history,
-                        scoped_reasoning_history=_reasoning_history_scoped_active(
-                            state
-                        ),
-                        preserve_reasoning_history=(
-                            _reasoning_history_preserve_echo_active(state)
-                        ),
-                        tools=None,
-                        tool_prompt_mode=tool_prompt_mode,
-                        template_observability=repair_observability,
-                        # Same committed-reasoning preservation as the other
-                        # repair encodes (audit F11 #5).
-                        allow_committed_reasoning=True,
+                    # The served tool contract stays in the prompt: this turn
+                    # was prefilled with it, and the repair turn is a pure
+                    # suffix that closes the tools in words (the policy's own
+                    # prefix-stable rule for forced answers). Rendering it
+                    # without tools re-read the whole conversation from the
+                    # system prompt on.
+                    repair_prompt_ids, retry_prompt = served_retry_prompt_ids(
+                        repair_messages, repair_observability
                     )
+                    if repair_prompt_ids is None:
+                        skipped_stats = generated.setdefault("stats", {})
+                        skipped_stats["read_only_force_answer_retry_skipped"] = str(
+                            retry_prompt.get("reason")
+                        )
+                        _update_recovery_metrics(state, skipped_stats)
+                        return generated
                     first_stats = dict(generated.get("stats") or {})
                     retry_observability = dict(request_observability)
                     retry_observability.update(
@@ -30001,6 +39693,9 @@ def create_app(state: ServerState) -> FastAPI:
                             ),
                             "read_only_force_answer_retry_prompt_tokens": len(
                                 repair_prompt_ids
+                            ),
+                            "read_only_force_answer_retry_reused_prompt_tokens": int(
+                                retry_prompt.get("reused_served_tokens") or 0
                             ),
                         }
                     )
@@ -30057,28 +39752,217 @@ def create_app(state: ServerState) -> FastAPI:
                     retry_stats["read_only_force_answer_retry_finish_reason"] = str(
                         retry_generated.get("finish_reason") or "stop"
                     )
-                    if state.last_metrics:
-                        state.last_metrics[-1].update(
-                            {
-                                "read_only_force_answer_retry_attempted": True,
-                                "read_only_force_answer_retry_succeeded": (
-                                    retry_succeeded
-                                ),
-                                "read_only_force_answer_retry_reason": (
-                                    "toolish_draft_after_tools_closed"
-                                ),
-                                "read_only_force_answer_retry_first_completion_tokens": int(
-                                    generated.get("completion_tokens") or 0
-                                ),
-                                "read_only_force_answer_retry_first_decode_tok_s": (
-                                    first_stats.get("decode_tok_s")
-                                ),
-                                "read_only_force_answer_retry_prompt_tokens": len(
-                                    repair_prompt_ids
-                                ),
-                            }
-                        )
+                    _update_recovery_metrics(state, retry_stats)
                     return retry_generated
+
+                def finish_released_commit(
+                    generated: dict[str, Any],
+                    postcommit: dict[str, Any],
+                    *,
+                    assistant_history_content: str,
+                    assistant_tool_calls: list[dict[str, Any]] | None,
+                ) -> None:
+                    """The generation-final commit did not store this turn: commit
+                    the prompt prefix and schedule the idle retokenized postcommit.
+
+                    Runs on the event loop before the terminal frame, or on the
+                    stream worker after it when the frame went out first.
+                    """
+                    prompt_prefix_boundary_kind = (
+                        "tool_call_prompt_prefix"
+                        if assistant_tool_calls
+                        else "postcommit_prompt_prefix"
+                    )
+                    # An image turn commits the keyed view of its prompt
+                    # (never raw pad ids, which alias other pixels) or
+                    # nothing.
+                    _frontier_ids = (
+                        None
+                        if read_only_force_answer_contract_active
+                        else _session_frontier_ids(prompt_ids, vision_splice)
+                    )
+                    if _frontier_ids is None:
+                        prompt_prefix_commit_info = {
+                            "committed": False,
+                            "reason": (
+                                "transient_generation_contract"
+                                if read_only_force_answer_contract_active
+                                else "vision_session_frontier_skip"
+                            ),
+                            "prefix_len": int(
+                                getattr(session, "prefix_len", 0) or 0
+                            ),
+                            "boundary_kind": prompt_prefix_boundary_kind,
+                        }
+                        prompt_prefix_len = int(
+                            prompt_prefix_commit_info["prefix_len"]
+                        )
+                    else:
+                        # The trailing tool-result continuation
+                        # hint is transient: the client never
+                        # echoes it, so a committed stream that
+                        # includes it can never be extended by
+                        # any future prompt (strict prefix rule)
+                        # - the committed frontier froze exactly
+                        # there (2026-08-21: 15,389 while the
+                        # true stream passed 76k). Commit only
+                        # the stable prefix; the hint's KV stays
+                        # live for this turn regardless.
+                        _stable_prefix = template_observability.get(
+                            "stable_prefix_len"
+                        )
+                        _prefix_commit_ids = _frontier_ids
+                        if (
+                            isinstance(_stable_prefix, int)
+                            and 0 < _stable_prefix < len(prompt_ids)
+                        ):
+                            from mtplx.vision.splice import (
+                                image_safe_restore_len,
+                            )
+
+                            # A frontier never ends inside an image.
+                            _prefix_commit_ids = _frontier_ids[
+                                :image_safe_restore_len(
+                                    _frontier_ids,
+                                    _stable_prefix,
+                                    reforwards_last_token=False,
+                                )
+                            ]
+                        prompt_prefix_commit = session.commit_prompt_prefix(
+                            prompt_ids=_prefix_commit_ids,
+                            finish_reason=str(
+                                generated.get("finish_reason") or "stop"
+                            ),
+                            boundary_kind=prompt_prefix_boundary_kind,
+                        )
+                        prompt_prefix_commit_info = {
+                            "committed": bool(
+                                prompt_prefix_commit.committed
+                            ),
+                            "reason": prompt_prefix_commit.reason,
+                            "prefix_len": int(
+                                prompt_prefix_commit.prefix_len
+                            ),
+                            "boundary_kind": prompt_prefix_boundary_kind,
+                        }
+                        prompt_prefix_len = int(
+                            prompt_prefix_commit.prefix_len
+                        )
+                    generated["stats"][
+                        "session_prompt_prefix_commit"
+                    ] = prompt_prefix_commit_info
+                    unsafe_reason = str(
+                        postcommit.get("reason") or "unsafe_history"
+                    )
+                    postcommit_snapshot = (
+                        _skipped_idle_postcommit_snapshot(
+                            state=state,
+                            unsafe_reason=unsafe_reason,
+                            assistant_tool_calls=assistant_tool_calls,
+                            prompt_prefix_len=(prompt_prefix_len),
+                        )
+                    )
+                    if postcommit_snapshot is not None:
+                        postcommit_snapshot = (
+                            _attach_skipped_postcommit_cleanup(
+                                state,
+                                postcommit_snapshot,
+                            )
+                        )
+                    else:
+                        postcommit_snapshot = _schedule_idle_postcommit_snapshot(
+                            state,
+                            session_id=session_id,
+                            messages=raw_messages_for_postcommit,
+                            assistant_content=(
+                                assistant_history_content
+                            ),
+                            assistant_tool_calls=assistant_tool_calls,
+                            thinking_enabled=thinking_enabled,
+                            reasoning_effort=reasoning_effort,
+                            policy_fingerprint=postcommit_policy_fingerprint,
+                            unsafe_reason=unsafe_reason,
+                            tool_specs=postcommit_tool_specs,
+                            session=session,
+                            expected_session_revision=getattr(
+                                session, "revision", None
+                            ),
+                            keep_live_ref=session_keep_live_ref,
+                            tool_prompt_mode=postcommit_tool_prompt_mode,
+                            strip_tool_call_preamble_text=strip_tool_call_preamble_text,
+                            committed_stream_ids=[
+                                int(token) for token in prompt_ids
+                            ]
+                            + [
+                                int(token)
+                                for token in (
+                                    generated.get("tokens") or []
+                                )
+                            ],
+                        )
+                    generated["stats"][
+                        "session_postcommit_snapshot"
+                    ] = postcommit_snapshot
+
+                def hand_off_commit(
+                    kind: str,
+                    generated: dict[str, Any],
+                    postcommit: dict[str, Any] | None,
+                ) -> None:
+                    """Give the commit's outcome to the stream, or, when the
+                    terminal frame already went out, finish it here on the
+                    worker and land the outcome in this request's row."""
+
+                    if not commit_state.get("early"):
+                        if kind == "committed":
+                            queue.put(("committed", generated))
+                        else:
+                            queue.put(
+                                (
+                                    "released",
+                                    {"generated": generated, "postcommit": postcommit},
+                                )
+                            )
+                        return
+                    if kind == "released":
+                        finish_released_commit(
+                            generated,
+                            postcommit or {},
+                            assistant_history_content=str(
+                                commit_state.get("assistant_history_content") or ""
+                            ),
+                            assistant_tool_calls=commit_state.get(
+                                "assistant_tool_calls"
+                            ),
+                        )
+                    tail_stats = generated.get("stats") or {}
+                    outcome = {
+                        key: tail_stats[key]
+                        for key in (
+                            "session_postcommit_snapshot",
+                            "session_prompt_prefix_commit",
+                        )
+                        if key in tail_stats
+                    }
+                    commit_state["tail_outcome"] = outcome
+                    try:
+                        # Queued before the tail ends, so a request that
+                        # waited for the tail runs after the row is updated.
+                        stream_loop.call_soon_threadsafe(
+                            _merge_response_tail_into_metrics,
+                            state,
+                            response_id,
+                            outcome,
+                        )
+                    except RuntimeError:
+                        # The loop is closed (server shutdown).
+                        pass
+                recovery_steps = [
+                    maybe_retry_degenerate_read_only_inspection,
+                    maybe_retry_degenerate_tool_fed_empty_completion,
+                    maybe_repair_tool_fed_reasoning_only_completion,
+                    maybe_retry_read_only_force_answer,
+                ]
 
                 def worker() -> None:
                     try:
@@ -30120,24 +40004,15 @@ def create_app(state: ServerState) -> FastAPI:
                                     mtp_batch_finalize_ownership
                                 ),
                             )
-                            generated = maybe_retry_degenerate_read_only_inspection(
-                                generated
-                            )
-                            generated = (
-                                maybe_retry_degenerate_tool_fed_empty_completion(
-                                    generated
-                                )
-                            )
-                            generated = maybe_repair_tool_fed_reasoning_only_completion(
-                                generated
-                            )
-                            generated = maybe_retry_read_only_force_answer(generated)
-                            generated = maybe_retry_stalled_agent_tool_promise(
-                                generated
+                            generated = _run_stream_recovery_chain(
+                                state, generated, recovery_steps
                             )
                         else:
                             with state.sessions.generation_slot(
-                                session, source=session_source
+                                session,
+                                source=session_source,
+                                cancel_event=cancel_event,
+                                handoff_out=session_cancel_handoff,
                             ) as acquired_session:
                                 adopt_forked_session(acquired_session)
                                 generated = _run_generation_dispatched(
@@ -30176,24 +40051,8 @@ def create_app(state: ServerState) -> FastAPI:
                                         mtp_batch_finalize_ownership
                                     ),
                                 )
-                                generated = maybe_retry_degenerate_read_only_inspection(
-                                    generated
-                                )
-                                generated = (
-                                    maybe_retry_degenerate_tool_fed_empty_completion(
-                                        generated
-                                    )
-                                )
-                                generated = (
-                                    maybe_repair_tool_fed_reasoning_only_completion(
-                                        generated
-                                    )
-                                )
-                                generated = maybe_retry_read_only_force_answer(
-                                    generated
-                                )
-                                generated = maybe_retry_stalled_agent_tool_promise(
-                                    generated
+                                generated = _run_stream_recovery_chain(
+                                    state, generated, recovery_steps
                                 )
                                 queue.put(("done", generated))
                                 commit_event.wait()
@@ -30201,7 +40060,7 @@ def create_app(state: ServerState) -> FastAPI:
                                     assistant_history_content = str(
                                         commit_state.get("assistant_history_content")
                                         or ""
-                                    ) or (
+                                    ) if "assistant_history_content" in commit_state else (
                                         _normalize_reasoning_tags_for_state(
                                             state,
                                             str(generated["text"]),
@@ -30238,7 +40097,7 @@ def create_app(state: ServerState) -> FastAPI:
                                                 tool_specs=postcommit_tool_specs,
                                                 keep_live_ref=session_keep_live_ref,
                                                 tool_prompt_mode=postcommit_tool_prompt_mode,
-                                                strip_tool_call_preamble_text=opencode_client,
+                                                strip_tool_call_preamble_text=strip_tool_call_preamble_text,
                                                 committed_stream_ids=(
                                                     stream_committed_stream
                                                 ),
@@ -30271,20 +40130,12 @@ def create_app(state: ServerState) -> FastAPI:
                                             tool_specs=postcommit_tool_specs,
                                             keep_live_ref=session_keep_live_ref,
                                             tool_prompt_mode=postcommit_tool_prompt_mode,
-                                            strip_tool_call_preamble_text=opencode_client,
+                                            strip_tool_call_preamble_text=strip_tool_call_preamble_text,
                                         )
                                         generated["stats"][
                                             "session_postcommit_snapshot"
                                         ] = postcommit
-                                        queue.put(
-                                            (
-                                                "released",
-                                                {
-                                                    "generated": generated,
-                                                    "postcommit": postcommit,
-                                                },
-                                            )
-                                        )
+                                        hand_off_commit("released", generated, postcommit)
                                         return
                                     else:
                                         postcommit = _submit_foreground_model_work(
@@ -30308,7 +40159,7 @@ def create_app(state: ServerState) -> FastAPI:
                                                     tool_specs=postcommit_tool_specs,
                                                     keep_live_ref=session_keep_live_ref,
                                                     tool_prompt_mode=postcommit_tool_prompt_mode,
-                                                    strip_tool_call_preamble_text=opencode_client,
+                                                    strip_tool_call_preamble_text=strip_tool_call_preamble_text,
                                                 )
                                             ),
                                             batch_key=(
@@ -30320,32 +40171,28 @@ def create_app(state: ServerState) -> FastAPI:
                                             generated["stats"][
                                                 "session_postcommit_snapshot"
                                             ] = postcommit
-                                            queue.put(
-                                                (
-                                                    "released",
-                                                    {
-                                                        "generated": generated,
-                                                        "postcommit": postcommit,
-                                                    },
-                                                )
+                                            hand_off_commit(
+                                                "released", generated, postcommit
                                             )
                                             return
                                     generated["stats"][
                                         "session_postcommit_snapshot"
                                     ] = postcommit
-                                    if vision_splice is None:
-                                        # Vision frontiers alias different
-                                        # pixels behind identical pad ids;
-                                        # bank lane (surrogate keys) only.
+                                    # An image turn commits the keyed view
+                                    # of its prompt, never raw pad ids.
+                                    frontier_prompt_ids = _session_frontier_ids(
+                                        prompt_ids, vision_splice
+                                    )
+                                    if frontier_prompt_ids is not None:
                                         session.commit(
-                                            prompt_ids=prompt_ids,
+                                            prompt_ids=frontier_prompt_ids,
                                             generated_ids=generated["tokens"],
                                             finish_reason=generated.get(
                                                 "finish_reason", "stop"
                                             ),
                                             nbytes=int(postcommit.get("nbytes") or 0),
                                         )
-                                    queue.put(("committed", generated))
+                                    hand_off_commit("committed", generated, postcommit)
                                 else:
                                     queue.put(("released", None))
                                 return
@@ -30364,9 +40211,22 @@ def create_app(state: ServerState) -> FastAPI:
                             _safe_stdout_print(
                                 f"[mtplx] async session postcommit failed: {exc!r}"
                             )
-                        queue.put(("error", exc))
+                        if commit_state.get("early"):
+                            commit_state["tail_outcome"] = {
+                                "error": f"{type(exc).__name__}: {exc}"
+                            }
+                        queue.put(_stream_error_queue_item(exc))
                     else:
                         queue.put(("done", generated))
+                    finally:
+                        # After the generation slot was released: the next
+                        # request of this session may now read and take it.
+                        tail = commit_state.get("tail")
+                        tail_session = commit_state.get("tail_session")
+                        if tail is not None and tail_session is not None:
+                            tail_session.end_response_tail(
+                                tail, commit_state.get("tail_outcome")
+                            )
 
                 generation_future: Future = Future()
 
@@ -30374,7 +40234,7 @@ def create_app(state: ServerState) -> FastAPI:
                     try:
                         worker()
                     except BaseException as exc:
-                        queue.put(("error", exc))
+                        queue.put(_stream_error_queue_item(exc))
                         if not generation_future.done():
                             generation_future.set_exception(exc)
                     else:
@@ -30435,14 +40295,29 @@ def create_app(state: ServerState) -> FastAPI:
                         # Shed caches + honest 507 instead of an anonymous
                         # RuntimeError 500; the daemon stays up (#348).
                         exc = _allocation_failure_http_exception(state, exc)
+                    error_detail_payload = None
                     if isinstance(exc, HTTPException):
-                        message = str(exc.detail)
+                        message = _http_exception_message(exc)
+                        error_detail_payload = _http_exception_detail_payload(exc)
                         status_code = exc.status_code
                         error_code = (
                             "insufficient_memory"
                             if status_code == 507
                             else type(exc).__name__
                         )
+                    elif _is_non_finite_logits(exc):
+                        try:
+                            _failed_session = session_id
+                        except NameError:  # lane without a session binding
+                            _failed_session = None
+                        message = _non_finite_logits_failure(
+                            state,
+                            exc,
+                            request_id=response_id,
+                            session_id=_failed_session,
+                        )
+                        status_code = 500
+                        error_code = "non_finite_logits"
                     else:
                         message = str(exc)
                         status_code = 500
@@ -30459,6 +40334,7 @@ def create_app(state: ServerState) -> FastAPI:
                             message,
                             status_code=status_code,
                             code=error_code,
+                            detail=error_detail_payload,
                         ),
                     }
                     return f"data: {json.dumps(payload)}\n\n"
@@ -30537,10 +40413,14 @@ def create_app(state: ServerState) -> FastAPI:
                 streamed_token_times: list[float] = []
                 streamed_progress_tokens = 0
                 streamed_decode_started_s: float | None = None
+                # Rate of the phase the answer is in (reasoning, answer, tool
+                # call), for the live gauge; receipts keep the cumulative rate.
+                stream_phase_meter = PhaseRateMeter()
                 streamed_assistant_tool_calls: list[dict[str, Any]] | None = None
                 streamed_tool_deltas_emitted = False
                 early_tool_cancel_used = False
                 pending_tool_cancel_started_s: float | None = None
+                hidden_tool_guard_armed = _stream_hidden_tool_guard_enabled()
                 hidden_tool_guard_started_s: float | None = None
                 hidden_tool_guard_started_tokens: int | None = None
                 buffer_read_only_force_answer_stream = bool(
@@ -30859,6 +40739,7 @@ def create_app(state: ServerState) -> FastAPI:
                     tokens: list[int],
                     *,
                     force: bool = False,
+                    coalesce: bool = True,
                 ) -> list[tuple[str, str]]:
                     pending_stream_tokens.extend(tokens)
                     chunks: list[tuple[str, str]] = []
@@ -30878,8 +40759,9 @@ def create_app(state: ServerState) -> FastAPI:
                         )
                     # One committed verify step (or one force-drain) emits
                     # one write per channel run, not one per token — see
-                    # _coalesce_stream_fields.
-                    return _coalesce_stream_fields(chunks)
+                    # _coalesce_stream_fields. The release pacer asks for the
+                    # per-token pieces and paces them itself.
+                    return _coalesce_stream_fields(chunks) if coalesce else chunks
 
                 def streamed_history_content() -> str:
                     # Always capture the natural-language portion of the
@@ -30911,6 +40793,7 @@ def create_app(state: ServerState) -> FastAPI:
 
                 stream_cancelled_by_client = False
                 cancelled_metric_recorded = False
+                stream_error_item: BaseException | None = None
                 for field, text in splitter.start():
                     if text:
                         for chunk in stream_content_delta_chunks(field, text):
@@ -31111,10 +40994,14 @@ def create_app(state: ServerState) -> FastAPI:
                                     len(stream_tokens),
                                     token_timestamp_s,
                                 )
+                                stream_phase_meter.observe(
+                                    len(stream_tokens), token_timestamp_s
+                                )
                                 progress_payload = _stream_progress_payload(
                                     completion_tokens=streamed_progress_tokens,
                                     decode_started_s=streamed_decode_started_s,
                                     now_s=token_timestamp_s,
+                                    phase_meter=stream_phase_meter,
                                 )
                                 progress_payload["request_id"] = response_id
                                 progress_payload["session_id"] = session_id
@@ -31131,19 +41018,63 @@ def create_app(state: ServerState) -> FastAPI:
                                         progress_chunk(published_progress)
                                     )
                             if not buffer_read_only_force_answer_stream:
-                                for field, text in drain_stream_tokens(stream_tokens):
+                                if pacer_enabled and stream_tokens:
+                                    if pacer_last_batch_s > 0:
+                                        gap = min(
+                                            1.0,
+                                            max(0.001, token_timestamp_s - pacer_last_batch_s),
+                                        )
+                                        pacer_gap_ema_s = (
+                                            gap
+                                            if pacer_gap_ema_s <= 0
+                                            else pacer_gap_ema_s * 0.7 + gap * 0.3
+                                        )
+                                    pacer_last_batch_s = token_timestamp_s
+                                pieces = drain_stream_tokens(
+                                    stream_tokens, coalesce=not pacer_enabled
+                                )
+                                pace_dt = 0.0
+                                if pacer_enabled:
+                                    if len(pieces) >= pacer_min_tokens:
+                                        pace_dt = _stream_pacer_interval(
+                                            len(pieces), pacer_gap_ema_s
+                                        )
+                                    else:
+                                        pieces = _coalesce_stream_fields(pieces)
+                                for index, (field, text) in enumerate(pieces):
+                                    if pace_dt > 0 and index:
+                                        if cancel_event.is_set() or (
+                                            stop_monitor is not None
+                                            and stop_monitor.stopped
+                                        ):
+                                            pace_dt = 0.0
+                                        else:
+                                            await asyncio.sleep(pace_dt)
                                     for chunk in stream_content_delta_chunks(
                                         field, text
                                     ):
                                         yield mark_sse_sent(chunk)
                             else:
-                                for _field, text in drain_stream_tokens(stream_tokens):
+                                pieces = drain_stream_tokens(stream_tokens)
+                                for _field, text in pieces:
                                     for chunk in stream_read_only_force_answer_text(
                                         text
                                     ):
                                         yield mark_sse_sent(chunk)
+                            if stream_tokens:
+                                stream_phase_meter.note_phase(
+                                    decode_phase_for_fields(
+                                        (field for field, _text in pieces),
+                                        tool_call_open=bool(
+                                            content_tool_translator is not None
+                                            and content_tool_translator.buffering_tool_call
+                                        ),
+                                    ),
+                                    token_timestamp_s,
+                                )
                             if (
-                                content_tool_translator is not None
+                                hidden_tool_guard_armed
+                                and content_tool_translator is not None
                                 and content_tool_translator.buffering_tool_call
                                 and not streamed_tool_deltas_emitted
                                 and not content_tool_translator.tool_argument_in_progress
@@ -31652,6 +41583,27 @@ def create_app(state: ServerState) -> FastAPI:
                                 commit_state["retokenize_inline"] = (
                                     state.args.session_postcommit_mode == "inline"
                                 )
+                                early_terminal_frame = bool(
+                                    not commit_state["retokenize_inline"]
+                                    and _stream_terminal_frame_before_commit_enabled()
+                                    and _session_named_by_client(session_source)
+                                    and hasattr(session, "begin_response_tail")
+                                )
+                                if early_terminal_frame:
+                                    # The frame goes out now. The worker keeps
+                                    # the result it built and commits it; this
+                                    # stream renders its own copy, so the two
+                                    # threads never write one stats dict.
+                                    generated = {
+                                        **generated,
+                                        "stats": dict(generated.get("stats") or {}),
+                                    }
+                                    generated["stats"][
+                                        "session_postcommit_snapshot"
+                                    ] = dict(_RESPONSE_TAIL_SNAPSHOT_MARKER)
+                                    commit_state["tail_session"] = session
+                                    commit_state["tail"] = session.begin_response_tail()
+                                    commit_state["early"] = True
                                 commit_state["commit"] = True
                                 commit_event.set()
                                 # Bounded commit wait (#F34): the session
@@ -31668,13 +41620,48 @@ def create_app(state: ServerState) -> FastAPI:
                                 commit_wait_probe = _OwnerStallProbe(
                                     deadline_s=STREAM_STALL_DEADLINE_S
                                 )
-                                while True:
+                                commit_wait_started_s = time.perf_counter()
+                                commit_kind, commit_item = "after_response", None
+                                while not early_terminal_frame:
                                     try:
                                         commit_kind, commit_item = await queue.get(
                                             0.25
                                         )
                                     except Empty:
                                         now_s = time.perf_counter()
+                                        if (
+                                            STREAM_COMMIT_WAIT_MAX_S > 0
+                                            and now_s - commit_wait_started_s
+                                            >= STREAM_COMMIT_WAIT_MAX_S
+                                        ):
+                                            # #425: the owner is alive but busy
+                                            # with someone else's prefill and
+                                            # our postcommit is queued behind
+                                            # it. Close the stream now; the
+                                            # snapshot lands when the owner
+                                            # reaches it.
+                                            waited_s = now_s - commit_wait_started_s
+                                            _log_stream_commit_wait_deferred(
+                                                state,
+                                                response_id=response_id,
+                                                session_id=session_id,
+                                                waited_s=waited_s,
+                                                streamed_tokens=(
+                                                    streamed_progress_tokens
+                                                ),
+                                            )
+                                            commit_kind = "released"
+                                            commit_item = {
+                                                "generated": generated,
+                                                "postcommit": {
+                                                    "stored": False,
+                                                    "deferred": (
+                                                        "stream_commit_wait_deadline"
+                                                    ),
+                                                    "waited_s": round(waited_s, 3),
+                                                },
+                                            }
+                                            break
                                         frozen_for_s = commit_wait_probe.observe(
                                             now_s
                                         )
@@ -31737,6 +41724,11 @@ def create_app(state: ServerState) -> FastAPI:
                                     break
                                 if commit_kind == "committed":
                                     generated = commit_item
+                                elif commit_kind == "after_response":
+                                    # The worker commits after the frame and
+                                    # lands the outcome in this request's
+                                    # metrics row.
+                                    pass
                                 elif commit_kind == "error":
                                     yield mark_sse_sent(error_chunk(commit_item))
                                     yield mark_sse_sent("data: [DONE]\n\n")
@@ -31752,120 +41744,14 @@ def create_app(state: ServerState) -> FastAPI:
                                     )
                                     generated = release.get("generated") or generated
                                     postcommit = release.get("postcommit") or {}
-                                    prompt_prefix_boundary_kind = (
-                                        "tool_call_prompt_prefix"
-                                        if assistant_tool_calls
-                                        else "postcommit_prompt_prefix"
+                                    finish_released_commit(
+                                        generated,
+                                        postcommit,
+                                        assistant_history_content=(
+                                            assistant_history_content
+                                        ),
+                                        assistant_tool_calls=assistant_tool_calls,
                                     )
-                                    if read_only_force_answer_contract_active:
-                                        prompt_prefix_commit_info = {
-                                            "committed": False,
-                                            "reason": "transient_generation_contract",
-                                            "prefix_len": int(
-                                                getattr(session, "prefix_len", 0) or 0
-                                            ),
-                                            "boundary_kind": prompt_prefix_boundary_kind,
-                                        }
-                                        prompt_prefix_len = int(
-                                            prompt_prefix_commit_info["prefix_len"]
-                                        )
-                                    else:
-                                        # The trailing tool-result continuation
-                                        # hint is transient: the client never
-                                        # echoes it, so a committed stream that
-                                        # includes it can never be extended by
-                                        # any future prompt (strict prefix rule)
-                                        # - the committed frontier froze exactly
-                                        # there (2026-08-21: 15,389 while the
-                                        # true stream passed 76k). Commit only
-                                        # the stable prefix; the hint's KV stays
-                                        # live for this turn regardless.
-                                        _stable_prefix = template_observability.get(
-                                            "stable_prefix_len"
-                                        )
-                                        _prefix_commit_ids = prompt_ids
-                                        if (
-                                            isinstance(_stable_prefix, int)
-                                            and 0 < _stable_prefix < len(prompt_ids)
-                                        ):
-                                            _prefix_commit_ids = prompt_ids[
-                                                :_stable_prefix
-                                            ]
-                                        prompt_prefix_commit = session.commit_prompt_prefix(
-                                            prompt_ids=_prefix_commit_ids,
-                                            finish_reason=str(
-                                                generated.get("finish_reason") or "stop"
-                                            ),
-                                            boundary_kind=prompt_prefix_boundary_kind,
-                                        )
-                                        prompt_prefix_commit_info = {
-                                            "committed": bool(
-                                                prompt_prefix_commit.committed
-                                            ),
-                                            "reason": prompt_prefix_commit.reason,
-                                            "prefix_len": int(
-                                                prompt_prefix_commit.prefix_len
-                                            ),
-                                            "boundary_kind": prompt_prefix_boundary_kind,
-                                        }
-                                        prompt_prefix_len = int(
-                                            prompt_prefix_commit.prefix_len
-                                        )
-                                    generated["stats"][
-                                        "session_prompt_prefix_commit"
-                                    ] = prompt_prefix_commit_info
-                                    unsafe_reason = str(
-                                        postcommit.get("reason") or "unsafe_history"
-                                    )
-                                    postcommit_snapshot = (
-                                        _skipped_idle_postcommit_snapshot(
-                                            state=state,
-                                            unsafe_reason=unsafe_reason,
-                                            assistant_tool_calls=assistant_tool_calls,
-                                            prompt_prefix_len=(prompt_prefix_len),
-                                        )
-                                    )
-                                    if postcommit_snapshot is not None:
-                                        postcommit_snapshot = (
-                                            _attach_skipped_postcommit_cleanup(
-                                                state,
-                                                postcommit_snapshot,
-                                            )
-                                        )
-                                    else:
-                                        postcommit_snapshot = _schedule_idle_postcommit_snapshot(
-                                            state,
-                                            session_id=session_id,
-                                            messages=raw_messages_for_postcommit,
-                                            assistant_content=(
-                                                assistant_history_content
-                                            ),
-                                            assistant_tool_calls=assistant_tool_calls,
-                                            thinking_enabled=thinking_enabled,
-                                            reasoning_effort=reasoning_effort,
-                                            policy_fingerprint=postcommit_policy_fingerprint,
-                                            unsafe_reason=unsafe_reason,
-                                            tool_specs=postcommit_tool_specs,
-                                            session=session,
-                                            expected_session_revision=getattr(
-                                                session, "revision", None
-                                            ),
-                                            keep_live_ref=session_keep_live_ref,
-                                            tool_prompt_mode=postcommit_tool_prompt_mode,
-                                            strip_tool_call_preamble_text=opencode_client,
-                                            committed_stream_ids=[
-                                                int(token) for token in prompt_ids
-                                            ]
-                                            + [
-                                                int(token)
-                                                for token in (
-                                                    generated.get("tokens") or []
-                                                )
-                                            ],
-                                        )
-                                    generated["stats"][
-                                        "session_postcommit_snapshot"
-                                    ] = postcommit_snapshot
                                 else:
                                     yield mark_sse_sent(
                                         error_chunk(
@@ -31913,8 +41799,9 @@ def create_app(state: ServerState) -> FastAPI:
                                 generated["stats"]["content_empty_reason"] = (
                                     "truncated_inside_reasoning"
                                 )
-                            if state.last_metrics:
-                                state.last_metrics[-1]["reasoning_reentries"] = (
+                            metric = _metric_for_request(state, response_id)
+                            if metric is not None:
+                                metric["reasoning_reentries"] = (
                                     splitter.reentry_count
                                 )
                             footer = (
@@ -31922,7 +41809,11 @@ def create_app(state: ServerState) -> FastAPI:
                                 if _stats_footer_allowed(state, headers, metadata)
                                 else ""
                             )
-                            if footer and not assistant_tool_calls:
+                            if (
+                                footer
+                                and not assistant_tool_calls
+                                and not request.suppress_stats_footer
+                            ):
                                 # The footer is server-injected, not model
                                 # output: bypass stop monitoring so a stop
                                 # string like "\n\n" can neither suppress it
@@ -31935,6 +41826,21 @@ def create_app(state: ServerState) -> FastAPI:
                                     yield mark_sse_sent(chunk)
                             break
                         elif kind == "reset_orphan_stream_guards":
+                            reset_orphan_stream_guards()
+                            continue
+                        elif kind == "discard_stream_attempt":
+                            # Whatever the decoder and the splitter still
+                            # hold belongs to an attempt the worker discarded
+                            # (empty, or nothing but dangling tool markup).
+                            # Carrying the splitter over used to work by
+                            # accident: the old rule had left thinking at the
+                            # dangling tag, so its held tail sat in the tool
+                            # channel. A splitter that stays in thinking
+                            # would flush that tail into the retry's
+                            # reasoning.
+                            pending_stream_tokens.clear()
+                            decoder = _IncrementalTokenDecoder(state.runtime.tokenizer)
+                            splitter = new_stream_splitter()
                             reset_orphan_stream_guards()
                             continue
                         elif kind == "close_unclosed_reasoning_for_repair":
@@ -31964,6 +41870,8 @@ def create_app(state: ServerState) -> FastAPI:
                             decoder = _IncrementalTokenDecoder(state.runtime.tokenizer)
                             continue
                         elif kind == "error":
+                            if isinstance(item, BaseException):
+                                stream_error_item = item
                             yield mark_sse_sent(error_chunk(item))
                             yield mark_sse_sent("data: [DONE]\n\n")
                             return
@@ -32113,7 +42021,26 @@ def create_app(state: ServerState) -> FastAPI:
                     if session is not None and not commit_event.is_set():
                         commit_state["commit"] = False
                         commit_event.set()
-                    if cancel_event.is_set() and generated is None:
+                    if stream_error_item is not None and generated is None:
+                        # The worker FAILED (or the engine refused with a
+                        # structured 507); the teardown above set the cancel
+                        # event, but recording this as a cancellation hid
+                        # every memory refusal from the request log (#415).
+                        if not cancelled_metric_recorded:
+                            _record_stream_error_metric(
+                                state,
+                                response_id=response_id,
+                                session_id=session_id,
+                                prompt_tokens=len(prompt_ids),
+                                streamed_completion_tokens=streamed_progress_tokens,
+                                stream_started_s=stream_started_s,
+                                error=stream_error_item,
+                                request_observability=request_observability,
+                                client_disconnected=stream_cancelled_by_client,
+                                token_times=streamed_token_times,
+                            )
+                            cancelled_metric_recorded = True
+                    elif cancel_event.is_set() and generated is None:
                         state.dashboard.lifetime.record_cancellation()
                         if not cancelled_metric_recorded:
                             _record_stream_cancellation_metric(
@@ -32151,6 +42078,7 @@ def create_app(state: ServerState) -> FastAPI:
                 _merge_final_bridge_stats_into_latest_metrics(
                     state, {"finish_reason": finish_reason}
                 )
+                request_spans.refresh(ttft_clock, generated["stats"])
                 done = {
                     "id": response_id,
                     "object": "chat.completion.chunk",
@@ -32236,6 +42164,8 @@ def create_app(state: ServerState) -> FastAPI:
                 },
             )
             stop_generated = attach_response_observability(stop_generated)
+            # The stop path builds its own result: publish its spans too.
+            request_spans.refresh(ttft_clock, stop_generated["stats"])
             _merge_final_bridge_stats_into_latest_metrics(
                 state, stop_generated["stats"]
             )
@@ -32289,6 +42219,24 @@ def create_app(state: ServerState) -> FastAPI:
                     error_type="request_cancelled",
                 ),
             )
+        except HTTPException as exc:
+            # Non-stream twin of the stream error receipt: a memory refusal
+            # must be findable in the request log, not only in the HTTP
+            # response the client saw (#415).
+            if int(getattr(exc, "status_code", 0) or 0) == 507:
+                _record_stream_error_metric(
+                    state,
+                    response_id=response_id,
+                    session_id=session_id,
+                    prompt_tokens=len(prompt_ids),
+                    streamed_completion_tokens=nonstream_completion_tokens,
+                    stream_started_s=nonstream_started_s,
+                    error=exc,
+                    request_observability=request_observability,
+                    client_disconnected=nonstream_client_disconnected,
+                    mode="nonstream",
+                )
+            raise
         finally:
             disconnect_monitor_task.cancel()
             with suppress(asyncio.CancelledError, TimeoutError):
@@ -32429,6 +42377,7 @@ def create_app(state: ServerState) -> FastAPI:
                         str(generated.get("finish_reason") or "") == "stop"
                         and not tools_active
                     ),
+                    suppress_stats_footer=request.suppress_stats_footer,
                 )
                 if extraction is None:
                     # No tools were declared on this request, so any tool-call
@@ -32480,24 +42429,93 @@ def create_app(state: ServerState) -> FastAPI:
             if reasoning_text:
                 message["reasoning_content"] = reasoning_text
             finish_reason = generated.get("finish_reason", "stop")
+        # A batched lane's result was never published by _run_generation.
+        request_spans.refresh(ttft_clock, generated.setdefault("stats", {}))
+        chat_choice: dict[str, Any] = {
+            "index": 0,
+            "message": message,
+            "finish_reason": finish_reason,
+        }
+        if first_token_logprobs_top_k is not None:
+            chat_choice["logprobs"] = _chat_first_token_logprobs(
+                state.runtime.tokenizer,
+                _require_first_token_logprobs(generated),
+            )
         return JSONResponse(
             {
                 "id": response_id,
                 "object": "chat.completion",
                 "created": created,
                 "model": model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": message,
-                        "finish_reason": finish_reason,
-                    }
-                ],
+                "choices": [chat_choice],
                 "usage": _usage_payload(generated),
                 "mtplx_stats": _public_mtplx_stats(generated),
                 "timings": _build_timings(generated),
             }
         )
+
+    @app.post("/v1/responses")
+    async def responses(
+        raw_request: Request, request: responses_api.ResponsesRequest
+    ) -> Any:
+        """Translate the local, stateless client-tool Responses subset.
+
+        The chat endpoint remains the sole owner of prompt rendering, sampling,
+        tool parsing, session/cache policy, and cancellation.  This adapter is
+        intentionally not a second inference path.
+
+        Server-hosted tools are rejected because accepting them would tell
+        Codex a tool can run when this local daemon cannot execute it.
+        """
+
+        try:
+            conversion = responses_api.translate_request(request)
+        except responses_api.ResponsesProtocolError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Responses API: {exc}"
+            ) from exc
+        chat_data = dict(conversion.chat)
+        chat_messages = chat_data.pop("messages")
+        chat_request = ChatCompletionRequest(
+            messages=[ChatMessage.model_validate(message) for message in chat_messages],
+            **chat_data,
+        )
+        response_id = "resp_" + uuid.uuid4().hex
+        chat_response = await chat_completions(raw_request, chat_request)
+        if not isinstance(chat_response, (JSONResponse, StreamingResponse)):
+            return chat_response
+        if chat_response.status_code >= 400:
+            return chat_response
+        if request.stream:
+            if not isinstance(chat_response, StreamingResponse):
+                return chat_response
+            return StreamingResponse(
+                responses_api.stream_from_chat_sse(
+                    chat_response.body_iterator,
+                    response_id=response_id,
+                    model=state.model_id,
+                    response_fields=conversion.response_fields,
+                    custom_tool_names=conversion.custom_tool_names,
+                    namespace_functions=conversion.namespace_functions,
+                ),
+                media_type="text/event-stream",
+            )
+        if not isinstance(chat_response, JSONResponse):
+            return chat_response
+        try:
+            chat_payload = json.loads(chat_response.body)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500, detail=f"failed to translate chat response: {exc}"
+            ) from exc
+        payload = responses_api.payload_from_chat(
+            chat_payload,
+            response_id=response_id,
+            response_fields=conversion.response_fields,
+            custom_tool_names=conversion.custom_tool_names,
+            namespace_functions=conversion.namespace_functions,
+        )
+        return JSONResponse(payload, status_code=chat_response.status_code)
 
     @app.post("/v1/messages")
     async def anthropic_messages(
@@ -32547,15 +42565,23 @@ def create_app(state: ServerState) -> FastAPI:
             metadata=metadata,
             endpoint="count_tokens",
         )
+        # Image blocks become the vision placeholder here exactly as they do
+        # on the chat path, so the count covers what the prompt will carry.
+        try:
+            count_messages, _count_images = _vision_extract_and_flatten(
+                policy.messages_for_generation
+            )
+        except ValueError as vision_error:
+            raise HTTPException(status_code=400, detail=str(vision_error))
         prompt_ids = _encode_messages(
             state.runtime.tokenizer,
-            policy.messages_for_generation,
+            count_messages,
             enable_thinking=policy.thinking_enabled,
             reasoning_effort=policy.reasoning_effort,
             strip_assistant_reasoning_history=state.args.strip_assistant_reasoning_history,
             scoped_reasoning_history=_reasoning_history_scoped_active(state),
             preserve_reasoning_history=_reasoning_history_preserve_echo_active(state),
-            tools=policy.tool_specs if policy.tools_active else None,
+            tools=policy.prompt_tool_specs,
             tool_choice=chat_request.tool_choice,
             tool_prompt_mode=policy.tool_prompt_mode,
         )
@@ -32563,10 +42589,20 @@ def create_app(state: ServerState) -> FastAPI:
 
     @app.post("/v1/completions")
     async def completions(raw_request: Request, request: CompletionRequest) -> Any:
+        # The same span clock as chat (request_spans): arrival, the prologue,
+        # the engine's marks, and the first text written to the stream.
+        _handler_start_s = time.perf_counter()
+        response_id = f"cmpl-{uuid.uuid4().hex}"
+        ttft_clock = request_spans.open_clock(
+            response_id,
+            arrival=request_spans.arrival_s(raw_request),
+            handler_start=_handler_start_s,
+        )
         headers = dict(raw_request.headers)
         raw_metadata = _request_extra(request, "metadata", {})
         metadata = raw_metadata if isinstance(raw_metadata, Mapping) else {}
         prompt_ids = _encode_prompt(state.runtime.tokenizer, request.prompt)
+        ttft_clock.mark("encode")
         if not prompt_ids:
             # An empty body used to fall through into generation machinery and
             # surface as a 500 with a Python exception string — external
@@ -32588,6 +42624,7 @@ def create_app(state: ServerState) -> FastAPI:
                 _completions_sweep,
                 except_session_id=None,
             )
+        ttft_clock.mark("postcommit_sweep")
         policy = resolve_request_policy(
             state,
             request,
@@ -32596,6 +42633,7 @@ def create_app(state: ServerState) -> FastAPI:
             endpoint="completions",
             prompt_tokens=len(prompt_ids),
         )
+        ttft_clock.mark("policy")
         request_generation_mode = policy.request_generation_mode
         request_depth = policy.request_depth
         effective_request_depth = policy.effective_request_depth
@@ -32618,7 +42656,6 @@ def create_app(state: ServerState) -> FastAPI:
             )
         stop_sequences = _normalize_stop_sequences(request.stop)
         model = state.model_id
-        response_id = f"cmpl-{uuid.uuid4().hex}"
         created = int(time.time())
 
         # OpenAI semantics: logprobs=0 is a real request ("sampled token
@@ -32652,16 +42689,15 @@ def create_app(state: ServerState) -> FastAPI:
                 request_observability=request_observability,
             )
         if requested_logprobs is not None:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "logprobs on /v1/completions (including logprobs=0) "
-                    "requires echo=true with max_tokens=0 (prompt scoring); "
-                    "decode-time logprobs for generated tokens are not "
-                    "supported yet — omit logprobs to generate"
-                ),
+            _reject_unservable_first_token_logprobs(
+                top_k=requested_logprobs,
+                max_tokens=request.max_tokens,
+                stream=bool(request.stream),
+                stop_sequences=stop_sequences,
+                top_k_field="logprobs",
             )
 
+        ttft_clock.mark("prologue")
         if request.stream:
             # Real incremental streaming: tokens flow through a queue from the
             # generation worker and are decoded as they arrive, mirroring the
@@ -32714,7 +42750,7 @@ def create_app(state: ServerState) -> FastAPI:
                     except _StreamCancelled as exc:
                         queue.put(_stream_cancelled_queue_item(exc))
                     except BaseException as exc:
-                        queue.put(("error", exc))
+                        queue.put(_stream_error_queue_item(exc))
                     else:
                         queue.put(("done", result))
 
@@ -32724,7 +42760,7 @@ def create_app(state: ServerState) -> FastAPI:
                     try:
                         worker()
                     except BaseException as exc:
-                        queue.put(("error", exc))
+                        queue.put(_stream_error_queue_item(exc))
                         if not generation_future.done():
                             generation_future.set_exception(exc)
                     else:
@@ -32762,8 +42798,10 @@ def create_app(state: ServerState) -> FastAPI:
                         # Shed caches + honest 507 instead of an anonymous
                         # RuntimeError 500; the daemon stays up (#348).
                         exc = _allocation_failure_http_exception(state, exc)
+                    error_detail_payload = None
                     if isinstance(exc, HTTPException):
-                        message = str(exc.detail)
+                        message = _http_exception_message(exc)
+                        error_detail_payload = _http_exception_detail_payload(exc)
                         status_code = exc.status_code
                         error_code = (
                             "insufficient_memory"
@@ -32784,6 +42822,7 @@ def create_app(state: ServerState) -> FastAPI:
                             message,
                             status_code=status_code,
                             code=error_code,
+                            detail=error_detail_payload,
                         ),
                     }
                     return f"data: {json.dumps(payload)}\n\n"
@@ -32803,6 +42842,9 @@ def create_app(state: ServerState) -> FastAPI:
                             )
                         if not text:
                             return []
+                    # Yielded as soon as it is returned: the client's first
+                    # token (the first mark of the name wins).
+                    ttft_clock.mark("first_delta_sent")
                     return [text_chunk(text)]
 
                 try:
@@ -32991,6 +43033,8 @@ def create_app(state: ServerState) -> FastAPI:
                         for chunk in emit_text(f"\n\n{footer}", monitor=False):
                             yield chunk
                 stats["finish_reason"] = finish_reason
+                # The first text can go out after the engine published.
+                request_spans.refresh(ttft_clock, stats)
                 final_payload = {
                     "id": response_id,
                     "object": "text_completion",
@@ -33051,6 +43095,7 @@ def create_app(state: ServerState) -> FastAPI:
                         if nonstream_stop_monitor is not None
                         else None
                     ),
+                    first_token_logprobs_top_k=requested_logprobs,
                 )
             )
         except _StopSequenceHit:
@@ -33085,20 +43130,30 @@ def create_app(state: ServerState) -> FastAPI:
                 generated.setdefault("stats", {})["stop_sequence_hit"] = True
                 generated["stats"]["stop_sequence_matched"] = matched_stop
         generated.setdefault("stats", {})["finish_reason"] = finish_reason
+        # A batched lane's result was never published by _run_generation.
+        request_spans.refresh(ttft_clock, generated["stats"])
         display_text = _display_text(
             state,
             generated,
             footer_allowed=_stats_footer_allowed(state, headers, metadata),
         )
+        choice: dict[str, Any] = {
+            "index": 0,
+            "text": display_text,
+            "finish_reason": finish_reason,
+        }
+        if requested_logprobs is not None:
+            choice["logprobs"] = _completion_first_token_logprobs(
+                state.runtime.tokenizer,
+                _require_first_token_logprobs(generated),
+            )
         return JSONResponse(
             {
                 "id": response_id,
                 "object": "text_completion",
                 "created": created,
                 "model": model,
-                "choices": [
-                    {"index": 0, "text": display_text, "finish_reason": finish_reason}
-                ],
+                "choices": [choice],
                 "usage": _usage_payload(generated),
                 "mtplx_stats": _public_mtplx_stats(generated),
                 "timings": _build_timings(generated),
@@ -33200,12 +43255,23 @@ def create_app(state: ServerState) -> FastAPI:
             return JSONResponse(
                 status_code=http_exc.status_code,
                 content=_openai_error_content(
-                    str(http_exc.detail),
+                    _http_exception_message(http_exc),
                     status_code=http_exc.status_code,
                     code="insufficient_memory",
+                    detail=_http_exception_detail_payload(http_exc),
                 ),
             )
         request_id = uuid.uuid4().hex[:12]
+        if _is_non_finite_logits(exc):
+            # Non-streaming lanes: the same truthful failure the streaming
+            # error frame reports (session id is not known here).
+            message = _non_finite_logits_failure(state, exc, request_id=request_id)
+            return JSONResponse(
+                status_code=500,
+                content=_openai_error_content(
+                    message, status_code=500, code="non_finite_logits"
+                ),
+            )
         # Full detail belongs in the server log, not the wire: exception
         # class + repr in client bodies got quoted verbatim by external
         # endpoint probes as "MTPLX python errors" (2026-08-05 showdown).
@@ -33345,27 +43411,44 @@ def _gemma4_bundle_defaults(
     return sampler, draft_block_size
 
 
-def _model_declared_sampler_defaults(model_ref: str | None) -> dict[str, Any] | None:
-    """Official sampler defaults declared by the model artifact itself.
+def _model_declared_sampler_defaults(
+    model_ref: str | None,
+    descriptor: BackendDescriptor | None = None,
+) -> dict[str, Any] | None:
+    """Sampler defaults the model owns, for a daemon started without flags.
 
-    Scoped to families whose artifact-declared sampler differs from the
-    project-wide 0.6/0.95/20 coding defaults — existing Qwen3.6/Gemma serving
-    defaults are deliberately left untouched (no-regression rule; widening
-    to another family needs its own receipts):
+    ``mtplx serve`` resolves the family sampler before it starts this module
+    and passes it as flags; a daemon started directly (``python -m
+    mtplx.server.openai``, the bench runners) resolves it here, so both entry
+    points serve the same sampler. Scoped to models whose own sampler differs
+    from the project-wide 0.6/0.95/20 coding defaults — existing Qwen3.5/3.6
+    and Gemma serving defaults are deliberately left untouched (no-regression
+    rule; widening to another family needs its own receipts):
 
     - hy_v3: ``generation_config.json`` (Tencent ships 0.9 / 1.0 / off).
-    - qwen4_exp: the pack's ``mtplx_runtime.json`` sampler block. The family
-      law is 1.0/0.95/20 (day-0 eval receipts); until 2026-08-27 requests
-      silently sampled at the generic 0.6 while /health advertised the
-      rebound family default — the drafts mirrored 0.6 too
-      (draft_sampler_resolved_temperature receipt, serve battery 13:04).
+    - Families that own their sampler (``launch_lane.SAMPLER_OWNING_FAMILIES``:
+      qwen3_8 with its Bonsai 2 derivative, and qwen4_exp): the family law
+      from ``sampler_defaults_for_model``, resolved from the same model ref
+      and lane ``descriptor_from_runtime`` uses, so /health's
+      ``model_controls.sampling`` and the requests agree by construction.
+      Until 2026-08-27 qwen4_exp requests silently sampled at the generic
+      0.6 while /health advertised the rebound family default — the drafts
+      mirrored 0.6 too (draft_sampler_resolved_temperature receipt, serve
+      battery 13:04). That fix read the pack's own stamp and covered
+      qwen4_exp only, so qwen3_8 kept the split until 2026-09-22: Bonsai 2
+      started directly sampled every request and its drafts at 0.6 against
+      a /health 1.0. The family law, not a pack stamp, is what ``mtplx
+      serve`` applies; config.json's model_type still names qwen4_exp when
+      the folder name does not.
     """
     if not model_ref:
         return None
+    ref = str(model_ref)
+    inspection: dict[str, Any] | None = None
     try:
         from mtplx.hf_loader import resolve_model_path
 
-        path = resolve_model_path(str(model_ref))
+        path = resolve_model_path(ref)
         config = json.loads((path / "config.json").read_text(encoding="utf-8"))
         mt = str(config.get("model_type", "")).lower()
         tmt = str((config.get("text_config") or {}).get("model_type") or "").lower()
@@ -33373,27 +43456,31 @@ def _model_declared_sampler_defaults(model_ref: str | None) -> dict[str, Any] | 
             gen = json.loads(
                 (path / "generation_config.json").read_text(encoding="utf-8")
             )
-        elif "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt):
-            runtime = json.loads(
-                (path / "mtplx_runtime.json").read_text(encoding="utf-8")
-            )
-            gen = runtime.get("sampler")
-            if not isinstance(gen, dict):
-                return None
-        else:
-            return None
+            out: dict[str, Any] = {}
+            if isinstance(gen.get("temperature"), (int, float)):
+                out["temperature"] = float(gen["temperature"])
+            if isinstance(gen.get("top_p"), (int, float)):
+                out["top_p"] = float(gen["top_p"])
+            top_k = gen.get("top_k")
+            if isinstance(top_k, int):
+                # HF convention: top_k -1/0 = disabled; project sampler treats <=0 as off.
+                out["top_k"] = max(0, top_k)
+            return out or None
+        if "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt):
+            inspection = {"model_type": "qwen4_exp"}
     except Exception:
+        # No readable metadata here (an uncached HF id, a partial folder):
+        # the family still resolves from the ref, the way /health resolves
+        # it, and the loader reports the missing files itself.
+        pass
+    from mtplx.launch_lane import family_owned_sampler_overrides
+
+    family = model_family_from_inspection(
+        inspection, model_ref=ref, descriptor=descriptor
+    )
+    if not family_owned_sampler_overrides(family):
         return None
-    out: dict[str, Any] = {}
-    if isinstance(gen.get("temperature"), (int, float)):
-        out["temperature"] = float(gen["temperature"])
-    if isinstance(gen.get("top_p"), (int, float)):
-        out["top_p"] = float(gen["top_p"])
-    top_k = gen.get("top_k")
-    if isinstance(top_k, int):
-        # HF convention: top_k -1/0 = disabled; project sampler treats <=0 as off.
-        out["top_k"] = max(0, top_k)
-    return out or None
+    return sampler_defaults_for_model(ref, inspection, descriptor).to_dict()
 
 
 def _apply_backend_server_defaults(
@@ -33406,24 +43493,29 @@ def _apply_backend_server_defaults(
     ) and _model_ref_is_gemma4_pair(getattr(args, "model", None)):
         args.backend_id = GEMMA4_BACKEND
 
-    declared = _model_declared_sampler_defaults(getattr(args, "model", None))
+    sync_backend_arg_aliases(args)
+    backend = descriptor_for_backend_id(getattr(args, "backend_id", None))
+    declared = _model_declared_sampler_defaults(getattr(args, "model", None), backend)
     if declared:
+        applied: dict[str, Any] = {}
         if "temperature" in declared and not _server_flag_present(
             explicit_flags, "temperature", "default-temperature"
         ):
-            args.temperature = declared["temperature"]
+            args.temperature = applied["temperature"] = declared["temperature"]
         if "top_p" in declared and not _server_flag_present(
             explicit_flags, "top-p", "default-top-p"
         ):
-            args.top_p = declared["top_p"]
+            args.top_p = applied["top_p"] = declared["top_p"]
         if "top_k" in declared and not _server_flag_present(explicit_flags, "top-k"):
-            args.top_k = declared["top_k"]
-        LOGGER.info(
-            "[serve-defaults] model-declared sampler defaults applied: %s", declared
-        )
+            args.top_k = applied["top_k"] = declared["top_k"]
+        # `mtplx serve` passes the whole trio as flags, so its daemons log
+        # nothing here; a line means this module chose the value itself.
+        if applied:
+            LOGGER.info(
+                "[serve-defaults] model-declared sampler defaults applied: %s",
+                applied,
+            )
 
-    sync_backend_arg_aliases(args)
-    backend = descriptor_for_backend_id(getattr(args, "backend_id", None))
     required_tool_prompt_mode = backend.required_tool_prompt_mode
     if required_tool_prompt_mode is not None:
         requested_tool_prompt_mode = str(
@@ -33624,9 +43716,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Unload retrieval models after this many idle seconds (0 = never)",
     )
     parser.add_argument(
+        "--stream-stall-deadline-s",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Fail a stream whose model owner makes no progress for this many "
+            "seconds (0 = off). Default: $MTPLX_STREAM_STALL_DEADLINE_S or 300. "
+            "Healthy work ticks progress on every prefill chunk and decode "
+            "step, so only a genuinely parked owner reaches the deadline."
+        ),
+    )
+    parser.add_argument(
         "--retrieval-cache-dir",
         default=None,
         help="Model cache directory used to resolve retrieval references",
+    )
+    parser.add_argument(
+        "--retrieval-model-root",
+        dest="retrieval_model_roots",
+        action="append",
+        default=None,
+        help="Additional read-only model library root; repeat for ordered lookup",
     )
     parser.add_argument(
         "--retrieval-trust-remote-code",
@@ -33680,6 +43791,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Serve without API-key auth even when MTPLX_API_KEY or a config "
             "key is set. Localhost binds only — non-localhost still requires "
             "a key (#235)."
+        ),
+    )
+    parser.add_argument(
+        "--cors-origin",
+        dest="cors_origins",
+        action="append",
+        metavar="ORIGIN",
+        default=None,
+        help=(
+            "Let browser pages served from this origin (for example "
+            "http://localhost:5173, or tauri://localhost for a desktop web "
+            "view) call the API with credentials. Repeatable; "
+            "MTPLX_CORS_ORIGINS takes a comma-separated list. Pages MTPLX serves "
+            "itself are always allowed, every other origin is refused, and "
+            "/admin routes stay same-origin only."
         ),
     )
     parser.add_argument(
@@ -33737,8 +43863,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("MTPLX_SSD_SESSION_CACHE", "on"),
         help=(
             "Persistent SessionBank cold tier (default on; kvcache-v2). "
-            "Budgeted by min(configured cap, free_disk/4), disabled below "
-            "10 GiB free."
+            "Budgeted by the configured cap and free disk: normally a quarter of "
+            "the space it can use, raised to hold two copies of the largest "
+            "conversation, never taking free disk below 10 GiB."
         ),
     )
     parser.add_argument(
@@ -33748,8 +43875,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--ssd-session-cache-max-size",
-        default=os.environ.get("MTPLX_SSD_SESSION_CACHE_MAX_SIZE", "100GB"),
-        help="Soft maximum SSD SessionBank cache size.",
+        # "auto" is the RAM-tiered cap (cold_tier.default_cold_tier_max_bytes:
+        # 16 GB of RAM or less gives 16 GB, up to 32 gives 24 GB, up to 64
+        # gives 32 GB, above that 100 GB). The old literal "100GB" default
+        # made that tiering unreachable from bare `mtplx serve`, so a 16 GB
+        # Mac got a 100 GB store while the app (which passes "auto") did not.
+        default=os.environ.get("MTPLX_SSD_SESSION_CACHE_MAX_SIZE", "auto"),
+        help=(
+            "Soft maximum SSD SessionBank cache size, for example 32GB. "
+            "Default auto: scaled to this Mac's RAM (16 GB to 100 GB)."
+        ),
     )
     parser.add_argument(
         "--ssd-session-cache-min-prefix-tokens",
@@ -33799,6 +43934,42 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=True,
         help="Load and inject the native MTP sidecar. Disable only for stock AR diagnostics.",
     )
+    parser.add_argument(
+        "--ngram-prewarm",
+        metavar="auto|all|off|GiB",
+        # Not a boolean, and default=None rather than "auto": the flag has an
+        # environment counterpart (MTPLX_NGRAM_PREWARM), and a default would
+        # be indistinguishable from the user typing it -- so the CLI would
+        # silently overrule every shell-set value.  None means "not given".
+        default=None,
+        help=(
+            "How much of the streamed n-gram table to read into the page "
+            "cache at model load. auto (default) warms min(table, free - KV "
+            "reservation - 6 GiB margin); all reads the whole table (~2.5 s "
+            "at ~12 GiB/s for 30 GiB); a bare number is a budget in GiB; off "
+            "serves at the as-found page-cache rate. Cold sidecar rows are "
+            "demand faults at ~1.4 GiB/s and cost 56 vs 68.8 tok/s on decode. "
+            "Environment: MTPLX_NGRAM_PREWARM, which this flag overrides."
+        ),
+    )
+    parser.add_argument(
+        "--no-ngram-prewarm",
+        dest="ngram_prewarm",
+        action="store_const",
+        const="off",
+        help="Alias for --ngram-prewarm off.",
+    )
+    parser.add_argument(
+        "--ngram-prewarm-order",
+        metavar="PATH",
+        default=None,
+        help=(
+            "Row-hotness file (.npy of int64 row ids, most-gathered first) "
+            "deciding WHICH rows a partial pre-read warms. Defaults to "
+            "<model>/ngram-hotness.npy when present, else the file prefix is "
+            "read sequentially."
+        ),
+    )
     parser.add_argument("--depth", type=int, default=3)
     parser.add_argument(
         "--max-response-tokens",
@@ -33813,6 +43984,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=0,
         help="Override context window. Default reads the model/tokenizer config.",
+    )
+    parser.add_argument(
+        "--allow-swap",
+        action="store_true",
+        help=(
+            "Serve past this machine's memory fit (#427): the default window "
+            "is the model's own maximum again and prompts past the fit are "
+            "admitted instead of refused with 507. Expect swap and slow "
+            "decode there. MTPLX_ALLOW_SWAP=1 is the env form."
+        ),
+    )
+    parser.add_argument(
+        "--memory-limit",
+        default=None,
+        metavar="SIZE|max",
+        help=(
+            "The engine's memory limit, e.g. 90G. Default: 75%% of RAM, and "
+            "on 128 GB Macs and up at most RAM minus 38 GiB so a desktop's "
+            "other apps keep room (90 GiB on a 128 GB Mac). 'max' uses "
+            "everything outside macOS's own reserve, for a headless server "
+            "with no desktop (112 GiB on 128 GB). The memory guard's safety "
+            "floors apply either way. MTPLX_MEMORY_LIMIT_BYTES is the env "
+            "form."
+        ),
     )
     parser.add_argument(
         "--temperature",
@@ -34256,6 +44451,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.api_key = None
         args.api_key_source = "disabled_by_no_auth_flag"
     try:
+        args.cors_origins = _parse_cors_origins(
+            getattr(args, "cors_origins", None), os.environ.get("MTPLX_CORS_ORIGINS")
+        )
+    except ValueError as exc:
+        parser.error(f"--cors-origin: {exc}")
+    try:
         args.paged_kv_quantization = normalize_paged_kv_quantization(
             getattr(args, "paged_kv_quantization", "off")
         )
@@ -34313,13 +44514,40 @@ def _start_aime_parent_watchdog_from_env() -> None:
     ).start()
 
 
+def _refuse_unresolvable_retrieval_models(registry: Any) -> None:
+    """Refuse to start when a configured retrieval model is not on disk.
+
+    Retrieval references stay symbolic until the server resolves them, so this
+    is the one place where --embedding-model / --reranker-model can be held to
+    the same "resolve it or do not start" contract the chat model already has.
+    The loader's own message is passed through verbatim: it carries the
+    `mtplx pull <repo>` hint the user needs.
+    """
+
+    failures = registry.unresolved() if registry is not None else []
+    if not failures:
+        return
+    flags = {"embedding": "--embedding-model", "rerank": "--reranker-model"}
+    lines = [
+        f"{flags.get(spec.role, spec.role)} {spec.model_ref}: {reason}"
+        for spec, reason in failures
+    ]
+    raise RetrievalError("\n".join(lines))
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     validate_server_security_args(args)
+    set_stream_stall_deadline_s(getattr(args, "stream_stall_deadline_s", None))
+    try:
+        apply_memory_limit_setting(getattr(args, "memory_limit", None))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
     _start_aime_parent_watchdog_from_env()
     try:
         state = ServerState(args)
-    except A3BMTPBatchInstallError as exc:
+    except (A3BMTPBatchInstallError, RetrievalError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
     app = create_app(state)
@@ -34373,6 +44601,7 @@ def main(argv: list[str] | None = None) -> None:
         _startup_line("Live Dashboard: " + _startup_dashboard_url(args))
         _startup_line("Opening live dashboard in your browser...")
         _open_browser_later(_startup_browser_dashboard_url(args), delay_s=1.6)
+    _sync_launched_client_window(state)
     if args.launch_pi:
         command = str(args.pi_launch_command or "").strip()
         if command:

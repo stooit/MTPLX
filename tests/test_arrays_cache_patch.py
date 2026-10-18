@@ -218,6 +218,42 @@ def test_launcher_gate_probe_and_isinstance():
 
 
 def test_advance_memory_flat_50k():
+    """Runs :func:`_advance_memory_flat_50k_body` in a fresh interpreter.
+
+    The measurement reads the process's PEAK RSS, which is a high-water mark:
+    once any earlier test in the same process has peaked higher (a tokenizer
+    audit, a big synthetic model), every later growth reads 0 bytes. The
+    stock class's 257 MiB leak then measured 0 and this test failed, and the
+    bound on the fixed class passed without measuring anything. A fresh
+    process owns its own high-water mark.
+    """
+    _skip_unless_stock()
+    import os
+    import subprocess
+
+    here = os.path.abspath(__file__)
+    root = os.path.dirname(os.path.dirname(here))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        item for item in (root, env.get("PYTHONPATH", "")) if item
+    )
+    done = subprocess.run(
+        [sys.executable, here, "--isolated", "_advance_memory_flat_50k_body"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    print(done.stdout)
+    assert done.returncode == 0, (
+        f"isolated measurement failed (rc {done.returncode}):\n"
+        f"{done.stdout}\n{done.stderr}"
+    )
+    assert "[stock]" in done.stdout and "[fixed]" in done.stdout, done.stdout
+
+
+def _advance_memory_flat_50k_body():
     _skip_unless_stock()
     _ensure_installed()
     n = 50_000
@@ -282,12 +318,18 @@ def test_per_field_fold_on_read():
     assert cache.left_padding.tolist() == [0]
     assert cache._lp_advance == 0
 
-    # make_mask folds only the field the mask consumes (lp wins when armed).
+    # make_mask folds only the fields the mask consumes: both when both are
+    # armed (the mask is their AND, see FixedArraysCache.make_mask), else one.
     cache2 = _armed_cache(cache_module.ArraysCache, [2], [6])
     cache2.advance(2)
     mask = cache2.make_mask(4)
-    assert cache2._lp_advance == 0 and cache2._len_advance == 2
-    assert mask.tolist() == [[True, True, True, True]]  # pos >= (2 - 2)
+    assert cache2._lp_advance == 0 and cache2._len_advance == 0
+    assert mask.tolist() == [[True, True, True, True]]  # pos >= (2 - 2) and pos < (6 - 2)
+    cache3 = cache_module.ArraysCache(1)
+    cache3[0] = mx.zeros((1, 4))
+    cache3.left_padding = mx.array([2])  # lengths stay unarmed
+    cache3.advance(1)
+    assert cache3.make_mask(3).tolist() == [[False, True, True]] and cache3._lp_advance == 0
 
 
 # --------------------------------------------------------------------------
@@ -422,6 +464,17 @@ def test_advance_offset_validation():
 # --------------------------------------------------------------------------
 
 
+def _mask(cache, n, eager):
+    """The mask under test. For the STOCK reference (``eager``) apply the rule the fixed
+    class implements: when left_padding and lengths are both armed the mask is their AND
+    (stock returned the left-padding mask alone, which let right-padded rows' pad tokens
+    reach the recurrent update). Everything else stays stock."""
+    mask = cache.make_mask(n)
+    if eager and mask is not None and cache.left_padding is not None and cache.lengths is not None:
+        mask = mask & (mx.arange(n) < cache.lengths[:, None])
+    return mask
+
+
 def _drive(cls, eager):
     """Run one synthetic cache lifecycle and return a plain-python trace.
 
@@ -445,7 +498,7 @@ def _drive(cls, eager):
 
     cache.advance(1)
     settle()
-    out.append(("mask_lp", cache.make_mask(4).tolist()))
+    out.append(("mask_lp", _mask(cache, 4, eager).tolist()))
     cache.advance(1)
     settle()
     out.append(("lp", cache.left_padding.tolist()))
@@ -467,7 +520,7 @@ def _drive(cls, eager):
     out.append(("batch_size", cache.batch_size))
     cache.advance(1)
     settle()
-    out.append(("mask_extended", cache.make_mask(5).tolist()))
+    out.append(("mask_extended", _mask(cache, 5, eager).tolist()))
     out.append(("lp_extended", cache.left_padding.tolist()))
     out.append(("len_extended", cache.lengths.tolist()))
     out.append(("slot1_extended", cache[1].tolist()))
@@ -478,7 +531,7 @@ def _drive(cls, eager):
     cache.finalize()
     out.append(("final_lp", cache.left_padding))
     out.append(("final_len", cache.lengths))
-    out.append(("final_mask", cache.make_mask(3)))
+    out.append(("final_mask", _mask(cache, 3, eager)))
 
     # lengths-only mask branch
     lengths_only = cls(1)
@@ -514,6 +567,15 @@ def test_behavioral_equivalence_stock_vs_fixed():
 
 
 def _main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "--isolated":
+        # One measured body in this fresh process (see
+        # test_advance_memory_flat_50k). A skip is a pass: the parent made
+        # the same skip decision before it got here.
+        try:
+            globals()[sys.argv[2]]()
+        except _SKIP_EXCEPTIONS as exc:
+            print(f"SKIP {sys.argv[2]}: {exc}")
+        return 0
     tests = [
         (name, fn)
         for name, fn in list(globals().items())

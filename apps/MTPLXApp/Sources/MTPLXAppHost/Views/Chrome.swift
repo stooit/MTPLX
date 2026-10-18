@@ -68,14 +68,14 @@ struct DaemonStatePill: View {
 
     private var helpText: String {
         switch state {
-        case .stopped: "MTPLX is not running."
-        case .starting: "Spawning the hidden mtplx serve process."
-        case .warming: "MTPLX is up, checking health."
-        case .running: "MTPLX healthy."
-        case .degraded(let msg): "Degraded: \(msg)"
-        case .stopping: "Shutting down."
-        case .crashed(let status?): "Crashed with status \(status)."
-        case .crashed: "Crashed."
+        case .stopped: tr("MTPLX is not running.")
+        case .starting: tr("Spawning the hidden mtplx serve process.")
+        case .warming: tr("MTPLX is up, checking health.")
+        case .running: tr("MTPLX healthy.")
+        case .degraded(let msg): tr("Degraded: %@", msg)
+        case .stopping: tr("Shutting down.")
+        case .crashed(let status?): tr("Crashed with status %@.", String(status))
+        case .crashed: tr("Crashed.")
         }
     }
 }
@@ -84,9 +84,10 @@ struct DaemonStatePill: View {
 //
 // Single combined daemon + stream pulse that replaces the old "RUNNING"
 // text pill plus the separate "live" dot. Goes green and pulses only
-// when the daemon is fully running AND the SSE metrics stream is open;
-// otherwise it shows the most informative intermediate state (starting,
-// reconnecting, offline) without splitting attention across two widgets.
+// when the daemon is fully running AND the SSE metrics stream is open.
+// The words come from `DaemonStatusBadge` (issue #528): a running engine
+// whose live stats dropped reads "Running · reconnecting live stats",
+// never "Offline" or "Degraded".
 struct ConnectionDot: View {
     let daemonState: DaemonState
     let connectionState: MetricsConnectionState
@@ -94,13 +95,18 @@ struct ConnectionDot: View {
     @State private var pulseKey: Int = 0
 
     var body: some View {
+        let badge = DaemonStatusBadge(
+            daemonState: daemonState,
+            connectionState: connectionState
+        )
+        let tint = tint(badge.tone)
         HStack(spacing: 6) {
             ZStack {
                 Circle()
                     .fill(tint)
                     .frame(width: 8, height: 8)
                     .shadow(color: tint.opacity(0.5), radius: 3)
-                if isHealthy {
+                if badge.tone == .healthy {
                     Circle()
                         .stroke(tint.opacity(0.45), lineWidth: 1.5)
                         .frame(width: 14, height: 14)
@@ -115,21 +121,13 @@ struct ConnectionDot: View {
                 }
             }
             .frame(width: 14, height: 14)
-            Text(label)
+            Text(badge.label)
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                 .tracking(0.5)
                 .foregroundStyle(tint.opacity(0.95))
         }
         .onChange(of: stateKey) { _, _ in pulseKey &+= 1 }
-        .help(helpText)
-    }
-
-    /// True only when both the daemon is `.running` and the SSE stream
-    /// is `.open`. Used to gate the pulse so the indicator never lies
-    /// about health.
-    private var isHealthy: Bool {
-        if case .running = daemonState, case .open = connectionState { return true }
-        return false
+        .help(badge.help)
     }
 
     /// Equatable proxy so `.onChange` fires only on a meaningful state
@@ -148,76 +146,12 @@ struct ConnectionDot: View {
         }
     }
 
-    private var tint: Color {
-        if isHealthy { return .mtplxSuccess }
-        switch daemonState.kind {
-        case .running:
-            // Daemon up but stream not open yet.
-            switch connectionState {
-            case .failed: return .mtplxDanger
-            case .reconnecting, .connecting: return .mtplxWarning
-            default: return .mtplxWarning
-            }
-        case .starting, .warming:
-            return .mtplxWarning
-        case .stopping:
-            return .mtplxWarning
-        case .degraded, .crashed:
-            return .mtplxDanger
-        case .stopped:
-            return Brand.textHighlight.opacity(0.55)
-        }
-    }
-
-    private var label: String {
-        if isHealthy { return "Running" }
-        // The degraded reason was invisible outside a hover tooltip; users
-        // (and their screenshots) only ever saw the bare word "Degraded".
-        // Surface a capped reason inline; the full text stays in helpText.
-        if case .degraded(let reason) = daemonState {
-            let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { return "Degraded" }
-            let capped = trimmed.count > 44
-                ? String(trimmed.prefix(44)).trimmingCharacters(in: .whitespaces) + "…"
-                : trimmed
-            return "Degraded — \(capped)"
-        }
-        switch daemonState.kind {
-        case .running:
-            switch connectionState {
-            case .open: return "Running"
-            case .connecting: return "Connecting…"
-            case .reconnecting(let n): return "Reconnect #\(n)"
-            case .failed: return "Offline"
-            case .idle: return "Idle"
-            }
-        case .starting: return "Starting"
-        case .warming: return "Warming"
-        case .stopping: return "Stopping"
-        case .degraded: return "Degraded"
-        case .crashed: return "Crashed"
-        case .stopped: return "Stopped"
-        }
-    }
-
-    private var helpText: String {
-        if isHealthy { return "Running and ready." }
-        switch daemonState {
-        case .running:
-            switch connectionState {
-            case .open: return "Running."
-            case .connecting: return "Connecting to live stats…"
-            case .reconnecting(let n): return "Reconnecting (attempt \(n))."
-            case .failed(let msg): return "Live stats offline: \(msg)"
-            case .idle: return "Running. Waiting for stats."
-            }
-        case .starting: return "Starting up…"
-        case .warming: return "Loading the model…"
-        case .degraded(let msg): return "Degraded: \(msg)"
-        case .stopping: return "Stopping…"
-        case .crashed(let status?): return "Crashed (exit code \(status))."
-        case .crashed: return "Crashed."
-        case .stopped: return "Not running."
+    private func tint(_ tone: DaemonStatusBadge.Tone) -> Color {
+        switch tone {
+        case .healthy: return .mtplxSuccess
+        case .pending: return .mtplxWarning
+        case .failed: return .mtplxDanger
+        case .idle: return Brand.textHighlight.opacity(0.55)
         }
     }
 }
@@ -255,7 +189,7 @@ struct ProfilePill: View {
                         .strokeBorder(Color.mtplxSeparator, lineWidth: 0.5)
                 )
         )
-        .help(model ?? "Active profile")
+        .help(model ?? tr("Active profile"))
     }
 }
 
@@ -281,7 +215,7 @@ struct PerformanceLockToggle: View {
                 Image(systemName: active ? "lock.fill" : "lock.open")
                     .symbolRenderingMode(.hierarchical)
                     .font(.system(size: 11, weight: .medium))
-                Text(active ? "Locked" : "Lock")
+                Text(active ? tr("Locked") : tr("Lock"))
                     .font(.system(size: 11, weight: .heavy, design: .monospaced))
                     .tracking(1)
                 if isUpdating {
@@ -308,7 +242,7 @@ struct PerformanceLockToggle: View {
         .help(
             active
                 ? "Performance Lock is on: 1 Hz polling, animations paused."
-                : "Performance Lock pauses animations and drops polling to 1 Hz so the dashboard never steals GPU from the model."
+                : tr("Performance Lock pauses animations and drops polling to 1 Hz so the dashboard never steals GPU from the model.")
         )
     }
 
@@ -350,7 +284,7 @@ struct DaemonControls: View {
                 systemImage: "arrow.clockwise",
                 tint: Brand.accent,
                 enabled: canStop,
-                help: "Restart MTPLX with the last target."
+                help: tr("Restart MTPLX with the last target.")
             ) {
                 Task {
                     await stopCoordinator.stopAll(reason: "top_chrome_restart")
@@ -422,10 +356,10 @@ struct ThermalRuleBanner: View {
     private var bannerContent: some View {
         let title = thermalPollingEnabled
             ? "Fans haven't ramped to verified max"
-            : "Thermal polling is off"
+            : tr("Thermal polling is off")
         let message = thermalPollingEnabled
             ? "RULES.md requires verified max-fan mode for any real model probe. Headline numbers measured now are diagnostic-only."
-            : "Enable thermal polling in Settings to verify fan ramp before benchmarking. Headline numbers without verified fans are diagnostic-only."
+            : tr("Enable thermal polling in Settings to verify fan ramp before benchmarking. Headline numbers without verified fans are diagnostic-only.")
 
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "thermometer.high")
@@ -523,32 +457,86 @@ struct MemoryGuardBanner: View {
     private var unknownSource: Bool { pressureSource == "unknown" }
 
     private func title(critical: Bool) -> String {
-        if critical { return "Critical memory pressure" }
-        if recentShed { return "Memory pressure — engine shedding caches" }
-        return externalSource ? "System memory pressure" : "Memory running high"
+        if critical { return tr("Critical memory pressure") }
+        if recentShed { return tr("Memory pressure — engine shedding caches") }
+        return externalSource ? tr("System memory pressure") : tr("Memory running high")
     }
 
     private func message(critical: Bool) -> String {
         var text: String
         if critical {
-            text = "The engine emptied its caches to avoid swapping. Speed is protected, but warm turns will restore from SSD."
+            text = tr("The engine emptied its caches to avoid swapping. Speed is protected, but warm turns will restore from SSD.")
         } else if recentShed {
-            text = "Warm sessions are being demoted to SSD ahead of any swap. Turns may restore from disk (seconds) instead of RAM."
+            text = tr("Warm sessions are being demoted to SSD ahead of any swap. Turns may restore from disk (seconds) instead of RAM.")
         } else if externalSource {
-            text = "Another process is pushing this Mac into memory pressure. Decode can dip while the spike lasts; the engine's own footprint is steady and nothing has been evicted."
+            text = tr("Another process is pushing this Mac into memory pressure. Decode can dip while the spike lasts; the engine's own footprint is steady and nothing has been evicted.")
         } else if unknownSource {
-            text = "This Mac is under memory pressure. Nothing has been evicted; caches yield to SSD before any swap if it stays here."
+            text = tr("This Mac is under memory pressure. Nothing has been evicted; caches yield to SSD before any swap if it stays here.")
         } else {
-            text = "The allocator briefly ran near its ceiling (a prefill spike does this). Nothing has been evicted; caches yield to SSD before any swap if it stays here."
+            text = tr("The allocator briefly ran near its ceiling (a prefill spike does this). Nothing has been evicted; caches yield to SSD before any swap if it stays here.")
         }
         if let plan,
            plan.contextOvercommitted == true,
            let resolved = plan.contextWindowResolved,
            let fit = plan.contextWindowFit
         {
-            text += " Context window \(resolved.formatted()) exceeds this Mac's fit of \(fit.formatted()) tokens. Lower it to stop this recurring."
+            text += tr(" Context window %@ exceeds this Mac's fit of %@ tokens. Lower it to stop this recurring.", resolved.formatted(), fit.formatted())
         }
         return text
+    }
+}
+
+// MARK: - SSDLowDiskBanner
+
+/// The SSD cache is short of disk: it may skip saves (low) or has stopped
+/// saving (full). Driven by the SSD tier's `/health` stats; saved copies
+/// stay, so a warm restore still works, but new progress may be read again.
+struct SSDLowDiskBanner: View {
+    let notice: SSDLowDiskNotice
+
+    var body: some View {
+        let tint = notice.severity == .full ? Brand.danger : Brand.warning
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "externaldrive.badge.exclamationmark")
+                .font(.title3)
+                .foregroundStyle(tint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(notice.title)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(tint)
+                Text(notice.message)
+                    .font(.caption)
+                    .foregroundStyle(Brand.textHighlight.opacity(0.75))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+        }
+        .padding(12)
+        .background {
+            RoundedRectangle(cornerRadius: Brand.Radii.m, style: .continuous)
+                .fill(tint.opacity(0.12))
+                .overlay {
+                    RoundedRectangle(cornerRadius: Brand.Radii.m, style: .continuous)
+                        .strokeBorder(tint.opacity(0.45), lineWidth: Brand.hairlineStrong)
+                }
+        }
+    }
+}
+
+// MARK: - RereadExplanationText
+
+/// Why a prompt is read again, in plain sentences, while the prefill runs
+/// (the server's `reread`; `CacheExplanation.rereadSentences`).
+struct RereadExplanationText: View {
+    let reread: PrefillReread
+    let ssd: SSDLowDiskNotice?
+
+    var body: some View {
+        Text(CacheExplanation.rereadLine(reread, ssd: ssd))
+            .font(.caption)
+            .foregroundStyle(Brand.warning)
+            .fixedSize(horizontal: false, vertical: true)
+            .lineLimit(3)
     }
 }
 
@@ -583,8 +571,8 @@ struct ConnectionIssueBanner: View {
 
     private var message: String? {
         switch state {
-        case .reconnecting(let n): "Stream reconnecting (attempt #\(n))…"
-        case .failed(let m): "Stream offline: \(m)"
+        case .reconnecting(let n): tr("Stream reconnecting (attempt #%lld)…", n)
+        case .failed(let m): tr("Stream offline: %@", m)
         default: nil
         }
     }

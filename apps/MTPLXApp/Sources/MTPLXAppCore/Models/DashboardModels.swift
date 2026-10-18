@@ -331,7 +331,19 @@ public struct MutableSettings: Codable, Equatable, Sendable {
     public var reasoningParser: String?
     public var reasoning: String?
     public var reasoningEffort: String?
+    public var managedClientControls: String?
+    /// The prefill chunk the user pinned, or nil when the engine chooses.
+    /// A push of 0 returns a running daemon to its own choice.
     public var prefillChunkTokens: Int?
+    /// Read-only: the chunk an unpinned request plans with (the family's
+    /// memory-gated width where it has one). The server drops it on echo.
+    public var prefillChunkTokensDefault: Int?
+    /// `none` or a policy name (`expected_value`). Live-mutable like
+    /// `depth`; the daemon builds its depth policy per request.
+    public var adaptivePolicy: String?
+    /// False for a family that owns its own draft policy; the app hides
+    /// the Adaptive depth toggle then.
+    public var adaptiveDepthSupported: Bool?
 
     public init(
         generationMode: String? = nil,
@@ -357,7 +369,11 @@ public struct MutableSettings: Codable, Equatable, Sendable {
         reasoningParser: String? = nil,
         reasoning: String? = nil,
         reasoningEffort: String? = nil,
-        prefillChunkTokens: Int? = nil
+        managedClientControls: String? = nil,
+        prefillChunkTokens: Int? = nil,
+        prefillChunkTokensDefault: Int? = nil,
+        adaptivePolicy: String? = nil,
+        adaptiveDepthSupported: Bool? = nil
     ) {
         self.generationMode = generationMode
         self.depth = depth
@@ -382,7 +398,11 @@ public struct MutableSettings: Codable, Equatable, Sendable {
         self.reasoningParser = reasoningParser
         self.reasoning = reasoning
         self.reasoningEffort = reasoningEffort
+        self.managedClientControls = managedClientControls
         self.prefillChunkTokens = prefillChunkTokens
+        self.prefillChunkTokensDefault = prefillChunkTokensDefault
+        self.adaptivePolicy = adaptivePolicy
+        self.adaptiveDepthSupported = adaptiveDepthSupported
     }
 
     enum CodingKeys: String, CodingKey {
@@ -409,7 +429,11 @@ public struct MutableSettings: Codable, Equatable, Sendable {
         case reasoningParser = "reasoning_parser"
         case reasoning
         case reasoningEffort = "reasoning_effort"
+        case managedClientControls = "managed_client_controls"
         case prefillChunkTokens = "prefill_chunk_tokens"
+        case prefillChunkTokensDefault = "prefill_chunk_tokens_default"
+        case adaptivePolicy = "adaptive_policy"
+        case adaptiveDepthSupported = "adaptive_depth_supported"
     }
 }
 
@@ -436,6 +460,10 @@ public struct PrefillState: Codable, Equatable, Sendable {
     public var ssdRestoreS: Double?
     public var ssdSuffixTokens: Int?
     public var startedS: Double?
+    /// Why this prompt is read again and how long it should take (the
+    /// server's `reread`, published before the replay); nil from older
+    /// daemons and before the restore finished.
+    public var reread: PrefillReread?
 
     public init(
         phase: String,
@@ -459,7 +487,8 @@ public struct PrefillState: Codable, Equatable, Sendable {
         ssdCachedTokens: Int? = nil,
         ssdRestoreS: Double? = nil,
         ssdSuffixTokens: Int? = nil,
-        startedS: Double? = nil
+        startedS: Double? = nil,
+        reread: PrefillReread? = nil
     ) {
         self.phase = phase
         self.tokensDone = tokensDone
@@ -483,6 +512,7 @@ public struct PrefillState: Codable, Equatable, Sendable {
         self.ssdRestoreS = ssdRestoreS
         self.ssdSuffixTokens = ssdSuffixTokens
         self.startedS = startedS
+        self.reread = reread
     }
 
     enum CodingKeys: String, CodingKey {
@@ -508,6 +538,7 @@ public struct PrefillState: Codable, Equatable, Sendable {
         case ssdRestoreS = "ssd_restore_s"
         case ssdSuffixTokens = "ssd_suffix_tokens"
         case startedS = "started_s"
+        case reread
     }
 }
 
@@ -523,6 +554,15 @@ public struct InFlightRequest: Codable, Equatable, Sendable, Identifiable {
     public var lastProgress: DynamicObject
     public var prefillState: PrefillState?
     public var cancelled: Bool
+
+    /// The attention context grows during generation, even though the input
+    /// prompt stays fixed. Read this request's counters, never another turn's.
+    public var contextTokens: Int? {
+        guard let promptTokens else { return nil }
+        let generated = lastProgress.values["completion_tokens"]?.intValue
+            ?? lastProgress.values["generated_tokens"]?.intValue ?? 0
+        return max(0, promptTokens) + max(0, generated)
+    }
 
     enum CodingKeys: String, CodingKey {
         case requestId = "request_id"
@@ -676,7 +716,7 @@ public struct MetricsLatest: Codable, Equatable, Sendable {
                     : verifyCallsFallback
                 guard drafted > 0 else { return nil }
                 return AcceptanceCounterRow(
-                    label: "D\(idx + 1)",
+                    label: tr("D%lld", idx + 1),
                     accepted: acceptedCount,
                     drafted: drafted
                 )
@@ -690,7 +730,7 @@ public struct MetricsLatest: Codable, Equatable, Sendable {
 
         return [
             AcceptanceCounterRow(
-                label: "ALL",
+                label: tr("ALL"),
                 accepted: accepted,
                 drafted: drafted
             ),
@@ -763,8 +803,9 @@ public struct LifetimeSnapshot: Codable, Equatable, Sendable {
     }
 }
 
-public struct SessionBankPrefix: Codable, Equatable, Sendable {
+public struct SessionBankPrefix: Codable, Equatable, Identifiable, Sendable {
     public var sessionId: String
+    public var tokenHash: String?
     public var prefixLen: Int
     public var hits: Int
     public var nbytes: Int
@@ -773,8 +814,18 @@ public struct SessionBankPrefix: Codable, Equatable, Sendable {
     public var policyFingerprint: String?
     public var hasLiveRef: Bool?
 
+    // One conversation can retain several distinct prefix snapshots.
+    // Keep each tile stable as its hit count and access time change.
+    public var id: String {
+        if let tokenHash, !tokenHash.isEmpty {
+            return "\(sessionId):\(tokenHash)"
+        }
+        return "\(sessionId):\(prefixLen):\(createdAtS):\(policyFingerprint ?? "")"
+    }
+
     enum CodingKeys: String, CodingKey {
         case sessionId = "session_id"
+        case tokenHash = "token_hash"
         case prefixLen = "prefix_len"
         case hits
         case nbytes
@@ -1135,6 +1186,9 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     public var depth: Int
     public var profile: DynamicObject
     public var contextWindow: Int
+    /// The conversation length this daemon executes (`/health`
+    /// `execution_window`); nil from older daemons.
+    public var executionWindow: ServedExecutionWindow?
     public var maxResponseTokens: Int?
     public var activeRequests: Int
     public var fanMode: String?
@@ -1148,7 +1202,8 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     public var unifiedMemoryBytes: Int?
     public var scheduler: DynamicObject?
     public var sessionBank: SessionBank?
-    public var ssdSessionCache: SessionBankColdTier?
+    /// The SSD tier's stats, read leniently (the low-disk banner reads it).
+    public var ssdSessionCache: SSDSessionCacheHealth?
     public var startup: Startup?
     public var thermal: Thermal?
     public var vision: VisionCapability?
@@ -1168,6 +1223,7 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         case depth
         case profile
         case contextWindow = "context_window"
+        case executionWindow = "execution_window"
         case maxResponseTokens = "max_response_tokens"
         case activeRequests = "active_requests"
         case fanMode = "fan_mode"
@@ -1185,6 +1241,21 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         case startup
         case thermal
         case vision
+    }
+}
+
+/// What `/health` publishes as `execution_window`: the conversation length,
+/// prompt plus answer, the daemon executes (`tokens`). Pi and OpenCode are
+/// configured from it instead of the raw window setting, and it is Pi's
+/// answer ceiling (`ClientContextBudget`). The half-window `answer_tokens`
+/// that daemons built from 59288061 also send is not read.
+public struct ServedExecutionWindow: Codable, Equatable, Sendable {
+    public var tokens: Int
+    public var basis: String?
+
+    public init(tokens: Int, basis: String? = nil) {
+        self.tokens = tokens
+        self.basis = basis
     }
 }
 
@@ -1354,6 +1425,7 @@ public struct DashboardSnapshot: Codable, Equatable, Sendable {
     public var inFlight: [InFlightRequest]
     public var latest: MetricsLatest?
     public var recent: [MetricsLatest]
+    public var prefillRates: PrefillRateSummary?
     public var rolling: RollingMetrics
     public var lifetime: LifetimeSnapshot
     public var sessions: SessionsPayload
@@ -1396,6 +1468,7 @@ public struct DashboardSnapshot: Codable, Equatable, Sendable {
         case inFlight = "in_flight"
         case latest
         case recent
+        case prefillRates = "prefill_rates"
         case rolling
         case lifetime
         case sessions
@@ -1432,6 +1505,25 @@ public struct MemoryGuardEvent: Codable, Equatable, Sendable {
     /// clears the allocator cache even at zero evictions).
     public var didShed: Bool {
         (bankEntriesEvicted ?? 0) > 0 || action == "allocation_failure_shed"
+    }
+}
+
+/// The same measured chunks as the live prefill dial, aggregated by compute
+/// time. Waiting, cache restore and MTP history have separate latency receipts.
+public struct PrefillRateSummary: Codable, Equatable, Sendable {
+    public var tokens: Int
+    public var computeTimeS: Double
+    public var peakTokS: Double?
+
+    public var averageTokS: Double? {
+        guard tokens > 0, computeTimeS.isFinite, computeTimeS > 0 else { return nil }
+        return Double(tokens) / computeTimeS
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case tokens
+        case computeTimeS = "compute_time_s"
+        case peakTokS = "peak_tok_s"
     }
 }
 

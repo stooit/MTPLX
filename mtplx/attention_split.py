@@ -7,12 +7,165 @@ from typing import Any
 
 import mlx.core as mx
 
+from .attention_context import (
+    current_attention_phase,
+    format_kv_attention_record,
+    note_kv_attention_record,
+)
+from .attention_math import attention_gate
+from .compile_state import in_compiled_step_body, is_compile_trace_error
+from .rope_origin import (
+    cache_owns_rotary_origin,
+    note_unowned_rotary_origin,
+    rope_offset_of,
+)
+
 
 def _env_enabled(name: str, *, default: bool = False) -> bool:
     raw = os.environ.get(name)
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+# KV attention diagnostic (issue #526: all-NaN logits under q4/q8 KV with no
+# way to tell from the log which attention route produced them).
+#
+#   MTPLX_KV_ATTENTION_TRACE=1          one line per full-attention call here
+#   MTPLX_KV_ATTENTION_TRACE=nonfinite  every call's output is checked; only
+#                                       non-finite ones print
+#   unset                               no device read and no sync
+#
+# In every mode each trunk layer's latest call is recorded, host facts only,
+# in the current request's record (attention_context), and a request that
+# fails with non-finite logits reports the first layer's record. Checking an
+# output costs a sync per layer, which is why it is opt-in. A compiled step
+# runs this Python body at trace time only: its record is kept as a trace
+# and its printed line says offset=traced and finite=traced.
+
+
+def _kv_attention_trace_mode() -> str:
+    raw = (os.environ.get("MTPLX_KV_ATTENTION_TRACE") or "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return ""
+    if raw in ("nonfinite", "non_finite", "non-finite"):
+        return "nonfinite"
+    return "all"
+
+
+def _kv_cache_bits(cache: Any) -> int | str:
+    if cache is None:
+        return "-"
+    if getattr(cache, "turboquant", False):
+        return "turboquant"
+    bits = getattr(cache, "kv_bits", None)  # promoted quantized adapter
+    if bits is None and getattr(cache, "kv_quant", False):
+        bits = cache.kv_quant_config.bits  # eager quantized pages
+    return 16 if bits is None else int(bits)
+
+
+def _kv_cache_capacity(cache: Any) -> int | None:
+    if cache is None:
+        return None
+    capacity = getattr(cache, "capacity", None)  # paged caches and adapters
+    if isinstance(capacity, int):
+        return capacity
+    # Plain instance attributes only: on some containers ``keys`` is a
+    # property that dequantizes or concatenates the whole cache.
+    fields = getattr(cache, "__dict__", {})
+    keys = fields.get("keys")
+    if keys is None and isinstance(fields.get("cache"), list) and fields["cache"]:
+        keys = fields["cache"][0]  # tensor-offset adapters: [keys, values, offset]
+    shape = getattr(keys, "shape", None)
+    return int(shape[2]) if shape is not None and len(shape) == 4 else None
+
+
+def _kv_mask_kind(mask: Any) -> str:
+    if mask is None:
+        return "none"
+    if isinstance(mask, str):
+        return mask
+    return "array_" + str(getattr(mask, "dtype", "?")).removeprefix("mlx.core.")
+
+
+def _host_value(value: Any) -> Any:
+    """``value.item()`` eagerly; None while ``mx.compile`` traces it."""
+    try:
+        return value.item()
+    except ValueError as exc:
+        if is_compile_trace_error(exc):
+            return None
+        raise
+
+
+def _note_kv_attention(
+    attn: Any,
+    cache: Any,
+    queries: Any,
+    output: Any,
+    mask: Any,
+    route: str,
+    fallback: str,
+) -> None:
+    layer = int(getattr(attn, "_mtplx_full_attention_index", -1))
+    if layer < 0:
+        # Not a trunk full-attention layer (a draft head sharing the class):
+        # its call never feeds the target logits a failure reports.
+        return
+    offset = getattr(cache, "offset", None) if cache is not None else None
+    shown_offset: Any = (
+        offset if isinstance(offset, int) else ("array" if isinstance(offset, mx.array) else "-")
+    )
+    traced = in_compiled_step_body()
+    finite = "unchecked"
+    mode = _kv_attention_trace_mode()
+    if mode:
+        verdict = _host_value(mx.all(mx.isfinite(output)))
+        if verdict is None:
+            traced = True
+        finite = "traced" if verdict is None else str(int(bool(verdict)))
+        if isinstance(offset, mx.array):
+            value = _host_value(offset)
+            shown_offset = "traced" if value is None else int(value)
+    record = (
+        layer,
+        current_attention_phase(),
+        "none" if cache is None else type(cache).__name__,
+        _kv_cache_bits(cache),
+        route,
+        queries.dtype,
+        shown_offset,
+        _kv_cache_capacity(cache),
+        int(queries.shape[2]),
+        _kv_mask_kind(mask),
+        fallback,
+        finite,
+    )
+    note_kv_attention_record(layer, record, traced=traced)
+    if mode == "all" or (mode == "nonfinite" and finite == "0"):
+        import sys as _sys
+
+        print(format_kv_attention_record(record), file=_sys.stderr, flush=True)
+
+
+def _paged_route_label(cache: Any) -> str:
+    """Route label for a call the cache's own ``paged_attention`` served."""
+    if getattr(cache, "kv_quant", False):
+        # Eager quantized pages latch one numerics route per request.
+        return "paged_kv_quant_" + str(getattr(cache, "_kv_quant_route", None) or "unlatched")
+    return "paged_kernel"
+
+
+def _paged_decline_label(cache: Any, mask: Any) -> str:
+    """Why ``paged_attention`` returned None (host data only)."""
+    if isinstance(mask, mx.array) and hasattr(cache, "rollback_state"):
+        # Tensor-offset paged adapters build capacity-wide array masks and
+        # their kernels take only causal/None masks.
+        return "array_mask"
+    bailout = getattr(cache, "paged_attention_last_bailout", None)
+    if isinstance(bailout, dict) and bailout.get("reason"):
+        return "last_bailout_" + str(bailout["reason"])
+    return "paged_declined"
 
 
 # F23b (2026-08-16): packed-GQA route declines. Counted only when the lane
@@ -35,6 +188,28 @@ def _count_gqa_packed_route_bail(reason: str) -> None:
     )
 
 
+#: The positive receipt next to the bail counts above (issue #506): how often
+#: the packed route ACCEPTED a verify window, keyed ``q<rows>_cap<bucket>``.
+#: Read both the same way. They are cumulative since boot, and they tick in
+#: Python, so inside the compiled verifier they count graph TRACES, not calls:
+#: one trace per (window, capacity bucket), and the compiled graph then runs
+#: the kernel on every call without coming back here. Warm-up traces small
+#: capacities, so ``capacity_below_threshold`` on a fresh daemon is warm-up,
+#: not the first request. Above the compiled-verify context fence the verifier
+#: runs eagerly and both counters count calls.
+gqa_packed_route_engaged_counts: dict[str, int] = {}
+
+
+def _count_gqa_packed_route_engaged(q_len: int, capacity: int) -> None:
+    # An eager cache grows 256 rows at a time; a power-of-two bucket keeps the
+    # key set small over a long session.
+    bucket = 1 << max(0, int(capacity).bit_length() - 1)
+    key = f"q{int(q_len)}_cap{bucket}"
+    gqa_packed_route_engaged_counts[key] = (
+        gqa_packed_route_engaged_counts.get(key, 0) + 1
+    )
+
+
 def _env_index_set(name: str) -> set[int]:
     raw = os.environ.get(name, "")
     out: set[int] = set()
@@ -48,6 +223,18 @@ def _env_index_set(name: str) -> set[int]:
 
 def _cache_offset_value(cache: Any) -> int | mx.array:
     return getattr(cache, "offset", 0) if cache is not None else 0
+
+
+def _cache_rope_offset(cache: Any) -> int | mx.array:
+    """Where the rope rotates the next row: the cache's own rotary origin.
+
+    A stock cache has none, so this is its host offset. A tensor-offset
+    cache of the compiled routes owns one (``rope_origin.RotaryOrigin``): the
+    plain offset array for a text request and ``offset + rope_delta`` for an
+    image request, so the traced graph never reads the request context.
+    """
+
+    return rope_offset_of(cache) if cache is not None else 0
 
 
 def _cache_offset_static_int(cache: Any) -> int | None:
@@ -162,8 +349,28 @@ def _install_split_attention_hook(attn: Any) -> bool:
         mask: mx.array | None = None,
         cache: Any | None = None,
     ) -> mx.array:
-        if not getattr(self, "_mtplx_split_full_attention_enabled", False):
-            return original_call(self, x, mask=mask, cache=cache)
+        route_off = not getattr(self, "_mtplx_split_full_attention_enabled", False)
+        if route_off and not cache_owns_rotary_origin(cache):
+            # No MTPLX attention route asked for, and the cache has no rotary
+            # origin of its own: the stock forward, untouched. A cache that
+            # owns one (an image request on a compiled route) rotates at it
+            # below; the body under it is the stock forward's, row for row.
+            # The canary first: a tensor-offset cache that SHOULD have owned
+            # one is counted here, before the stock forward ropes it plainly.
+            if current_attention_phase() != "decode_verify" or not (
+                _attention_has_gated_q_proj(self)
+            ):
+                note_unowned_rotary_origin(cache)
+                return original_call(self, x, mask=mask, cache=cache)
+            # A gated verify forward takes the body as well (its rope reads
+            # the offset through rope_offset_of, which runs the same canary).
+            # With no route asked for, every lane below stays off (blockwise
+            # included, which has a switch of its own) and the body is the
+            # stock forward row for row, except that its gate goes through
+            # attention_gate: mlx-lm's ``output * mx.sigmoid(gate)`` runs a
+            # standalone sigmoid eagerly and a fused one inside the compiled
+            # verifier's trace, which differ in the last bit of some bfloat16
+            # and float32 values (mtplx/attention_math.py).
         if not _attention_has_gated_q_proj(self):
             return original_call(self, x, mask=mask, cache=cache)
 
@@ -191,7 +398,6 @@ def _install_split_attention_hook(attn: Any) -> bool:
             3,
         )
 
-        cached_prefix_offset = _cache_offset_value(cache)
         cached_prefix_len = _cache_offset_static_int(cache)
         blockwise_threshold = int(
             getattr(self, "_mtplx_blockwise_full_attention_threshold", 1024)
@@ -203,6 +409,7 @@ def _install_split_attention_hook(attn: Any) -> bool:
         )
         blockwise_enabled = bool(
             cache is not None
+            and not (route_off and not cache_owns_rotary_origin(cache))
             and getattr(self, "_mtplx_blockwise_full_attention_enabled", False)
             and cached_prefix_len is not None
             and cached_prefix_len >= blockwise_threshold
@@ -219,8 +426,9 @@ def _install_split_attention_hook(attn: Any) -> bool:
             and can_slice_mask
         )
         if cache is not None:
-            queries = self.rope(queries, offset=cached_prefix_offset)
-            keys = self.rope(keys, offset=cached_prefix_offset)
+            rope_offset = _cache_rope_offset(cache)
+            queries = self.rope(queries, offset=rope_offset)
+            keys = self.rope(keys, offset=rope_offset)
             if blockwise_enabled or vllm_metal_paged_enabled:
                 cache.update_without_fetch(keys, values)
             else:
@@ -349,6 +557,8 @@ def _install_split_attention_hook(attn: Any) -> bool:
             and int(queries.shape[2]) > max(1, chunk_size)
             and can_slice_mask
         )
+        route = "sdpa"
+        fallback = ""
         if should_use_vllm_metal_paged:
             impl_override = (
                 "fast_sdpa_gather"
@@ -361,7 +571,10 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 mask=mask,
                 impl_override=impl_override,
             )
+            route = _paged_route_label(cache)
             if output is None:
+                route = "dense_state_sdpa"
+                fallback = _paged_decline_label(cache, mask)
                 if hasattr(cache, "record_dense_fallback"):
                     cache.record_dense_fallback()
                 elif hasattr(cache, "dense_fallback_calls"):
@@ -390,11 +603,64 @@ def _install_split_attention_hook(attn: Any) -> bool:
             )
 
             output = None
+            # MTPLX_NAX_FLASH_ROUTE (2026-09-01 hyper K2): TensorOps
+            # flash-decoding kernel (in-threadgroup key split, no V staging)
+            # for every packed-eligible window. Walk bench 72.7k QL4:
+            # 1.08 ms/layer vs packed 1.42 (-24%) at half the power. Bails
+            # fall through to the scalar routes unchanged.
+            if _env_enabled("MTPLX_NAX_FLASH_ROUTE") and int(queries.shape[2]) >= 2:
+                from .kernels.sdpa_nax_flash import sdpa_nax_flash
+                from .kernels.sdpa_nax_flash_dsplit import sdpa_nax_flash_dsplit
+
+                # Variant B (head-dim split, 64 accumulators/thread, no spills) owns the
+                # M<=32 windows (QL<=5 at GQA 6): 0.917 vs 1.015 ms/layer at 72.7k, 0.257 vs
+                # 0.306 at 16k. Variant A covers the wider windows (QL 6-10). Both bail to
+                # the scalar routes on any contract miss.
+                if not lane_disabled("nax_flash_dsplit_sdpa"):
+                    output = sdpa_nax_flash_dsplit(
+                        queries=queries,
+                        keys=cache.keys,
+                        values=cache.values,
+                        offset=cache.offset,
+                        scale=self.scale,
+                    )
+                if output is None and not lane_disabled("nax_flash_sdpa"):
+                    output = sdpa_nax_flash(
+                        queries=queries,
+                        keys=cache.keys,
+                        values=cache.values,
+                        offset=cache.offset,
+                        scale=self.scale,
+                    )
+                if output is not None:
+                    route = "nax_flash"
+                    self._mtplx_nax_flash_calls = (
+                        int(getattr(self, "_mtplx_nax_flash_calls", 0)) + 1
+                    )
+                    if _env_enabled("MTPLX_GQA_PACKED_SDPA_TRACE") and (
+                        self._mtplx_nax_flash_calls <= 2
+                    ):
+                        import sys as _sys
+
+                        print(
+                            "mtplx_nax_flash_route engaged "
+                            f"layer={getattr(self, '_mtplx_full_attention_index', -1)} "
+                            f"q_len={int(queries.shape[2])} "
+                            f"capacity={int(cache.keys.shape[2])}",
+                            file=_sys.stderr,
+                            flush=True,
+                        )
+            if output is not None:
+                pass
             # MTPLX_NAX_TILE_ROUTE (2026-08-26 hyper): TensorOps wide-M tile
             # kernel for q_len >= 6 — the M-curve regime where the scalar
             # kernels pay (Battery A + spot receipts: QL9 +34%/+45% at
             # 71k/128k). Bails fall through to the scalar routes unchanged.
-            if _env_enabled("MTPLX_NAX_TILE_ROUTE") and int(queries.shape[2]) >= 6:
+            elif (
+                _env_enabled("MTPLX_NAX_TILE_ROUTE")
+                and int(queries.shape[2]) >= 6
+                and not lane_disabled("nax_tile_sdpa")
+            ):
                 from .kernels.sdpa_nax_tile import sdpa_nax_tile
 
                 output = sdpa_nax_tile(
@@ -405,6 +671,7 @@ def _install_split_attention_hook(attn: Any) -> bool:
                     scale=self.scale,
                 )
                 if output is not None:
+                    route = "nax_tile"
                     self._mtplx_nax_tile_calls = (
                         int(getattr(self, "_mtplx_nax_tile_calls", 0)) + 1
                     )
@@ -415,6 +682,7 @@ def _install_split_attention_hook(attn: Any) -> bool:
             # from QL7 (QL8 68.6 vs stock 83.7; QL9 with the mixed 4+5 v3
             # tail 61.1 vs stock 83.6, -27%).
             elif gqa_packed_wide and int(queries.shape[2]) >= 7:
+                route = "gqa_packed_grouped"
                 output = sdpa_gqa_packed_tail_grouped(
                     queries=queries,
                     keys=cache.keys,
@@ -423,6 +691,7 @@ def _install_split_attention_hook(attn: Any) -> bool:
                     scale=self.scale,
                 )
             else:
+                route = "gqa_packed"
                 output = sdpa_gqa_packed_tail(
                     queries=queries,
                     keys=cache.keys,
@@ -433,6 +702,9 @@ def _install_split_attention_hook(attn: Any) -> bool:
             if output is not None:
                 self._mtplx_gqa_packed_sdpa_calls = (
                     int(getattr(self, "_mtplx_gqa_packed_sdpa_calls", 0)) + 1
+                )
+                _count_gqa_packed_route_engaged(
+                    int(queries.shape[2]), int(cache.keys.shape[2])
                 )
                 if _env_enabled("MTPLX_GQA_PACKED_SDPA_TRACE") and (
                     self._mtplx_gqa_packed_sdpa_calls <= 2
@@ -458,6 +730,8 @@ def _install_split_attention_hook(attn: Any) -> bool:
                         file=_sys.stderr,
                         flush=True,
                     )
+                route = "sdpa"
+                fallback = "gqa_packed_declined"
                 output = scaled_dot_product_attention(
                     queries,
                     keys,
@@ -477,7 +751,10 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 mask=mask if isinstance(mask, mx.array) else None,
                 max_q_len=sdpa_2pass_max_q,
             )
+            route = "sdpa_2pass"
             if output is None:
+                route = "sdpa"
+                fallback = "sdpa_2pass_declined"
                 output = scaled_dot_product_attention(
                     queries,
                     keys,
@@ -489,6 +766,7 @@ def _install_split_attention_hook(attn: Any) -> bool:
         elif blockwise_enabled and can_slice_mask:
             from .block_attention import blockwise_attention
 
+            route = "blockwise"
             output = blockwise_attention(
                 queries=queries,
                 cache=cache,
@@ -499,6 +777,7 @@ def _install_split_attention_hook(attn: Any) -> bool:
             self._mtplx_split_full_attention_calls = int(
                 getattr(self, "_mtplx_split_full_attention_calls", 0)
             ) + 1
+            route = "split_sdpa"
             output = split_sdpa_output(
                 queries=queries,
                 keys=keys,
@@ -518,8 +797,9 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 scale=self.scale,
                 mask=mask,
             )
+        _note_kv_attention(self, cache, queries, output, mask, route, fallback)
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        return self.o_proj(output * mx.sigmoid(gate))
+        return self.o_proj(attention_gate(output, gate))
 
     cls.__call__ = split_call
     cls._mtplx_split_full_attention_installed = True

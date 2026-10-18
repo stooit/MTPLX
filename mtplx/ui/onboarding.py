@@ -17,7 +17,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from mtplx.constants import (
     EXPECTED_ALL_PREQUANTIZED_MTP_KEYS,
@@ -28,38 +28,18 @@ from mtplx.constants import (
     expand_mtp_layer_keys,
 )
 from mtplx.default_models import (
+    catalog_model_ref,
     DefaultModelSelection,
+    DefaultModelUnavailable,
     OPTIMIZED_QUALITY_DESCRIPTION,
     OPTIMIZED_QUALITY_LABEL,
-    QWEN38_BARE_SPEED_DESCRIPTION,
-    QWEN38_BARE_SPEED_LABEL,
-    QWEN38_OPTIMIZED_QUALITY_DESCRIPTION,
-    QWEN38_OPTIMIZED_QUALITY_LABEL,
-    QWEN38_OPTIMIZED_SPEED_DESCRIPTION,
-    QWEN38_OPTIMIZED_SPEED_LABEL,
-    QWEN38_BARE_SPEED_FP16_LABEL,
-    QWEN38_FP16_SUFFIX,
-    QWEN38_OPTIMIZED_QUALITY_FP16_LABEL,
-    QWEN38_OPTIMIZED_SPEED_FP16_LABEL,
     is_verified_default_model_ref,
     is_optimized_quality_model_ref,
-    optimized_quality_model_ref,
     public_model_id_for_ref,
-    qwen38_bare_speed_fp16_model_ref,
-    qwen38_bare_speed_model_ref,
-    qwen38_optimized_quality_fp16_model_ref,
-    qwen38_optimized_quality_model_ref,
     select_default_model,
 )
-from mtplx.profiles import (
-    DEFAULT_HF_MODEL_ID,
-    QWEN38_BARE_SPEED_FP16_HF_MODEL_ID,
-    QWEN38_BARE_SPEED_HF_MODEL_ID,
-    QWEN38_OPTIMIZED_QUALITY_FP16_HF_MODEL_ID,
-    QWEN38_OPTIMIZED_QUALITY_HF_MODEL_ID,
-    QWEN38_OPTIMIZED_SPEED_FP16_HF_MODEL_ID,
-    QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID,
-)
+from mtplx.profiles import DEFAULT_HF_MODEL_ID
+from mtplx.model_catalog import LEGACY_TIER, chip_tier_for_generation, recommended_models
 from mtplx.server_urls import bind_label, is_wildcard_bind, local_url_for_bind
 
 DEFAULT_HF_MODEL = DEFAULT_HF_MODEL_ID
@@ -81,11 +61,13 @@ LEGACY_OPTIMIZED_MODEL_NAMES = frozenset(
 # user never has to scroll past unsupported entries to find a launchable one.
 _TIER_RANK: dict[str, int] = {
     "verified": 0,
+    "qualification-pending": 0,
     "arch-compatible": 1,
     "needs-verification": 2,
     "mtp-invalid": 3,
     "mtp-missing": 4,
     "backend-pending": 5,
+    "engine-update": 5,
     "no-mtp": 6,
     "incompatible": 7,
     "unknown": 8,
@@ -129,7 +111,17 @@ def _pretty_path(value: str | Path | None) -> str:
 
 
 def _verified_default_selection() -> DefaultModelSelection:
-    return select_default_model()
+    """The verified default for this Mac, or a clean exit with the reason.
+
+    A Mac that cannot run any MTPLX model (an Intel processor, or less
+    memory than the smallest pack needs) gets the one-sentence message and
+    exit status 1 before any screen offers it a download.
+    """
+
+    try:
+        return select_default_model()
+    except DefaultModelUnavailable as exc:
+        raise SystemExit(exc.message) from exc
 
 
 def _verified_default_model() -> str:
@@ -190,10 +182,11 @@ class ScannedModel:
     """A model directory found while walking a user-supplied folder.
 
     ``tier`` is the normalized compatibility verdict, one of
-    ``verified`` / ``arch-compatible`` / ``needs-verification`` /
-    ``mtp-invalid`` / ``mtp-missing`` / ``backend-pending`` / ``no-mtp`` /
-    ``incompatible`` / ``unknown``. The display layer turns it into a coloured
-    badge. ``arch-compatible`` means launchable, not merely recognized.
+    ``verified`` / ``qualification-pending`` / ``arch-compatible`` /
+    ``needs-verification`` / ``mtp-invalid`` / ``mtp-missing`` /
+    ``backend-pending`` / ``engine-update`` / ``no-mtp`` / ``incompatible`` /
+    ``unknown``. The display layer turns it into a coloured badge.
+    ``arch-compatible`` means launchable, not merely recognized.
     """
 
     path: Path
@@ -476,7 +469,11 @@ def _classify_scanned_model(model_dir: Path) -> ScannedModel:
     stub.runtime_contract_path = str(contract_path) if contract_path.is_file() else None
 
     try:
-        from mtplx.backends.registry import compatibility_for_inspection
+        from mtplx.backends.registry import (
+            ENGINE_UPDATE_REQUIRED,
+            SUPPORT_QUALIFICATION_PENDING,
+            compatibility_for_inspection,
+        )
     except Exception as exc:
         return ScannedModel(
             path=model_dir,
@@ -509,6 +506,8 @@ def _classify_scanned_model(model_dir: Path) -> ScannedModel:
     artifact_missing = mtp_num_hidden_layers > 0 and not mtp_artifact_exists
     if raw_tier == "verified":
         tier = "verified"
+    elif verdict.support_level == SUPPORT_QUALIFICATION_PENDING:
+        tier = "qualification-pending"
     elif verdict.can_run or raw_tier == "family-compatible-unverified":
         tier = "arch-compatible"
     elif raw_tier == "architecture-compatible-but-unverified":
@@ -540,6 +539,8 @@ def _classify_scanned_model(model_dir: Path) -> ScannedModel:
             tier = "needs-verification"
     elif raw_tier == "no-MTP":
         tier = "no-mtp"
+    elif runtime_status == ENGINE_UPDATE_REQUIRED:
+        tier = "engine-update"
     elif raw_tier == "incompatible-architecture":
         tier = "backend-pending" if runtime_status == "recognized-backend-pending" else "incompatible"
     else:
@@ -558,6 +559,8 @@ def _tier_badge(tier: str) -> tuple[str, str]:
 
     if tier == "verified":
         return ("Verified", "bold green")
+    if tier == "qualification-pending":
+        return ("Official pack, qualification pending", "green")
     if tier == "arch-compatible":
         return ("Runnable (unverified)", "yellow")
     if tier == "needs-verification":
@@ -568,6 +571,8 @@ def _tier_badge(tier: str) -> tuple[str, str]:
         return ("MTP weights missing", "yellow")
     if tier == "backend-pending":
         return ("Backend not runnable yet", "dim")
+    if tier == "engine-update":
+        return ("Needs a newer MTPLX", "yellow")
     if tier == "no-mtp":
         return ("No MTP head", "dim")
     if tier == "incompatible":
@@ -859,7 +864,9 @@ def _print_summary(
         return
     table = Table.grid(padding=(0, 2))
     table.add_column(style="dim", justify="right", no_wrap=True)
-    table.add_column(no_wrap=False)
+    # Fold a long folder path onto the next line instead of cutting off
+    # the pack name at the end.
+    table.add_column(no_wrap=False, overflow="fold")
     table.add_row("Model", model_display)
     table.add_row("Mode", mode_label(state))
     table.add_row("Interface", interface_label(state.get("target")))
@@ -880,13 +887,19 @@ def _print_summary(
 _MAX_INSTALLED_PICKER_ROWS = 6
 
 
-def _installed_models_for_screen() -> list[Any]:
+def _installed_models_for_screen(
+    *,
+    cache_dir: str | Path | None = None,
+    search_dirs: Iterable[str | Path] | None = None,
+) -> list[Any]:
     """Complete installs from the local cache for the 'On this Mac' group."""
 
     try:
         from mtplx.model_catalog import scan_installed_models
 
-        return list(scan_installed_models())[:_MAX_INSTALLED_PICKER_ROWS]
+        return list(
+            scan_installed_models(cache_dir, search_dirs=search_dirs)
+        )[:_MAX_INSTALLED_PICKER_ROWS]
     except Exception:
         return []
 
@@ -942,6 +955,27 @@ def screen_model(
     keep an old model as the speed lane.
     """
 
+    return _screen_model_choice(
+        configured=configured, installed=installed, app_model=app_model
+    )[0]
+
+
+def _screen_model_choice(
+    *,
+    configured: str | None = None,
+    installed: list[Any] | None = None,
+    app_model: str | None = None,
+) -> tuple[str, dict | None]:
+    """``screen_model``'s pick and the row it came from.
+
+    The second value is the verified default's selection when the user took
+    the row marked as this Mac's verified default that holds the default's
+    own ref, and ``None`` for every other pick. Setup saves it as
+    ``model_selection``, and only that pick follows the default when it
+    moves: a local folder, a catalog row or a custom repo stays as chosen
+    even when it lands on the default's own copy (#573).
+    """
+
     verified_selection = _verified_default_selection()
     verified_default = verified_selection.model
     verified_label = verified_selection.label
@@ -956,39 +990,11 @@ def screen_model(
     rows: list[tuple[str, str, str]] = []
     app_row_index: int | None = None
     verified_row_index: int | None = None
+    default_rows: set[int] = set()
     verified_covered_by_install = False
-    quality_covered_by_install = False
-    # Qwen 3.8 trio (2026-08-15 release): on modern Macs the verified default
-    # is Qwen 3.8 Optimized Speed, and the two siblings are offered right
-    # under it so a fresh user sees the whole 3.8 line-up. M1/M2 and <32 GiB
-    # Macs keep their FP16 / 9B routing and the 3.6 Quality row.
-    qwen38_fp16 = verified_selection.hf_model == QWEN38_OPTIMIZED_SPEED_FP16_HF_MODEL_ID
-    offers_qwen38 = qwen38_fp16 or (
-        verified_selection.hf_model == QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID
-    )
-    memory_gib = verified_selection.memory_gib
-    offers_qwen38_quality = offers_qwen38 and (
-        memory_gib is None or memory_gib >= 33.0
-    )
-    if qwen38_fp16:
-        # M1/M2: the whole line-up is the FP16 sibling set.
-        qwen38_speed_label = QWEN38_OPTIMIZED_SPEED_FP16_LABEL
-        qwen38_bare_label = QWEN38_BARE_SPEED_FP16_LABEL
-        qwen38_quality_label = QWEN38_OPTIMIZED_QUALITY_FP16_LABEL
-        qwen38_bare_hf_id = QWEN38_BARE_SPEED_FP16_HF_MODEL_ID
-        qwen38_quality_hf_id = QWEN38_OPTIMIZED_QUALITY_FP16_HF_MODEL_ID
-        qwen38_bare_ref = qwen38_bare_speed_fp16_model_ref
-        qwen38_quality_ref = qwen38_optimized_quality_fp16_model_ref
-        qwen38_suffix = f"  ·  {QWEN38_FP16_SUFFIX}"
-    else:
-        qwen38_speed_label = QWEN38_OPTIMIZED_SPEED_LABEL
-        qwen38_bare_label = QWEN38_BARE_SPEED_LABEL
-        qwen38_quality_label = QWEN38_OPTIMIZED_QUALITY_LABEL
-        qwen38_bare_hf_id = QWEN38_BARE_SPEED_HF_MODEL_ID
-        qwen38_quality_hf_id = QWEN38_OPTIMIZED_QUALITY_HF_MODEL_ID
-        qwen38_bare_ref = qwen38_bare_speed_model_ref
-        qwen38_quality_ref = qwen38_optimized_quality_model_ref
-        qwen38_suffix = ""
+    tier = (LEGACY_TIER if verified_selection.variant == "fp16"
+            else chip_tier_for_generation(verified_selection.chip_generation))
+    available = recommended_models(memory_gib=verified_selection.memory_gib, chip_tier=tier)
     covered_hf_ids: set[str] = set()
     for item in installed_rows:
         catalog = getattr(item, "catalog", None)
@@ -1000,8 +1006,6 @@ def screen_model(
         if covers_verified:
             title = f"{title}  ·  verified default"
             verified_covered_by_install = True
-        if catalog is not None and catalog.id == "optimized-quality":
-            quality_covered_by_install = True
         if catalog is not None:
             covered_hf_ids.add(catalog.hf_model_id)
         rows.append((title, f"installed  ·  {_pretty_path(item.path)}", str(item.path)))
@@ -1009,6 +1013,8 @@ def screen_model(
             app_row_index = len(rows) - 1
         if covers_verified and verified_row_index is None:
             verified_row_index = len(rows) - 1
+        if covers_verified:
+            default_rows.add(len(rows) - 1)
     if show_configured and not any(
         str(item.path) == str(configured) for item in installed_rows
     ):
@@ -1016,37 +1022,13 @@ def screen_model(
             ("Use your configured model", _pretty_path(configured), str(configured))
         )
     if not verified_covered_by_install:
-        if offers_qwen38:
-            rows.append(
-                (
-                    f"{qwen38_speed_label}  ·  verified default",
-                    f"{QWEN38_OPTIMIZED_SPEED_DESCRIPTION}{qwen38_suffix}",
-                    verified_default,
-                )
-            )
-        else:
-            rows.append(("Verified default for this Mac", verified_label, verified_default))
+        rows.append((f"{verified_selection.display_name}  ·  verified default", verified_label, verified_default))
         verified_row_index = len(rows) - 1
-    if offers_qwen38 and qwen38_bare_hf_id not in covered_hf_ids:
-        rows.append(
-            (
-                qwen38_bare_label,
-                f"{QWEN38_BARE_SPEED_DESCRIPTION}{qwen38_suffix}",
-                qwen38_bare_ref(),
-            )
-        )
-    if offers_qwen38_quality and qwen38_quality_hf_id not in covered_hf_ids:
-        rows.append(
-            (
-                qwen38_quality_label,
-                f"{QWEN38_OPTIMIZED_QUALITY_DESCRIPTION}{qwen38_suffix}",
-                qwen38_quality_ref(),
-            )
-        )
-    if not quality_covered_by_install and not offers_qwen38:
-        rows.append(
-            ("Optimized Quality", _optimized_quality_label(), "__quality__")
-        )
+        default_rows.add(verified_row_index)
+    for pack in available:
+        if pack.hf_model_id == verified_selection.hf_model or pack.hf_model_id in covered_hf_ids:
+            continue
+        rows.append((pack.display_name, pack.detail, catalog_model_ref(pack)))
     rows.append(
         (
             "Custom Hugging Face repo",
@@ -1074,14 +1056,21 @@ def screen_model(
     _step_panel(step=1, total=3, title="Choose your model", options=options)
     valid_choices = [option[0] for option in options]
     choice = _prompt_choice("Select", valid_choices, default=default_choice)
-    value = rows[int(choice) - 1][2]
-    if value == "__quality__":
-        return optimized_quality_model_ref()
+    index = int(choice) - 1
+    value = rows[index][2]
     if value == "__hf__":
-        return _prompt_hf_repo_id(default=verified_default)
+        return _prompt_hf_repo_id(default=verified_default), None
     if value == "__local__":
-        return _pick_local_model(default=str(configured) if show_configured else None)
-    return value
+        folder = _pick_local_model(default=str(configured) if show_configured else None)
+        return folder, None
+    # Following re-resolves the default on every start, so only the copy the
+    # resolver itself loads can follow. Another copy of the default pack (a
+    # second library folder, one under a --model-search-dir folder the
+    # resolver does not search) is kept as chosen: following it would load a
+    # different folder or download the pack again.
+    if index not in default_rows or value != verified_default:
+        return value, None
+    return value, verified_selection.to_dict()
 
 
 def _pick_local_model(*, default: str | None) -> str:
@@ -1166,6 +1155,7 @@ def _scan_and_pick(root: Path) -> str | None:
     )
 
     verified = sum(1 for m in classified if m.tier == "verified")
+    pending = sum(1 for m in classified if m.tier == "qualification-pending")
     runnable = sum(1 for m in classified if m.tier == "arch-compatible")
     needs = sum(1 for m in classified if m.tier == "needs-verification")
     missing = sum(1 for m in classified if m.tier == "mtp-missing")
@@ -1173,6 +1163,8 @@ def _scan_and_pick(root: Path) -> str | None:
         f"Found {len(classified)} model(s) under {_pretty_path(root)}  ·  "
         f"{verified} verified, {runnable} runnable unverified"
     )
+    if pending:
+        intro += f", {pending} official pending qualification"
     if needs:
         intro += f", {needs} need verification"
     if missing:
@@ -1429,6 +1421,8 @@ def screen_server_surface(
 def run_onboarding_screens(
     *,
     configured_model: str | None = None,
+    cache_dir: str | Path | None = None,
+    search_dirs: Iterable[str | Path] | None = None,
     open_dashboard_override: bool | None = None,
     host: str = "127.0.0.1",
     port: int = 8000,
@@ -1445,9 +1439,12 @@ def run_onboarding_screens(
     ``True``/``False`` skip the question; ``None`` (default) asks.
     """
 
-    model = screen_model(
+    model, model_selection = _screen_model_choice(
         configured=configured_model,
-        installed=_installed_models_for_screen(),
+        installed=_installed_models_for_screen(
+            cache_dir=cache_dir,
+            search_dirs=search_dirs,
+        ),
         app_model=_app_settings_model(),
     )
     profile, max_mode = screen_mode()
@@ -1475,23 +1472,27 @@ def run_onboarding_screens(
         # the one-shot legacy migration never mistakes a real pick for the
         # old wizard default.
         state["profile_explicit"] = True
-    if is_verified_default_model_ref(model):
-        state["model_selection"] = _verified_default_selection().to_dict()
+    state["model_selection"] = model_selection
     return state
 
 
 def run_serve_onboarding_screens(
     *,
     configured_model: str | None = None,
+    cache_dir: str | Path | None = None,
+    search_dirs: Iterable[str | Path] | None = None,
     host: str = "127.0.0.1",
     port: int = 8000,
     default_open_browser: bool = False,
 ) -> dict:
     """Walk the advanced server setup screens and return the chosen state."""
 
-    model = screen_model(
+    model, model_selection = _screen_model_choice(
         configured=configured_model,
-        installed=_installed_models_for_screen(),
+        installed=_installed_models_for_screen(
+            cache_dir=cache_dir,
+            search_dirs=search_dirs,
+        ),
         app_model=_app_settings_model(),
     )
     profile, max_mode = screen_mode()
@@ -1523,8 +1524,7 @@ def run_serve_onboarding_screens(
     }
     if profile != PROFILE_AUTO:
         state["profile_explicit"] = True
-    if is_verified_default_model_ref(model):
-        state["model_selection"] = _verified_default_selection().to_dict()
+    state["model_selection"] = model_selection
     return state
 
 
@@ -1701,18 +1701,39 @@ def _quickstart_state_is_reusable(last: dict) -> bool:
     return model.startswith(("/", "~", "./", "../", "models/"))
 
 
+def _follows_verified_default(state: dict) -> bool:
+    """Whether a saved model is the verified default the user took.
+
+    Setup saves the default's selection only when the user took the verified
+    default row, and ``None`` for any other pick (``_screen_model_choice``).
+    Older setups stamped a selection on any pick whose ref matched a default
+    (a local copy, another catalog pack); that selection names a different
+    model unless the pick was the default's own path, so the saved selection
+    must name the saved model. A state with no record at all is judged by
+    its ref: only a default's repo id follows.
+    """
+
+    if "model_selection" in state:
+        selection = state["model_selection"]
+        if not isinstance(selection, dict):
+            return False
+        return selection.get("model") == state.get("model")
+    return is_verified_default_model_ref(state.get("model"))
+
+
 def _normalize_quickstart_state(last: dict) -> dict:
-    """Refresh saved verified-default refs while preserving custom models.
+    """Refresh a saved verified default while preserving every other pick.
 
     A user whose last run used the verified default follows the default when
     it moves; that is how the default lane upgrades. When it does move, the
     model they actually ran last time is kept under ``previous_default_model``
     so the "Welcome back" panel states the change instead of labeling the new
     default as last time's model. The note is shown once: the key is dropped
-    again as soon as the saved model and the current default agree.
+    again as soon as the saved model and the current default agree. Any other
+    saved model loads exactly as chosen (``_follows_verified_default``).
     """
 
-    if not is_verified_default_model_ref(last.get("model")):
+    if not _follows_verified_default(last):
         return last
     selection = _verified_default_selection()
     refreshed = dict(last)
@@ -1748,6 +1769,22 @@ def _migrate_legacy_default_profile(last: dict) -> tuple[dict, bool]:
         migrated["profile"] = PROFILE_AUTO
         return migrated, True
     return last, False
+
+
+def _missing_local_model(state: dict) -> str | None:
+    """The saved model when it is a local folder that is no longer there.
+
+    The launch applies the same test: a ref that is not on disk and is not a
+    Hugging Face repo id cannot load, and reusing it ends in an offer to
+    download the verified default instead, a different model.
+    """
+
+    from mtplx.hf_loader import repo_id_from_model_ref
+
+    model = str(state.get("model") or "").strip()
+    if not model or Path(model).expanduser().exists():
+        return None
+    return None if repo_id_from_model_ref(model) else model
 
 
 def _default_moved_note(last: dict) -> str | None:
@@ -1796,7 +1833,9 @@ def confirm_same_as_last(last: dict) -> bool:
 
     table = Table.grid(padding=(0, 2))
     table.add_column(style="dim", justify="right", no_wrap=True)
-    table.add_column(no_wrap=False)
+    # Fold a long folder path onto the next line instead of cutting off
+    # the pack name at the end.
+    table.add_column(no_wrap=False, overflow="fold")
     table.add_row("Model", model_display)
     if moved_note:
         table.add_row("", Text(moved_note, style="dim"))
@@ -1933,6 +1972,8 @@ def run_quickstart_flow(
     *,
     fresh: bool = False,
     configured_model: str | None = None,
+    cache_dir: str | Path | None = None,
+    search_dirs: Iterable[str | Path] | None = None,
     open_dashboard_override: bool | None = None,
     host: str = "127.0.0.1",
     port: int = 8000,
@@ -1997,7 +2038,20 @@ def run_quickstart_flow(
                 state["open_dashboard"] = bool(open_dashboard_override)
             return state
 
-        if last and not fresh:
+        missing_model = _missing_local_model(last) if last and not fresh else None
+        if missing_model:
+            # Setup replaces the saved folder only once a new pick completes,
+            # so Ctrl-C here keeps it for when the drive is back.
+            print()
+            print(
+                "  The model folder from last time is not available: "
+                f"{_pretty_path(missing_model)}"
+            )
+            print(
+                "  Connect the drive it is on and start again, "
+                "or choose a model now."
+            )
+        elif last and not fresh:
             decision = _returning_user_decision(
                 last, app_model=_app_settings_model()
             )
@@ -2006,8 +2060,8 @@ def run_quickstart_flow(
             if decision == "app":
                 app_state = dict(last)
                 app_state["model"] = str(_app_settings_model())
-                # The selection metadata described the previous model.
-                app_state.pop("model_selection", None)
+                # The app's model is a pick like any other: kept as chosen.
+                app_state["model_selection"] = None
                 save_state(app_state)
                 refreshed_default_state = False
                 return reuse_state(app_state)
@@ -2015,6 +2069,8 @@ def run_quickstart_flow(
             _print_welcome()
         choice = run_onboarding_screens(
             configured_model=configured_model,
+            cache_dir=cache_dir,
+            search_dirs=search_dirs,
             open_dashboard_override=open_dashboard_override,
             host=host,
             port=port,
@@ -2071,6 +2127,8 @@ def run_serve_flow(
     *,
     fresh: bool = False,
     configured_model: str | None = None,
+    cache_dir: str | Path | None = None,
+    search_dirs: Iterable[str | Path] | None = None,
     host: str = "127.0.0.1",
     port: int = 8000,
     default_open_browser: bool = False,
@@ -2088,6 +2146,8 @@ def run_serve_flow(
         _print_server_welcome()
         choice = run_serve_onboarding_screens(
             configured_model=configured_model,
+            cache_dir=cache_dir,
+            search_dirs=search_dirs,
             host=host,
             port=port,
             default_open_browser=default_open_browser,

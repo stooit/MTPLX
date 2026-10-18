@@ -147,6 +147,8 @@ def _candidate_weight_files(model_path: Path, config: dict[str, Any]) -> list[Pa
 def _load_mtp_weights(paths: list[Path]) -> dict[str, Any]:
     import mlx.core as mx
 
+    from .compressed_tensors import shift_delta_mtp_norms
+
     mapped: dict[str, Any] = {}
     for path in paths:
         if path.suffix != ".safetensors":
@@ -155,7 +157,17 @@ def _load_mtp_weights(paths: list[Path]) -> dict[str, Any]:
             local = _strip_mtp_prefix(key)
             if local is not None:
                 mapped[local] = value
-    return mapped
+    # A head taken straight from a raw HF checkpoint carries delta-encoded
+    # RMSNorm gains. mlx-lm's qwen3_5 sanitize applies the +1.0 absolute
+    # convention to trunk norms, but it drops ``mtp.*`` before that loop, so
+    # the head never receives the shift. Forge shifts at build time (#301);
+    # a sidecar that did not come through forge reaches this loader still
+    # delta-encoded, and binds with no error: injection reports success,
+    # validation passes, and decode runs at ~0% acceptance -- slower than
+    # plain AR. Shift here as well. The helper is detector-gated, so an
+    # absolute-convention sidecar passes through byte-identical and nothing
+    # is ever double-shifted.
+    return shift_delta_mtp_norms(mapped)
 
 
 def _full_attention_layer_idx(args: Any) -> int:
@@ -233,7 +245,7 @@ def inject_qwen3_5_mtp_support(
     from mlx_lm.models.cache import KVCache
     from mlx_lm.models.qwen3_5 import TextModelArgs
 
-    from .mtp_patch import _text_model
+    from .mtp_patch import _stack_mtp_moe_experts, _text_model
 
     if not is_qwen3_5_mtp_config(config):
         return False
@@ -246,6 +258,10 @@ def inject_qwen3_5_mtp_support(
     if not weights:
         logger.warning("[Qwen3.5 MTP inject] no mtp.* weights found in %s", model_path)
         return False
+    # Fused or numbered routed experts take the switch_mlp layout the module
+    # loads, through the same mapping as every other MTP loader; the strict
+    # coverage check below still refuses anything else.
+    weights = _stack_mtp_moe_experts(weights, config)
 
     # Operate at the qwen3_5 *TextModel* level (``.model`` inner trunk +
     # ``.lm_head``), which is what ``_text_model`` returns and what

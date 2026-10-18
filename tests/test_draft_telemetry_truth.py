@@ -375,6 +375,9 @@ def test_opencode_injection_is_launch_default_tier_and_runs_curve(monkeypatch):
     client, state = _truth_client(
         monkeypatch, draft_sampler=launch, captured=captured, curve=curve
     )
+    # A 0.6-family launch: the fixture's default model now boots at its own
+    # 1.0, where this curve is the identity and could not show it ran.
+    state.args.temperature = 0.6
 
     payload = _chat(
         client,
@@ -617,7 +620,7 @@ def test_prompt_scoring_decodes_each_unique_token_once(monkeypatch):
         encode=lambda _text, **_kwargs: list(prompt_ids),
     )
 
-    def fake_score(_runtime, ids, *, top_k):
+    def fake_score(_runtime, ids, *, top_k, abort_check=None, prefill_callback=None):
         n = len(ids)
         positions = []
         for i in range(n - 1):

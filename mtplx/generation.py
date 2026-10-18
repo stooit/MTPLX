@@ -34,11 +34,21 @@ from .a3b_whole_moe import validate_a3b_whole_moe_request
 from .adaptive import AdaptiveDepthPolicy, ExpectedValueDepthPolicy
 from .adaptive_dtemp import build_adaptive_dtemp_controller
 from .attention_context import attention_phase, exact_verify, model_forward_kind
+from .checkpoint_anchors import (
+    AnchorPlan,
+    CheckpointSink,
+    checkpoint_coverage,
+    default_tail_backoff,
+    retain_checkpoints,
+)
+from .demotions import mark as _demotion_mark, note as _note_demotion, since as _demotions_since
 from .deepseek_v4_adaptive_width import (
     validate_installed_deepseek_v4_adaptive_width_policy,
 )
+from .errors import is_allocation_failure
 from .progress_heartbeat import tick as _owner_progress_tick
 from .cache_state import (
+    CacheSnapshot,
     detach_array_leaf,
     detach_cache_state,
     owned_recurrent_state_stats,
@@ -51,6 +61,19 @@ from .cache_state import (
     tail_owned_attention_kv_stats,
     trim_verified_window_to_prefix,
 )
+from .qwen4_draft_k20_prescatter import (
+    DraftK20PrescatterIneligible,
+    claim_draft_route as _qwen4_draft_k20_prescatter_claim,
+    greedy_chain_step as _qwen4_draft_k20_prescatter_greedy_step,
+    is_enabled as _qwen4_draft_k20_prescatter_enabled,
+    read_draft as _qwen4_draft_k20_prescatter_read,
+    release_draft_route as _qwen4_draft_k20_prescatter_release,
+)
+from . import qwen4_draft_device_chain as _qwen4_sampled_chain
+from .qwen4_block_verify import (
+    build_verifier as _qwen4_build_block_verifier,
+    is_enabled as _qwen4_block_verify_enabled,
+)
 from .forkev_telemetry import ForkEVRecorder
 from .fast_sampling import (
     MAX_DEVICE_TOP_K_ORDER,
@@ -59,19 +82,47 @@ from .fast_sampling import (
     batched_sparse_distributions_from_mlx_logits,
     sample_token_ids_from_mlx_logits,
     sparse_distribution_from_mlx_logits,
+    sparse_distribution_from_mlx_logits_relaxed_ties,
+    sparse_distribution_rows_from_mlx_logits,
     sparse_distributions_from_mlx_logits,
 )
 from .gdn_capture import resolve_gdn_capture_backend
 from .graphbank import (
     CompiledVerifyBank,
+    FixedM4CapacityPlan,
+    FixedM4GrowthRefused,
     SpecDecodeGraphBank,
+    TensorOffsetQSACache,
+    _float32_gdn_key_scale_head_dim,
+    _float32_gdn_key_scale_why,
     cache_array_tree,
     compiled_verify_mode,
+    ensure_eager_window_capacity,
+    fixed_m4_copy_windows_enabled,
+    fixed_m4_lane_retired_reason as _fixed_m4_lane_retired_reason,
     paged_offsets_context_ok as _paged_offsets_context_ok,
     promote_kv_cache_offsets,
     set_paged_offsets_context_ok,
+    stamp_rope_delta,
 )
 from .native_mlp import set_native_mlp_context
+from .one_copy import (
+    hand_back_on_raise,
+    held_qsa_rows,
+    layers_to_resize,
+    lease_return as one_copy_lease_return,
+    one_copy_runtime,
+    prefill_rows_scope,
+    prefill_rows_target,
+    prompt_lease_fields,
+    qsa_buffers_short,
+    resize_bill,
+    resize_qsa_buffers,
+)
+from .mtp_history_cache_only import (
+    mtp_history_cache_arrays,
+    mtp_history_cache_only_enabled,
+)
 from .loop_guard import LoopGuard, loop_guard_config_from_env
 from .thinking_guard import ThinkingGuard, ThinkingGuardConfig
 from .profiles import resolve_long_context_mtp_depth
@@ -83,6 +134,7 @@ from .qsa_mtp_precompute import (
 )
 from .runtime import MTPLXRuntime
 from .sampling import (
+    non_finite_logits_error,
     SamplerConfig,
     SparseDistribution,
     acceptance_probability as compute_acceptance_probability,
@@ -91,7 +143,12 @@ from .sampling import (
     sample_from_distribution,
 )
 from .session_bank import _boundary_true_restore_enabled
-from .runtime_options import block_prefix_restore_enabled, env_bool
+from .runtime_options import (
+    block_prefix_restore_enabled,
+    env_bool,
+    qwen4_opdiet_enabled,
+)
+from .route_tape import RouteTape, counter_deltas
 
 Mode = Literal["ar", "mtp1", "mtpk", "mtpa"]
 VerifyStrategy = Literal[
@@ -289,6 +346,54 @@ def _env_falsey(name: str) -> bool:
     }
 
 
+# MTPLX_QWEN4_DRAFT_K20_PRESCATTER -- read ONCE at import (in
+# ``mtplx.qwen4_draft_k20_prescatter``), default OFF.  When off this constant
+# is False, no plan is claimed, `_draft_k20_prescatter_plan` stays None, and
+# the one draft-read site below is behind `is not None`, so the retained stock
+# lane runs the code it ran before this module existed.
+#
+# When on (and the request is eligible -- the claim RAISES rather than falling
+# back) each draft step builds its K20 support from the FR-Spec head's 65,536
+# compact row instead of the 248,320 scattered one: no `put_along_axis`, a
+# 65,536-lane `argpartition` and `logsumexp` instead of 248,320-lane ones, and
+# the same `(ids, probs)` support because the ranked id table is strictly
+# ascending.  See that module's docstring for the exactness argument.
+_QWEN4_DRAFT_K20_PRESCATTER = _qwen4_draft_k20_prescatter_enabled()
+
+# MTPLX_QWEN4_BLOCK_VERIFY -- read at import (in ``mtplx.qwen4_block_verify``)
+# and re-copied by ``refresh_env_flags`` below once the server has stamped the
+# model family's runtime env, default OFF.  When off this constant is False,
+# no verifier is built, and the stock accept loop evaluates exactly the
+# expressions it evaluated before -- same acceptance probability, same
+# residual, same uniforms, same order.  When on, the loop runs block
+# verification (Sun et al. 2024, arXiv:2403.10444) instead of the per-token
+# Leviathan-Chen law: the reach budget is carried across depths instead of
+# clipping each factor, water-filled across the depth d+1 draft support, and
+# a rejection corrects from the deficit residual.  Both laws are exact
+# samplers of the same target distribution (tests/test_block_verify_exact_law.py
+# enumerates both); BV accepts deeper more often (+1.85% tokens/window
+# measured offline on 381 real windows) and draws exactly the same number of
+# uniforms.  See ``mtplx/qwen4_block_verify.py``.
+_QWEN4_BLOCK_VERIFY = _qwen4_block_verify_enabled()
+
+
+def refresh_env_flags() -> dict[str, bool]:
+    """Re-copy the import-frozen gates from their owning modules.
+
+    ``mtplx.runtime_options.refresh_env_flags`` re-reads the environment in
+    the owning modules and then calls this, so the two constants above track
+    the model family's runtime env the server stamped after this module was
+    imported. Runs before any model load; never on the hot path.
+    """
+
+    global _QWEN4_DRAFT_K20_PRESCATTER, _QWEN4_BLOCK_VERIFY
+    _QWEN4_DRAFT_K20_PRESCATTER = _qwen4_draft_k20_prescatter_enabled()
+    _QWEN4_BLOCK_VERIFY = _qwen4_block_verify_enabled()
+    return {
+        "MTPLX_QWEN4_DRAFT_K20_PRESCATTER": bool(_QWEN4_DRAFT_K20_PRESCATTER),
+        "MTPLX_QWEN4_BLOCK_VERIFY": bool(_QWEN4_BLOCK_VERIFY),
+    }
+
 def _family_capture_commit_enabled() -> bool:
     """qwen4_exp layer-owned capture-commit (``MTPLX_FAMILY_CAPTURE_COMMIT``).
 
@@ -297,6 +402,1076 @@ def _family_capture_commit_enabled() -> bool:
     rollback + trunk re-forward fallback (~27ms per rejected round measured
     2026-08-27). Default off while live receipts accumulate."""
     return env_bool("MTPLX_FAMILY_CAPTURE_COMMIT", default=False)
+
+
+def _qwen4_fixed_m4_compiled_verify_requested(
+    rt: Any,
+    *,
+    verify_strategy: str,
+    compiled_mode: str,
+    max_tokens: int,
+    cached_tokens: int,
+    prompt_tokens: int,
+    speculative_depth: int = 3,
+    session_bank: Any | None = None,
+    prompt_ids: list[int] | None = None,
+    receipt: dict | None = None,
+    capacity_plan: FixedM4CapacityPlan | None = None,
+    held_cache: Any | None = None,
+) -> bool:
+    """Construction gate for the shape-specialized physical-M4 verifier.
+
+    ``prompt_ids`` is only ever handed to the session bank, as the entry the
+    memory gate's reclaim must not evict: pass the ids the bank KEYS this
+    prompt by (the surrogate view for an image request,
+    ``vision.splice.vision_bank_key_ids``), not the model-input ids.
+
+    On a runtime that has the lane, ``receipt`` is filled on every path.
+    """
+
+    del cached_tokens
+
+    if not bool(getattr(rt, "qwen4_fixed_m4_compiled_verify", False)):
+        return False
+    if receipt is not None:
+        receipt.update(requested_depth=int(speculative_depth), engaged=False)
+    not_requested = (
+        "verify_strategy_not_batched"
+        if verify_strategy != "batched"
+        else "compiled_verify_off"
+        if compiled_mode == "off"
+        else "no_decode_budget"
+        if int(max_tokens) <= 0
+        # The installed replay has no eager-authoritative double run; parity2
+        # (compiled authoritative, every round compared) is its parity mode.
+        else "compiled_verify_parity_mode"
+        if compiled_mode == "parity"
+        else None
+    )
+    if not_requested is not None:
+        if receipt is not None:
+            receipt["reason"] = not_requested
+        return False
+    head_k_dim = (
+        None if compiled_mode == "parity2" else _float32_gdn_key_scale_head_dim(rt)
+    )
+    if head_k_dim is not None:
+        # The same admission rule as CompiledVerifyBank's: a float32 stream
+        # whose GDN key scale a fused kernel rewrites verifies eagerly, here
+        # by not installing the lane (an installed lane may not fall back).
+        # parity2, the lane's own instrument, still installs to measure it.
+        if receipt is not None:
+            receipt["reason"] = "float32_gdn_key_scale"
+        _note_demotion("fixed_m4_lane_skipped", _float32_gdn_key_scale_why(head_k_dim))
+        return False
+    _retired = _fixed_m4_lane_retired_reason()
+    if _retired is not None:
+        # A kernel this GPU refused retired the lane for the process
+        # (graphbank first-dispatch guard): plain eager batched verify.
+        if receipt is not None:
+            receipt["reason"] = "dispatch_retired"
+        _note_demotion("fixed_m4_lane_skipped", _FIXED_M4_RETIRED_SKIP_REASON)
+        return False
+    if int(speculative_depth) < 3:
+        # This bank has only a four-row compiled forward. D1/D2 otherwise
+        # pay the O(context) copy and memory twice, then run eager anyway.
+        if receipt is not None:
+            receipt["reason"] = "depth_below_compiled_window"
+        _note_demotion(
+            "fixed_m4_lane_skipped",
+            "draft depth below 3: only verify width 4 has a compiled route",
+        )
+        return False
+    fits = _qwen4_fixed_m4_lane_fits(
+        rt, prompt_tokens=int(prompt_tokens), session_bank=session_bank,
+        prompt_ids=prompt_ids, receipt=receipt,
+        capacity_plan=capacity_plan or FixedM4CapacityPlan.for_request(max_tokens, runtime=rt),
+        held_cache=held_cache,
+    )
+    if receipt is not None:
+        receipt.update(engaged=fits, reason="admitted" if fits else "memory_gate")
+    return fits
+
+
+# Why an image request is kept off the compiled verify lane, by the reason the
+# request record carries. One constant line each: the demotion ledger formats
+# nothing.
+_VISION_COMPILED_VERIFY_REFUSALS: dict[str, str] = {
+    "vision_dense_kill_switch": (
+        "MTPLX_DENSE_VISION_COMPILED_VERIFY=0: dense image requests keep the eager "
+        "verifier; Flash-Next image requests are not affected"
+    ),
+    "vision_kill_switch": (
+        "MTPLX_QWEN4_VISION_COMPILED_VERIFY=0: image requests keep the eager "
+        "verifier, as they did before the compiled image route"
+    ),
+    "vision_dense_mrope": (
+        "a dense-path image request at the Flash-Next fixed-M4 door: that "
+        "lane is the QSA family's; the dense families take the compiled "
+        "verify bank through their own admission "
+        "(_dense_vision_compiled_verify_admission)"
+    ),
+    "vision_qsa_disabled": (
+        "MTPLX_QWEN4_VISION_QSA=0 is a diagnostic only the eager verifier "
+        "serves (it reads the request context, which the compiled verify lane "
+        "never does), so this image request keeps the eager verifier"
+    ),
+    "vision_state_rebase": (
+        "MTPLX_STATE_REBASE_EVERY replaces the cache under an installed verify "
+        "bank, so this image request keeps the eager verifier"
+    ),
+    "vision_table_length_mismatch": (
+        "the image position table does not cover the prompt row for row, so "
+        "this image request keeps the eager verifier"
+    ),
+    "vision_tail_block_in_image": (
+        "the prompt ends less than one indexer block after an image: the "
+        "first block completed in decode starts on an image row, whose "
+        "position is not the sequence index plus the image delta, so this "
+        "request keeps the eager verifier (chat templates never produce this "
+        "shape; a raw prompt can)"
+    ),
+}
+
+
+_VISION_GENERIC_BANK_EAGER_REASON = (
+    "only the fixed-M4 verify lane hands its cache bank the image position "
+    "delta; this image request's verify strategy would have used another "
+    "compiled route, so it keeps the eager verifier"
+)
+
+
+def _vision_rope_request(vision_splice: Any | None) -> bool:
+    """True when this request's forwards rope through the request context.
+
+    The exact condition under which ``_vision_rope_scope_for`` opens a
+    ``vision_rope`` scope, decided by the same predicate the session bank key
+    is salted on (``mtplx.vision.splice.mrope_rope_state``): an image request
+    of a family with an M-RoPE contract (qwen4_exp) whose table was built.
+    Such a request may only reach a fixed-capacity QSA bank through the
+    admission below, which hands the bank the delta; every other compiled
+    route stays off it.
+    """
+
+    if vision_splice is None or _dense_mrope_state_of(vision_splice) is not None:
+        return False
+    from mtplx.vision.splice import mrope_rope_state
+
+    # The one predicate the scope and the session bank key are decided on.
+    return mrope_rope_state(vision_splice) is not None
+
+
+def _qwen4_indexer_compress_ratio(rt: Any) -> int:
+    """Tokens per pooled indexer block of the served model (0 when unreadable)."""
+
+    model = getattr(rt, "model", None)
+    text = getattr(model, "language_model", model)
+    args = getattr(text, "args", None)
+    if args is None:
+        args = getattr(getattr(text, "model", None), "args", None)
+    return max(0, int(getattr(args, "indexer_compress_ratio", 0) or 0))
+
+
+def _vision_image_count(vision_splice: Any, prompt_ids: Sequence[int]) -> int:
+    for name in ("pad_counts", "image_grids", "image_digests"):
+        value = getattr(vision_splice, name, None)
+        if value:
+            return len(value)
+    pad_id = int(vision_splice.image_pad_token_id)
+    return sum(
+        1
+        for index, token in enumerate(prompt_ids)
+        if token == pad_id and (index == 0 or prompt_ids[index - 1] != pad_id)
+    )
+
+
+def _qwen4_vision_compiled_verify_admission(
+    rt: Any, vision_splice: Any | None, prompt_ids: Sequence[int]
+) -> dict[str, object]:
+    """Can the compiled verify lane carry this request's rotary positions?
+
+    Returns ``positions`` (``text`` | ``vision_sequential`` | ``vision_delta``),
+    ``rope_delta`` (the int the verify bank must own, or None for the text
+    trace), ``images`` and ``refusal`` (a key of
+    ``_VISION_COMPILED_VERIFY_REFUSALS``, or None).
+
+    Past the last image every position of the request's table is the sequence
+    index plus one delta on all three axes, so a fixed bank that rotates at
+    ``offset + delta`` is the eager route bit for bit. One shape breaks that:
+    a pooled indexer key rotates at its block's FIRST token, and the first
+    block completed in decode starts at ``(len(prompt) // ratio) * ratio``,
+    inside the prompt. If that row is an image row its position is a grid
+    position, not index plus delta, so the request stays eager.
+    """
+
+    if vision_splice is None:
+        return {"positions": "text", "rope_delta": None, "images": 0, "refusal": None}
+    images = _vision_image_count(vision_splice, prompt_ids)
+
+    def verdict(positions: str, rope_delta: int | None, refusal: str | None):
+        return {
+            "positions": positions,
+            "rope_delta": rope_delta,
+            "images": images,
+            "refusal": refusal,
+        }
+
+    from mtplx.vision.splice import mrope_rope_state
+
+    # (table, delta) exactly when the request's forwards rope through the
+    # request scope: the predicate the scope and the bank key are decided on.
+    roped = mrope_rope_state(vision_splice)
+    table = roped[0] if roped is not None else None
+    delta = roped[1] if roped is not None else 0
+    dense = _dense_mrope_state_of(vision_splice) is not None
+    positions = "vision_delta" if dense or roped is not None else "vision_sequential"
+    carried = delta if roped is not None and not dense else None
+    if not env_bool("MTPLX_QWEN4_VISION_COMPILED_VERIFY", default=True):
+        # The kill switch is the previous behaviour: no image request at all.
+        return verdict(positions, carried, "vision_kill_switch")
+    if dense:
+        return verdict(positions, None, "vision_dense_mrope")
+    if _env_int("MTPLX_STATE_REBASE_EVERY", 0) > 0:
+        # Rebasing replaces the cache even when the image uses sequential
+        # positions, leaving an installed verifier bound to the old entries.
+        return verdict(positions, carried, "vision_state_rebase")
+    if positions == "vision_sequential":
+        # No table and no delta: the request was prefilled at plain sequence
+        # positions and decodes at them. That is the text trace.
+        return verdict(positions, None, None)
+    from mtplx.models.qwen4_exp import vision_qsa_enabled
+
+    if not vision_qsa_enabled():
+        return verdict(positions, carried, "vision_qsa_disabled")
+    if table is not None:
+        if int(table.shape[1]) != len(prompt_ids):
+            return verdict(positions, carried, "vision_table_length_mismatch")
+        ratio = _qwen4_indexer_compress_ratio(rt)
+        pad_id = int(vision_splice.image_pad_token_id)
+        last_pad = next(
+            (
+                index
+                for index in range(len(prompt_ids) - 1, -1, -1)
+                if prompt_ids[index] == pad_id
+            ),
+            -1,
+        )
+        if ratio <= 0 or last_pad >= (len(prompt_ids) // ratio) * ratio:
+            return verdict(positions, carried, "vision_tail_block_in_image")
+    return verdict(positions, carried, None)
+
+
+def _qwen4_fixed_m4_admission(
+    rt: Any,
+    *,
+    vision_splice: Any | None,
+    prompt_ids: Sequence[int],
+    bank_key_ids: Sequence[int],
+    verify_strategy: str,
+    compiled_mode: str,
+    max_tokens: int,
+    cached_tokens: int,
+    speculative_depth: int,
+    session_bank: Any | None,
+    receipt: dict,
+    capacity_plan: FixedM4CapacityPlan | None = None,
+    held_cache: Any | None = None,
+) -> tuple[bool, int | None]:
+    """Admit one request to the compiled fixed-M4 verify lane.
+
+    Returns ``(admitted, rope_delta)``. ``rope_delta`` is the rotary delta the
+    verify bank must own for an image request and None for the text trace
+    (text requests, and image requests at plain sequence positions).
+
+    The position check runs first: it is host arithmetic, while the memory
+    gate behind it may evict idle bank entries, which a request that stays
+    eager anyway should not cost. A runtime without the lane records nothing.
+    """
+
+    if not bool(getattr(rt, "qwen4_fixed_m4_compiled_verify", False)):
+        return False, None
+    vision = _qwen4_vision_compiled_verify_admission(rt, vision_splice, prompt_ids)
+    receipt.update(
+        positions=vision["positions"],
+        rope_delta=vision["rope_delta"],
+        images=vision["images"],
+    )
+    refusal = vision["refusal"]
+    if refusal is not None:
+        receipt.update(
+            requested_depth=int(speculative_depth), engaged=False, reason=refusal
+        )
+        _note_demotion(
+            "vision_request_eager_verify", _VISION_COMPILED_VERIFY_REFUSALS[refusal]
+        )
+        return False, None
+    admitted = _qwen4_fixed_m4_compiled_verify_requested(
+        rt,
+        verify_strategy=verify_strategy,
+        compiled_mode=compiled_mode,
+        max_tokens=max_tokens,
+        cached_tokens=cached_tokens,
+        prompt_tokens=len(prompt_ids),
+        speculative_depth=speculative_depth,
+        session_bank=session_bank,
+        # The session's own entry is keyed by these ids; an image entry is
+        # keyed by surrogates, so the model-input ids would protect nothing.
+        prompt_ids=list(bank_key_ids),
+        receipt=receipt,
+        capacity_plan=capacity_plan,
+        held_cache=held_cache,
+    )
+    return admitted, (vision["rope_delta"] if admitted else None)
+
+
+# The prefill admission line (server _PREFILL_ADMISSION_PRESSURE_FRACTION).
+_QWEN4_FIXED_M4_PRESSURE_FRACTION = 0.97
+
+
+def _qwen4_text_args(rt: Any) -> Any:
+    """The served QSA model's text args, or None when the runtime has none."""
+
+    model = getattr(rt, "model", None)
+    text = getattr(model, "language_model", model)
+    args = getattr(text, "args", None)
+    if args is None:
+        args = getattr(getattr(text, "model", None), "args", None)
+    return args
+
+
+def _qwen4_fixed_m4_promotion_bytes_per_token(rt: Any) -> int:
+    """Bytes the fixed-M4 promotion re-materializes per context token.
+
+    graphbank.from_qsa_cache pads every QSA layer's keys, values, raw
+    indexer keys and pooled keys into fixed banks: per layer
+    2 x kv_heads x head_dim x bf16 + idx_dim x bf16 + idx_dim x bf16 / ratio
+    (28,416 on the Flash-Next geometry: 12 x (2,048 + 256 + 64)). 0 when
+    the served model does not expose that geometry.
+    """
+
+    args = _qwen4_text_args(rt)
+    layer_types = list(getattr(args, "layer_types", None) or ())
+    n_qsa = sum(1 for kind in layer_types if kind != "linear_attention")
+    kv_heads = int(getattr(args, "num_key_value_heads", 0) or 0)
+    head_dim = int(getattr(args, "head_dim", 0) or 0)
+    idx_dim = int(getattr(args, "indexer_head_dim", 0) or 128)
+    ratio = max(1, int(getattr(args, "indexer_compress_ratio", 0) or 4))
+    if n_qsa <= 0 or kv_heads <= 0 or head_dim <= 0:
+        return 0
+    return n_qsa * (2 * kv_heads * head_dim * 2 + idx_dim * 2 + (idx_dim * 2) // ratio)
+
+
+def _qwen4_fixed_m4_bank_rows(
+    rt: Any, prompt_tokens: int, capacity_plan: FixedM4CapacityPlan | None = None,
+) -> int:
+    """Rows per QSA layer the fixed-M4 promotion allocates for this prompt.
+
+    The prompt plus the initial growth reserve, rounded the way
+    graphbank.TensorOffsetQSACache.from_qsa_cache rounds it: to the QSA ratio
+    on the dense lane; on the rows-gather lane (MTPLX_QSA_GATHER at
+    MTPLX_QSA_GATHER_MIN_CONTEXT tokens or more) to the K/V step and then up
+    to the capacity bucket, at most 7,936 rows more than the step alone.
+    """
+
+    prompt_tokens = max(0, int(prompt_tokens))
+    args = _qwen4_text_args(rt)
+    ratio = max(1, int(getattr(args, "indexer_compress_ratio", 0) or 4))
+    plan = capacity_plan or FixedM4CapacityPlan.for_request(None, runtime=rt)
+    return plan.rows(prompt_tokens, ratio, TensorOffsetQSACache.step)
+
+
+def _qwen4_fixed_m4_adoption_rows(
+    rt: Any, prompt_tokens: int, plan: FixedM4CapacityPlan, bank_rows: int,
+    held_rows: int,
+) -> int | None:
+    """The rows the promotion adopts the stock buffers at, or None if it copies.
+
+    The same rule the bank applies when it is built
+    (``TensorOffsetQSACache.adoptable_rows``), on this request's plan. It
+    reads the keys, values and raw index keys; the pooled index keys are the
+    caller's to check (``one_copy.qsa_buffers_short``).
+    """
+
+    from .models.qwen4_exp import _qsa_gather_enabled, _qsa_gather_min_context
+
+    args = _qwen4_text_args(rt)
+    ratio = max(1, int(getattr(args, "indexer_compress_ratio", 0) or 4))
+    rows_gather = _qsa_gather_enabled() and int(prompt_tokens) >= _qsa_gather_min_context()
+    return TensorOffsetQSACache.adoptable_capacity(
+        held_rows, bank_rows, ratio=ratio, kv_step=TensorOffsetQSACache.step,
+        rows_gather=rows_gather, bucket=int(plan.bucket or 0),
+    )
+
+
+def _qwen4_fixed_m4_promotion_bill(
+    rt: Any, prompt_tokens: int, plan: FixedM4CapacityPlan, bank_rows: int,
+    held_cache: Any | None, held_rows: int | None, per_token: int,
+) -> tuple[str, int, int]:
+    """How the fixed-M4 bank gets its rows: (how, bytes it takes, rows it holds).
+
+    - ("adopted", 0, rows): the one-copy store's buffers (``held_cache``)
+      hold every row and pooled block the bank needs, and it takes them as
+      they are. Nothing is allocated.
+    - ("resized", peak, rows): buffers at other rows are resized one layer
+      at a time before the bank adopts them (one_copy.resize_bill), and the
+      bank holds what a padded copy would, at the same rows. Pooled index
+      keys a short suffix left short of the bank's blocks, beside keys,
+      values and raw index keys the bank adopts, are resized on either lane
+      (2026-10-01 review: the bank used to grow them as it was built,
+      unbilled). Whole layers are resized on the rows-gather lane: the
+      2026-10-01 Pi turn of 147,396 tokens fit its 147,456 held rows but not
+      the 1,024-row reserve, the padded copy of its 148,480-row bank was
+      priced at 4.22 GB and refused, and that turn and the 39 after it
+      verified eagerly; resizing to the same rows is 0.38 GB. The dense lane
+      keeps its copy there: its prefill does not size the buffers for the
+      bank, so every short turn would resize, and its banks are small.
+    - ("copied", the whole padded bank, bank_rows): every other case, as
+      before.
+    """
+
+    if held_cache is not None:
+        rows = (
+            _qwen4_fixed_m4_adoption_rows(rt, prompt_tokens, plan, bank_rows, held_rows)
+            if held_rows is not None else None
+        )
+        if rows is not None:
+            if not qsa_buffers_short(held_cache, rows):
+                return "adopted", 0, rows
+            peak = resize_bill(held_cache, rows)
+            if peak is not None:
+                return "resized", peak, rows
+        from .models.qwen4_exp import _qsa_gather_enabled, _qsa_gather_min_context
+
+        if _qsa_gather_enabled() and int(prompt_tokens) >= _qsa_gather_min_context():
+            peak = resize_bill(held_cache, bank_rows)
+            if peak is not None:
+                return "resized", peak, int(bank_rows)
+    return "copied", int(bank_rows) * per_token, int(bank_rows)
+
+
+def _qwen4_qsa_layer_count(rt: Any) -> int:
+    """QSA (full-attention) layers of the served Flash-Next geometry, or 0."""
+
+    args = _qwen4_text_args(rt)
+    return sum(
+        1 for kind in (getattr(args, "layer_types", None) or ())
+        if kind != "linear_attention"
+    )
+
+
+def _qwen4_fixed_m4_layer_fits(
+    rt: Any, need: int, *, session_bank: Any | None = None,
+    protect_ids: Sequence[int] | None = None,
+) -> bool:
+    """Room under the lane's line for ``need`` more bytes of the QSA layers.
+
+    What a layer-at-a-time change of the conversation's buffers asks: an
+    installed bank's growth, for its bill before any leaf changes and then
+    for each layer's new banks (graphbank ``reserve_fixed_m4_window``,
+    through ``FixedM4CapacityPlan.admit_growth``), and the resize of the
+    held buffers before the bank adopts them, for each layer
+    (``_qwen4_fixed_m4_resize_held``). The allocator's cached bytes are
+    released first (they include the old layers a resize or a growth
+    already let go of), then idle session-bank entries give way: the
+    running conversation is held by this request, not by the bank, and its
+    own prompt entry is protected. The request's answer was admitted with
+    its whole budget, so a refusal during the answer means something
+    outside the engine took the memory.
+    """
+
+    limit = _metal_memory_limit_bytes(rt)
+    if limit <= 0:
+        return True
+    need = int(need)
+    line = int(limit * _QWEN4_FIXED_M4_PRESSURE_FRACTION)
+    if _mlx_live_memory_bytes() + need <= line:
+        return True
+    _mlx_release_allocator_cache()
+    live = _mlx_live_memory_bytes()
+    if live + need <= line:
+        return True
+    reclaim = getattr(session_bank, "shrink_for_admission", None)
+    if callable(reclaim):
+        bank_before = int(getattr(session_bank, "total_nbytes", 0) or 0)
+        reclaim(
+            max(0, bank_before - max(0, live + need - line)),
+            protect_tokens=list(protect_ids or ()),
+            reason="fixed_m4_growth",
+        )
+        _mlx_release_allocator_cache()
+        if _mlx_live_memory_bytes() + need <= line:
+            return True
+    return False
+
+
+def _qwen4_fixed_m4_resize_held(
+    rt: Any, cache: Any, plan: FixedM4CapacityPlan, receipt: dict, *,
+    session_bank: Any | None, protect_ids: Sequence[int],
+) -> bool:
+    """Resize the held QSA buffers the admission priced, or keep the request eager.
+
+    Each layer asks for its own new bytes before any of them is allocated
+    (``_qwen4_fixed_m4_layer_fits``), so memory taken since the admission
+    stops the resize between layers, and an allocation the memory refuses
+    stops it too. A stopped resize leaves every layer whole, at its old rows
+    or the bank's: the request verifies eagerly, as a refused one always
+    has, and the next request resizes the rest.
+    """
+
+    rows = int(plan.resize_rows or 0)
+    if rows <= 0:
+        return True
+    failure = None
+    try:
+        left = resize_qsa_buffers(
+            cache,
+            rows,
+            admit=lambda need: _qwen4_fixed_m4_layer_fits(
+                rt, need, session_bank=session_bank, protect_ids=protect_ids,
+            ),
+        )
+    except Exception as exc:
+        # The memory refusing a layer's new buffers while they are written
+        # (an admission reads live bytes; it cannot promise the allocation)
+        # leaves that layer as it was: the request answers on the eager
+        # verifier, as a refused layer does. Anything else is not the
+        # resize's to absorb.
+        if not is_allocation_failure(exc):
+            raise
+        failure = f"{type(exc).__name__}: {exc}"
+    if failure is not None:
+        # The failed layer's new buffers went with the exception: wait for
+        # the GPU to let go of what it was writing into them, then hand them
+        # back to the system.
+        mx.synchronize()
+        _mlx_release_allocator_cache()
+        left = layers_to_resize(cache, rows)
+        receipt.update(
+            engaged=False, reason="memory_gate", resize_layers_left=int(left),
+            resize_error=failure,
+        )
+        _announce_qwen4_fixed_m4_skip(
+            f"resizing the conversation's QSA buffers to {rows} rows failed to "
+            f"allocate a layer ({left} left to resize): {failure}"
+        )
+        return False
+    if left == 0:
+        return True
+    receipt.update(engaged=False, reason="memory_gate", resize_layers_left=int(left))
+    _announce_qwen4_fixed_m4_skip(
+        f"resizing the conversation's QSA buffers to {rows} rows stopped with "
+        f"layers left to resize ({left}): the next layer is over the line"
+    )
+    return False
+
+
+def _mlx_live_memory_bytes() -> int:
+    """Active plus cached allocator bytes, the admission shed's live term."""
+
+    return int(mx.get_active_memory()) + int(mx.get_cache_memory())
+
+
+def _mlx_release_allocator_cache() -> int:
+    """Return the allocator's cached (free but held) bytes to the system.
+
+    The cache is reclaimable by definition; a gate that counts it as live
+    memory refuses work the machine can hold (2026-09-03 W3: after a 100k
+    prefill on a 128 GB M5 Max the cache sat at the 96 GiB cap and the
+    compiled fixed-M4 lane skipped with "live 103.0 GB + promotion 2.9 GB
+    over the 100.0 GB line" while active memory was far lower). Returns the
+    bytes released; 0 when nothing was cached or MLX is unavailable.
+    """
+
+    try:
+        before = int(mx.get_cache_memory())
+        if before <= 0:
+            return 0
+        mx.clear_cache()
+        return max(0, before - int(mx.get_cache_memory()))
+    except Exception:
+        return 0
+
+
+def _metal_memory_limit_bytes(rt: Any) -> int:
+    """The allocator ceiling the serve path pinned at startup.
+
+    The server stamps its applied Metal memory limit on the runtime
+    (state.metal_memory_caps["memory_limit_bytes"], the number the prefill
+    admission shed measures against); entry points that pinned no caps fall
+    back to the memory plan's mirror of that default. 0 when unknown.
+    """
+
+    stamped = getattr(rt, "metal_memory_limit_bytes", None)
+    if isinstance(stamped, int) and stamped > 0:
+        return int(stamped)
+    from .memory_plan import detect_total_ram_bytes, usable_engine_bytes
+
+    total = detect_total_ram_bytes()
+    return usable_engine_bytes(total) if total else 0
+
+
+#: Allocator bytes a Flash-Next prefill needs above what is live when it starts
+#: and above its own KV growth, at 4,096-row chunks with the block-sparse lane
+#: armed from 16K as the lane stamps it.  128 GB M5 Max, cold prompts,
+#: 2026-09-18: process peak 98.8 GB at 64K and 100.0 GB at 128K from 88.3 GB
+#: live, with 1.9 and 3.7 GB of KV growth, so 8.0 to 8.6 GB.  The 2,048-row plan
+#: needs about 1.6 GB less.  Charged linearly in the width.  Since 2026-09-20
+#: this flat figure is only the fallback for a runtime whose geometry cannot
+#: be read: the three things it is made of are charged one by one below.
+_WIDE_PREFILL_TRANSIENT_BYTES_PER_4096_ROWS = 8 * 2**30
+#: What one prefill forward holds at once, per row: the expert gather and its
+#: intermediates, the widened streams, the GDN tensors.  Read off Friday's
+#: chunk trace as process peak minus active memory on the FIRST wide chunk of
+#: a request, where nothing else has grown yet: 1.3 GB at 2,972 rows and
+#: 1.8 GB at 4,096, so 0.44 MB a row.  Charged at 0.5 MiB.
+_WIDE_PREFILL_FORWARD_BYTES_PER_ROW = 512 * 1024
+#: Growth that is neither KV nor width: eight boundary snapshots (115 MB each
+#: on Flash-Next: 36 conv tails and float32 delta states) and allocator slack.
+_WIDE_PREFILL_FIXED_BYTES = 2**30
+#: Below the sparse crossover the eager indexer holds, per row and key: a
+#: float32 score for each of its 4 heads on every 4-token block, the reduced
+#: score, the argpartition ids and the bool mask.
+_WIDE_PREFILL_DENSE_INDEXER_BYTES_PER_ROW_KEY = 7
+#: The line the fixed-M4 lane's own live gate holds (its PRESSURE_FRACTION).
+_WIDE_PREFILL_PRESSURE_FRACTION = 0.97
+_WIDE_PREFILL_REFUSED_REASON = (
+    "live memory plus this prompt's KV growth plus the wide forward's "
+    "transient is over 0.97 of the Metal limit; the stderr line "
+    "[qwen4-prefill] carries the arithmetic"
+)
+
+
+def _wide_prefill_pressure_fraction() -> float:
+    raw = os.environ.get("MTPLX_QWEN4_PREFILL_WIDE_PRESSURE")
+    try:
+        value = float(raw) if raw else _WIDE_PREFILL_PRESSURE_FRACTION
+    except ValueError:
+        value = _WIDE_PREFILL_PRESSURE_FRACTION
+    return min(1.0, max(0.5, value))
+
+
+def _prefill_chunk_env_is_pinned() -> bool:
+    """Whether an operator moved the legacy chunk knobs off their defaults.
+
+    Every profile stamps ``MTPLX_PREFILL_CHUNK_SIZE=auto`` with 2,048 for both
+    layouts, so the keys being present says nothing.  A number in the single
+    knob, or a layout width other than 2,048, is somebody's decision.
+    """
+
+    raw = (os.environ.get("MTPLX_PREFILL_CHUNK_SIZE") or "auto").strip().lower()
+    if raw != "auto":
+        return True
+    for name in ("MTPLX_PREFILL_CHUNK_SIZE_DENSE", "MTPLX_PREFILL_CHUNK_SIZE_REPAGE"):
+        value = (os.environ.get(name) or "2048").strip()
+        if value != "2048":
+            return True
+    return False
+
+
+def _wide_prefill_flat_bill() -> bool:
+    """``MTPLX_QWEN4_PREFILL_WIDE_BILL=flat`` restores Friday's charge of a
+    flat 8 GiB per 4,096 rows on top of the KV growth (the rollback for the
+    itemized bill)."""
+
+    raw = (os.environ.get("MTPLX_QWEN4_PREFILL_WIDE_BILL") or "").strip().lower()
+    return raw == "flat"
+
+
+def _qwen4_prefill_geometry(rt: Any) -> dict[str, int] | None:
+    """The few model dimensions the wide-chunk memory bill is made of."""
+
+    model = getattr(rt, "model", None)
+    text = getattr(model, "language_model", model)
+    args = getattr(text, "args", None)
+    if args is None:
+        args = getattr(getattr(text, "model", None), "args", None)
+    layer_types = list(getattr(args, "layer_types", None) or ())
+    heads = int(getattr(args, "num_attention_heads", 0) or 0)
+    if not layer_types or heads <= 0:
+        return None
+    n_gdn = sum(1 for kind in layer_types if kind == "linear_attention")
+    n_qsa = len(layer_types) - n_gdn
+    conv_dim = 2 * int(getattr(args, "linear_num_key_heads", 0) or 0) * int(
+        getattr(args, "linear_key_head_dim", 0) or 0
+    ) + int(getattr(args, "linear_num_value_heads", 0) or 0) * int(
+        getattr(args, "linear_value_head_dim", 0) or 0
+    )
+    stream = int(getattr(args, "hidden_size", 0) or 0) * int(
+        getattr(args, "hc_count", 0) or 1
+    )
+    ple_layers = len(list(getattr(args, "ple_layer_ids", None) or ()))
+    if n_qsa <= 0 or conv_dim <= 0:
+        return None
+    return {
+        "heads": heads,
+        "n_qsa": n_qsa,
+        "hidden": int(getattr(args, "hidden_size", 0) or 0),
+        # bf16 bytes of pre-conv stream one row keeps alive across all the
+        # recurrent layers when the chunk eval does not name their states.
+        "pinned_bytes_per_row": 2 * (n_gdn * conv_dim + ple_layers * stream),
+    }
+
+
+def _qwen4_prefill_midloop_armed() -> bool:
+    try:
+        from mtplx.models.qwen4_exp import prefill_midloop_eval_setting
+
+        return int(prefill_midloop_eval_setting()) > 0
+    except Exception:
+        return False
+
+
+def _qwen4_dense_attention_keys(rows: int, prompt_tokens: int) -> int:
+    """The longest key length a DENSE forward of ``rows`` rows can see.
+
+    The sparse lane serves a forward whose earliest query has the crossover's
+    worth of history, so a dense forward has less than that and sees fewer
+    than ``crossover + rows`` keys.  A Mac whose sparse lane is off stays dense
+    at every length.
+    """
+
+    prompt_tokens = max(0, int(prompt_tokens))
+    try:
+        from mtplx.models.qwen4_exp import _qsa_prefill_enabled, _qsa_prefill_flash_floor
+
+        if not _qsa_prefill_enabled():
+            return prompt_tokens
+        return min(prompt_tokens, int(_qsa_prefill_flash_floor(int(rows))) + int(rows))
+    except Exception:
+        return prompt_tokens
+
+
+def _qwen4_wide_prefill_need(
+    rt: Any, *, rows: int, prompt_tokens: int, per_token: int
+) -> dict[str, int]:
+    """The bill for prefilling ``prompt_tokens`` in ``rows``-row forwards.
+
+    Friday's flat 8 GiB was three things, none of which grows with the prompt:
+    the pre-conv streams the recurrent layers keep alive to the end of a
+    forward (3.1 GB at 4,096 rows; not charged while the model hands finished
+    layers to the GPU mid-loop, MTPLX_QWEN4_PREFILL_MIDLOOP_EVAL), the score
+    matrix stock attention materializes below the sparse crossover (24 heads
+    x rows x keys in bf16: 3.2 GB at 4,096 rows and 16K keys), and the
+    forward's own intermediates (1.8 GB).  Each is charged for what it is, so
+    a lower crossover or a narrower rung is billed less and a Mac without the
+    sparse lane is billed the whole dense matrix.
+
+    The score matrix and the expert intermediates belong to different blocks
+    of a layer and the dense forwards run while the KV is still short, so the
+    bill is the larger of two moments, not their sum: the last dense forward
+    (its KV so far, the score matrix, half the forward's own transient for
+    what may still be in flight) and the last forward of the prompt (all of
+    the KV, the forward's transient).  Friday's forced 128K trace is the
+    receipt: the process peak was set in the 12K to 16K chunk, 4.4 GB over
+    active memory, and did not rise again while the KV grew by 3.3 GB more.
+    """
+
+    rows = int(rows)
+    prompt_tokens = max(0, int(prompt_tokens))
+    geometry = None if _wide_prefill_flat_bill() else _qwen4_prefill_geometry(rt)
+    per_token = max(0, int(per_token))
+    if geometry is None:
+        kv = prompt_tokens * per_token
+        transient = (_WIDE_PREFILL_TRANSIENT_BYTES_PER_4096_ROWS * rows) // 4096
+        return {"kv_bytes": kv, "transient_bytes": transient, "need_bytes": kv + transient}
+    if bool(getattr(rt, "mtp_enabled", False)):
+        # The draft head's own cache (one more layer of the same geometry)
+        # and the committed history's hidden row.  128K cold on a 128 GB M5
+        # Max, 2026-09-20: active memory grew 33.7 KB a token between 12K and
+        # 115K where the trunk's own geometry says 28.4; this charges 35.9.
+        per_token += per_token // max(1, geometry["n_qsa"]) + 2 * geometry["hidden"]
+    kv = prompt_tokens * per_token
+    forward = _WIDE_PREFILL_FORWARD_BYTES_PER_ROW * rows
+    keys = _qwen4_dense_attention_keys(rows, prompt_tokens)
+    dense = rows * keys * (
+        2 * geometry["heads"] + _WIDE_PREFILL_DENSE_INDEXER_BYTES_PER_ROW_KEY
+    )
+    at_last_dense_forward = keys * per_token + dense + forward // 2
+    at_last_forward = kv + forward
+    # Naming the recurrent states in the chunk eval frees the pre-conv streams
+    # BETWEEN chunks; inside a forward they all live to the end of the tape
+    # unless the model hands finished layers to the GPU mid-loop (128K cold,
+    # 4,096 rows, states named, one eval per forward: process peak 4.8 GB over
+    # active memory, which is these 3.1 GB plus the forward's own 1.8).
+    pinned = 0 if _qwen4_prefill_midloop_armed() else geometry["pinned_bytes_per_row"] * rows
+    need = max(at_last_dense_forward, at_last_forward) + pinned + _WIDE_PREFILL_FIXED_BYTES
+    return {
+        "kv_bytes": int(kv),
+        "forward_bytes": int(forward),
+        "dense_attention_bytes": int(dense),
+        "dense_attention_keys": int(keys),
+        "pinned_stream_bytes": int(pinned),
+        "fixed_bytes": int(_WIDE_PREFILL_FIXED_BYTES),
+        "transient_bytes": int(need - kv),
+        "need_bytes": int(need),
+    }
+
+
+def _wide_prefill_rungs(wide: int) -> list[int]:
+    """Widths to try, widest first: the stamped width, then the powers of two
+    below it down to 4,096.  2,048 is the refusal, not a rung."""
+
+    rungs = [int(wide)]
+    step = 1 << (int(wide) - 1).bit_length()
+    while step > 4096:
+        step //= 2
+        if step < wide:
+            rungs.append(step)
+    return rungs
+
+
+def qwen4_wide_prefill_rungs(rt: Any, *, prompt_tokens: int) -> list[int]:
+    """The wide prefill widths this prompt may run, widest first, before any
+    memory is read; empty when the lane is off, the chunk knobs are pinned,
+    or the prompt fits one default chunk.
+
+    These are the candidates both deciders price: the serve path hands them
+    to the prefill admission, which prices every width with the rest of the
+    request after anything it reclaims and settles on the widest that fits
+    (``mtplx.server.prefill_safety.settle_wide_prefill_chunk``);
+    ``qwen4_wide_prefill_chunk_tokens`` is the stand-alone gate for a request
+    no admission priced.
+    """
+
+    wide = _env_int("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", 0)
+    if wide <= 2048 or _prefill_chunk_env_is_pinned():
+        return []
+    prompt_tokens = max(0, int(prompt_tokens))
+    if prompt_tokens <= 2048:
+        return []
+    # A rung the prompt cannot fill buys nothing over the next one down.
+    rungs = [rung for rung in _wide_prefill_rungs(wide) if rung < 2 * prompt_tokens]
+    return rungs or [wide]
+
+
+def qwen4_wide_prefill_chunk_tokens(
+    rt: Any, *, prompt_tokens: int, receipt: dict | None = None
+) -> int | None:
+    """The wider prefill chunk this request may use, or None for the default.
+
+    ``MTPLX_QWEN4_PREFILL_WIDE_CHUNK`` names the width (the Flash-Next speed
+    lane stamps 4096 on tensor-unit GPUs; unset or 0 means off).  Routed
+    experts cost 5.6 microseconds per token per layer at 2,048 rows and 3.5 at
+    4,096 on an M5 Max, so a cold prompt runs its wide chunks at about 1,820
+    tok/s instead of 1,760, and the block-sparse attention lane that arms with
+    them holds 1,125 tok/s from 16K of history where the masked dense lane has
+    fallen to 700.
+
+    Per request and never sticky: a width is granted only while live
+    allocator bytes, the prompt's own KV growth and that width's itemized
+    transient (``_qwen4_wide_prefill_need``) stay under 0.97 of the Metal
+    limit (``MTPLX_QWEN4_PREFILL_WIDE_PRESSURE``).  The stamped width is
+    tried first, then the powers of two below it down to 4,096, so a stamp
+    of 8,192 degrades to 4,096 before it degrades to a refusal.  A refusal
+    is the 2,048-row plan, which is what shipped through 2.11.3, so the gate
+    can only ever give memory back.  An operator who moves the
+    ``MTPLX_PREFILL_CHUNK_SIZE`` knobs off their profile defaults is obeyed
+    here, and ``--prefill-chunk-tokens`` never reaches this function.
+    """
+
+    rungs = qwen4_wide_prefill_rungs(rt, prompt_tokens=prompt_tokens)
+    if not rungs:
+        return None
+    wide = _env_int("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", 0)
+    prompt_tokens = max(0, int(prompt_tokens))
+    limit = _metal_memory_limit_bytes(rt)
+    if limit <= 0:
+        return wide
+    per_token = _qwen4_fixed_m4_promotion_bytes_per_token(rt)
+    line = int(limit * _wide_prefill_pressure_fraction())
+    live = _mlx_live_memory_bytes()
+    released = False
+    granted: int | None = None
+    bill: dict[str, int] = {}
+    for rung in rungs:
+        bill = _qwen4_wide_prefill_need(
+            rt, rows=rung, prompt_tokens=prompt_tokens, per_token=per_token
+        )
+        if live + bill["need_bytes"] > line and not released:
+            # The allocator cache is free memory the allocator is holding.
+            _mlx_release_allocator_cache()
+            live = _mlx_live_memory_bytes()
+            released = True
+        if live + bill["need_bytes"] <= line:
+            granted = rung
+            break
+    if receipt is not None:
+        receipt.update(
+            wide_chunk_tokens=wide,
+            granted=granted is not None,
+            granted_chunk_tokens=int(granted or 0),
+            live_bytes=int(live),
+            threshold_bytes=int(line),
+            **bill,
+        )
+    if granted is None:
+        _note_demotion("qwen4_wide_prefill_chunk_refused", _WIDE_PREFILL_REFUSED_REASON)
+        try:
+            print(
+                f"[qwen4-prefill] {wide}-row chunk not granted for this request, "
+                f"2,048-row plan: prompt {prompt_tokens} tokens, live "
+                f"{live / 1e9:.1f} GB + need {bill['need_bytes'] / 1e9:.1f} GB "
+                f"(KV {bill['kv_bytes'] / 1e9:.1f}, transient "
+                f"{bill['transient_bytes'] / 1e9:.1f}) over the "
+                f"{line / 1e9:.1f} GB line",
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception:
+            pass
+    return granted
+
+
+_FIXED_M4_RETIRED_SKIP_REASON = (
+    "the compiled verifier failed to dispatch on this GPU earlier in this "
+    "process and was retired; see the fixed_m4_dispatch_retired reason"
+)
+_COPY_ROUND_EAGER_REASON = (
+    "copy-block rounds on the batched lane run the eager forward unless "
+    "MTPLX_FIXED_M4_COPY_WINDOWS=1 compiles them (full-length blocks on a "
+    "bucketed rows-gather fixed-M4 bank; the request log's "
+    "compiled_verify.fixed_m4_copy_windows says why a round ran eager)"
+)
+
+
+def _announce_qwen4_fixed_m4_skip(reason: str) -> None:
+    _note_demotion("fixed_m4_lane_skipped", reason)
+    try:
+        print(
+            "[qwen4-fixed-M4] lane skipped for this request, plain eager "
+            f"batched verify: {reason}",
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception:
+        pass
+
+
+def _qwen4_fixed_m4_lane_fits(
+    rt: Any, *, prompt_tokens: int, session_bank: Any | None = None,
+    prompt_ids: list[int] | None = None, receipt: dict | None = None,
+    capacity_plan: FixedM4CapacityPlan | None = None,
+    held_cache: Any | None = None,
+) -> bool:
+    """Per-request memory gate for the strict fixed-M4 lane.
+
+    The promotion copies every QSA layer's state into padded banks (about
+    28,416 bytes per context token, again at each growth boundary), an
+    adder plain main never pays. Receipt 2026-09-02, 250k on a 128 GB
+    machine: the lane's 7.1 GB promotion adder pushed the request into a
+    507 while plain main ran. A skipped request constructs no bank and is
+    byte-for-byte the plain eager batched path.
+
+    ``held_cache`` is the request's cache when the one-copy store keeps the
+    conversation in it, and the promotion is priced on what the bank does
+    with its QSA buffers (``_qwen4_fixed_m4_promotion_bill``): adopting
+    buffers the prefill sized for it allocates nothing, and resizing buffers
+    at other rows costs the rows they gain plus one layer's new buffers.
+    The compiled lane no longer competes with the conversation it serves.
+
+    MTPLX_QWEN4_FIXED_M4_MAX_CONTEXT is an operator belt in prompt tokens;
+    0 or unset leaves the live gate alone in charge: live allocator bytes
+    plus the promotion adder (the bank rows the promotion allocates, prompt
+    plus the initial growth reserve rounded up to the lane's capacity rule
+    and bucket, at the geometry's bytes per token) must stay under 0.97 of
+    the Metal limit.
+    """
+
+    prompt_tokens = max(0, int(prompt_tokens))
+    ceiling = _env_int("MTPLX_QWEN4_FIXED_M4_MAX_CONTEXT", 0)
+    if ceiling > 0 and prompt_tokens > ceiling:
+        _announce_qwen4_fixed_m4_skip(
+            f"prompt {prompt_tokens} tokens over "
+            f"MTPLX_QWEN4_FIXED_M4_MAX_CONTEXT={ceiling}"
+        )
+        return False
+    per_token = _qwen4_fixed_m4_promotion_bytes_per_token(rt)
+    if per_token <= 0:
+        _announce_qwen4_fixed_m4_skip("promotion geometry unavailable on this runtime")
+        return False
+    limit = _metal_memory_limit_bytes(rt)
+    if limit <= 0:
+        return True
+    plan = capacity_plan or FixedM4CapacityPlan.for_request(None, runtime=rt)
+    bank_rows = _qwen4_fixed_m4_bank_rows(rt, prompt_tokens, plan)
+    held_rows = held_qsa_rows(held_cache) if held_cache is not None else None
+    promotion, need, resize_rows = _qwen4_fixed_m4_promotion_bill(
+        rt, prompt_tokens, plan, bank_rows, held_cache, held_rows, per_token
+    )
+    line = int(limit * _QWEN4_FIXED_M4_PRESSURE_FRACTION)
+    live = 0 if promotion == "adopted" else _mlx_live_memory_bytes()
+    if live + need > line and plan.bucket:
+        # A bucket must never evict an idle session or disable a compiled
+        # lane whose original allocation fits. Allocation consumes this same
+        # plan, including the admission decision to use the smaller bank.
+        plan.bucket = 0
+        bank_rows = _qwen4_fixed_m4_bank_rows(rt, prompt_tokens, plan)
+        promotion, need, resize_rows = _qwen4_fixed_m4_promotion_bill(
+            rt, prompt_tokens, plan, bank_rows, held_cache, held_rows, per_token
+        )
+    if promotion == "adopted":
+        if receipt is not None:
+            receipt.update(
+                promotion_bytes=0,
+                promotion_rows=bank_rows,
+                held_rows=int(held_rows),
+                capacity_bucket=plan.bucket,
+                reserve_tokens=plan.reserve_tokens,
+                promotion="adopted",
+            )
+        return True
+    if held_cache is not None:
+        # Read by the request (_qwen4_fixed_m4_resize_held) once admitted.
+        plan.resize_rows = resize_rows if promotion == "resized" else 0
+    if receipt is not None:
+        receipt.update(
+            live_bytes_before=live,
+            promotion_bytes=need,
+            promotion_rows=bank_rows,
+            capacity_bucket=plan.bucket,
+            reserve_tokens=plan.reserve_tokens,
+            threshold_bytes=line,
+            promotion=promotion,
+        )
+        if held_cache is not None:
+            receipt["held_rows"] = held_rows
+    if live + need <= line:
+        return True
+    # The allocator cache is free memory the allocator is holding; only
+    # when it stands between this request and the lane is it released, so
+    # the common case pays nothing and the promotion's own allocations
+    # reuse the space the prefill scratch left behind.
+    released = _mlx_release_allocator_cache()
+    if released > 0:
+        live = _mlx_live_memory_bytes()
+        if live + need <= line:
+            return True
+    # Idle bank snapshots compete with the faster verifier. Reuse the same
+    # protected eviction order as prefill admission, then measure allocator
+    # bytes again: evicted logical bytes are not necessarily physical savings.
+    reclaim = getattr(session_bank, "shrink_for_admission", None)
+    if callable(reclaim) and prompt_ids:
+        bank_before = int(session_bank.total_nbytes)
+        deficit = max(0, live + need - line)
+        chain, terminal = reclaim(
+            max(0, bank_before - deficit), protect_tokens=prompt_ids,
+            reason="fixed_m4_admission",
+        )
+        _mlx_release_allocator_cache()
+        live = _mlx_live_memory_bytes()
+        if receipt is not None:
+            receipt.update(bank_bytes_before=bank_before,
+                           bank_bytes_after=int(session_bank.total_nbytes),
+                           chain_entries_evicted=chain, terminal_entries_evicted=terminal,
+                           live_bytes_after=live)
+        if live + need <= line:
+            return True
+    _announce_qwen4_fixed_m4_skip(
+        f"prompt {prompt_tokens} tokens: live {live / 1e9:.1f} GB + promotion "
+        f"{need / 1e9:.1f} GB over the {line / 1e9:.1f} GB line"
+        + (f" (allocator cache released: {released / 1e9:.1f} GB)" if released else "")
+    )
+    return False
 
 
 def _defer_repair_eval() -> bool:
@@ -434,6 +1609,336 @@ def _resolve_mtp_history_policy(requested_policy: str, prompt_tokens: int) -> st
         _env_int("MTPLX_MTP_HISTORY_LAST_WINDOW_THRESHOLD", 16384),
     )
     return "last_window" if int(prompt_tokens) >= threshold else "committed"
+
+
+#: Per-chunk prefill timings for the most recent chunked prompt prefill.
+#: Written on BOTH A/B arms (the scope below is entered unconditionally) and
+#: read by the PR #391 harness abba_driver.py.  Bounded and replaced wholesale at
+#: each scope entry, so it can never grow across a session.
+_PREFILL_CHUNK_RECORDS: list[dict[str, float]] = []
+_PREFILL_CHUNK_RECORD_CAP = 512
+
+
+def prefill_chunk_records() -> list[dict[str, float]]:
+    """Per-chunk wall and PLE-gather time for the last chunked prefill."""
+
+    return [dict(record) for record in _PREFILL_CHUNK_RECORDS]
+
+
+def _record_prefill_chunk(**fields: float) -> None:
+    if len(_PREFILL_CHUNK_RECORDS) < _PREFILL_CHUNK_RECORD_CAP:
+        _PREFILL_CHUNK_RECORDS.append(fields)
+
+
+def _prefill_chunk_trace_enabled() -> bool:
+    """``MTPLX_PREFILL_CHUNK_TRACE=1``: a measuring instrument, off by default."""
+
+    return _env_truthy("MTPLX_PREFILL_CHUNK_TRACE")
+
+
+def _annotate_prefill_chunk(**fields: float) -> None:
+    """Add the after-forward costs of the chunk just recorded (trace only)."""
+
+    if _PREFILL_CHUNK_RECORDS:
+        _PREFILL_CHUNK_RECORDS[-1].update(fields)
+
+
+def _prefill_chunk_memory_fields() -> dict[str, float]:
+    try:
+        return {
+            "active_gb": round(mx.get_active_memory() / 1e9, 3),
+            "cache_gb": round(mx.get_cache_memory() / 1e9, 3),
+            "peak_gb": round(mx.get_peak_memory() / 1e9, 3),
+        }
+    except Exception:
+        return {}
+
+
+def _emit_prefill_chunk_trace(label: str, **totals: float) -> None:
+    """One stderr line per chunked prefill: every chunk's split and the totals."""
+
+    try:
+        print(
+            "prefill_chunk_trace="
+            + json.dumps(
+                {
+                    "lane": label,
+                    "totals": {k: round(float(v), 4) for k, v in totals.items()},
+                    "chunks": [
+                        {k: round(float(v), 4) for k, v in record.items()}
+                        for record in _PREFILL_CHUNK_RECORDS
+                    ],
+                }
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception:
+        pass
+
+
+def _ple_stage_seconds() -> float:
+    """Cumulative host time inside the PLE n-gram stage gather, or 0.0."""
+
+    try:
+        from mtplx.models.qwen4_exp import ple_stage_seconds
+
+        return float(ple_stage_seconds())
+    except Exception:
+        return 0.0
+
+
+def _resolve_ple_lookahead_hook(rt, attribute: str = "ple_prefill_lookahead"):
+    """Find the object that owns ``ple_prefill_lookahead``.
+
+    The PLE stage lives on the INNER text model, two wrappers below the
+    runtime: ``rt.model`` -> ``language_model`` (the house shape) -> ``model``.
+    Walking only the first level is what made the 2026-09-01 candidate arm
+    inert: ``TextModel`` has no such attribute, the scope yielded None, and the
+    arm measured the control while wearing the candidate's label.  Search the
+    chain instead of hard-coding one depth, and let the caller decide what a
+    miss means.
+    """
+
+    seen = []
+    node = getattr(rt, "model", None)
+    for _ in range(4):
+        if node is None or any(node is other for other in seen):
+            break
+        seen.append(node)
+        hook = getattr(node, attribute, None)
+        if callable(hook):
+            return hook
+        node = getattr(node, "language_model", None) or getattr(
+            node, "model", None
+        )
+    return None
+
+
+def _reject_unwired_ple_lookahead(loop: str) -> None:
+    """Fail fast when an armed PLE lookahead meets an unwired prefill loop."""
+
+    from mtplx.ple_prefill_lookahead import reject_unwired_prefill_loop
+
+    reject_unwired_prefill_loop(loop)
+
+
+@contextlib.contextmanager
+def _ple_prefill_lookahead_scope(rt, body, spans):
+    """Arm the model's PLE prefill lookahead for this chunked prefill.
+
+    Entered on BOTH arms, so it also owns the per-chunk timing records.  With
+    MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD unset this yields a no-op scope and the
+    prefill loop below behaves exactly as before.
+
+    When the flag IS armed, an unresolvable hook raises HERE rather than
+    fourteen seconds later with an empty receipt.
+    """
+
+    _PREFILL_CHUNK_RECORDS.clear()
+    hook = _resolve_ple_lookahead_hook(rt)
+    if hook is None or not body:
+        from mtplx.ple_prefill_lookahead import enabled as _lookahead_enabled
+
+        if hook is None and body and _lookahead_enabled():
+            from mtplx.ple_prefill_lookahead import inertness_verdict
+
+            inertness_verdict(
+                "no_lookahead_hook",
+                "MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD=1 but nothing under "
+                f"{type(getattr(rt, 'model', None)).__name__} exposes "
+                "ple_prefill_lookahead; this architecture cannot serve the lane",
+            )
+        yield None
+        return
+    from mtplx.ple_prefill_lookahead import prefill_lookahead_scope
+
+    with prefill_lookahead_scope(hook(body, list(spans))) as lookahead:
+        yield lookahead
+
+
+def _predicted_first_prefill_span(
+    prompt_ids,
+    *,
+    stable_prefix_len=None,
+    session_bank=None,
+    vision_splice=None,
+    rt=None,
+):
+    """The span ``_prefill_committed_mtp_history_streaming`` will open with.
+
+    Predicted from the prompt alone, at request arrival, because that is the
+    only place where there is still host work left to hide the gather behind.
+    It is derived from the SAME two helpers the prefill loop chooses between,
+    never a restatement of their arithmetic, and it declines rather than
+    guesses:
+
+    * the plain chunk grid is what runs whenever boundary capture is off, and
+      ``gdn_boundary_sink is None`` settles that without a cache (the extra
+      ``_cache_has_recurrent_entries`` term can only turn capture OFF);
+    * when capture is possible, the tail grid may cut the first chunk too --
+      it does on a single-chunk prompt -- so both plans are built and the span
+      is returned only if they agree on chunk 1.
+
+    A wrong prediction is not an exactness risk (the payload is accepted only
+    after its token ids compare equal to the ones `stage` was called with), but
+    it is wasted worker time, so it is worth being exact here.
+    """
+
+    body_len = len(prompt_ids) - 1
+    if body_len <= 0:
+        return None
+    if not _sustained_prefill_enabled():
+        # The non-streaming prefill takes a different loop entirely and the
+        # lane is not wired to it.
+        return None
+    plain = _iter_prefill_chunk_spans(body_len)
+    if not plain:
+        return None
+    may_capture = (
+        session_bank is not None
+        and vision_splice is None
+        and _gdn_boundary_capture_enabled()
+    )
+    if not may_capture:
+        return plain[0]
+    if (
+        rt is not None
+        and _resolve_inforward_boundary_hooks(rt, vision_splice=vision_splice)
+        is not None
+    ):
+        # Boundaries recorded inside the forwards: the loop runs the plain
+        # grid whatever the tail looks like.
+        return plain[0]
+    cold_edges: tuple[int, ...] = ()
+    if stable_prefix_len is not None and 0 < int(stable_prefix_len) < body_len:
+        cold_edges = (int(stable_prefix_len),)
+    grid = _prefill_spans_with_tail_grid(
+        body_len,
+        tail_interval=_gdn_boundary_tail_interval(),
+        mandatory_edges=cold_edges,
+    )
+    if grid and tuple(grid[0]) == tuple(plain[0]):
+        return plain[0]
+    return None
+
+
+def _bank_may_preempt_first_span(session_bank, prompt_ids, span) -> bool:
+    """Whether a session-bank restore can move the prefill past ``span``'s start.
+
+    Every restore lane (exact, near-prefix, block-prefix) begins by matching
+    at least the block-restore minimum of the prompt against a RAM entry, so
+    a RAM entry sharing that much prefix is the necessary condition for the
+    prefill to start anywhere but token 0.  Cheap by construction (one slice
+    compare per entry, no cold-tier scan) and duck-typed: banks without the
+    probe are treated as unable to preempt, which keeps the pre-2026-09-03
+    behaviour for them.
+    """
+
+    if session_bank is None or not prompt_ids:
+        return False
+    probe = getattr(session_bank, "shares_ram_prefix", None)
+    if not callable(probe):
+        return False
+    block_min_match = max(
+        1, _env_int("MTPLX_SESSION_BLOCK_PREFIX_MIN_MATCH_TOKENS", 512)
+    )
+    span_end = int(span[1]) if span is not None else block_min_match
+    try:
+        return bool(
+            probe(prompt_ids, min_tokens=min(block_min_match, max(1, span_end)))
+        )
+    except Exception:
+        return False
+
+
+def _with_ple_first_gather_early(fn):
+    """Start the first prefill chunk's PLE gather at request arrival.
+
+    A decorator rather than a ``with`` inside the body because
+    ``restore_or_prefill_prompt_state`` returns from a dozen places (every
+    session-bank restore lane is one), and every one of them must release the
+    worker.  Off by default; with MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY unset this
+    is one contextvar set and a ``None`` yield.
+    """
+
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        rt = args[0] if args else kwargs.get("rt")
+        prompt_ids = args[1] if len(args) > 1 else kwargs.get("prompt_ids")
+        with _ple_first_gather_early_scope(
+            rt,
+            prompt_ids,
+            stable_prefix_len=kwargs.get("stable_prefix_len"),
+            session_bank=kwargs.get("session_bank"),
+            vision_splice=kwargs.get("vision_splice"),
+        ):
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
+@contextlib.contextmanager
+def _ple_first_gather_early_scope(
+    rt, prompt_ids, *, stable_prefix_len=None, session_bank=None, vision_splice=None
+):
+    """Arm the model's first-chunk PLE gather for this request."""
+
+    from mtplx.ple_prefill_lookahead import (
+        early_enabled as _early_enabled,
+        first_gather_early_scope,
+    )
+
+    if not _early_enabled() or not prompt_ids:
+        with first_gather_early_scope(
+            None, None if prompt_ids else "empty_prompt"
+        ):
+            yield None
+        return
+    hook = _resolve_ple_lookahead_hook(rt, "ple_first_gather_early")
+    if hook is None:
+        from mtplx.ple_prefill_lookahead import inertness_verdict
+
+        inertness_verdict(
+            "no_first_gather_hook",
+            "MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY=1 but nothing under "
+            f"{type(getattr(rt, 'model', None)).__name__} exposes "
+            "ple_first_gather_early; this architecture cannot serve the lane",
+        )
+        with first_gather_early_scope(None, "no_first_gather_hook"):
+            yield None
+        return
+    span = _predicted_first_prefill_span(
+        prompt_ids,
+        stable_prefix_len=stable_prefix_len,
+        session_bank=session_bank,
+        vision_splice=vision_splice,
+        rt=rt,
+    )
+    if span is None:
+        with first_gather_early_scope(None, "unpredictable_first_span"):
+            yield None
+        return
+    if _bank_may_preempt_first_span(session_bank, prompt_ids, span):
+        # The span is predicted from the prompt alone, but the prefill it
+        # feeds starts where the session bank's restore leaves off.  A RAM
+        # entry sharing the block-restore minimum of prefix means the first
+        # chunk is already KV and the prefill -- if any -- begins past it:
+        # gathering span 0's rows now is 32,768 preads of pure waste, the
+        # chained rest-of-prompt page warm is a 650k-row storm on the
+        # sidecar pool for the whole decode, and both compete with the
+        # decode's own gathers for the page cache under memory pressure.
+        # That was every warm turn of every agent session before 2026-09-03.
+        with first_gather_early_scope(None, "bank_prefix_may_serve_first_span"):
+            yield None
+        return
+    early = hook(list(prompt_ids)[:-1], span)
+    with first_gather_early_scope(
+        early, None if early is not None else "model_declined_span"
+    ):
+        yield early
 
 
 def _runtime_count(rt: MTPLXRuntime, key: str, amount: int = 1) -> None:
@@ -807,13 +2312,23 @@ def _forward_ar_optional_hidden(
     )
 
 
-def _prefill_chunk_size() -> int:
+def _prefill_chunk_size(context_tokens: int | None = None) -> int:
+    """Rows per prefill forward.
+
+    ``context_tokens`` resolves the ``auto`` width for a prompt of that length
+    instead of the one being prefilled now (the admission guard prices a
+    request before its prefill sets ``MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS``).
+    """
     override = _PREFILL_CHUNK_SIZE_OVERRIDE.get()
     if override is not None:
         return max(1, int(override))
     raw = (os.environ.get("MTPLX_PREFILL_CHUNK_SIZE") or "2048").strip().lower()
     if raw == "auto":
-        layout = _sustained_prefill_layout()
+        layout = (
+            _sustained_prefill_layout()
+            if context_tokens is None
+            else _sustained_prefill_layout(context_tokens)
+        )
         if layout == "contiguous_dense_decode":
             return max(1, _env_int("MTPLX_PREFILL_CHUNK_SIZE_DENSE", 2048))
         return max(1, _env_int("MTPLX_PREFILL_CHUNK_SIZE_REPAGE", 2048))
@@ -821,6 +2336,13 @@ def _prefill_chunk_size() -> int:
         return max(1, int(raw))
     except ValueError:
         return 2048
+
+
+def current_prefill_chunk_override() -> int | None:
+    """The request-local width ``prefill_chunk_size_override`` installed, if
+    any (a caller's chunk, or the one the memory admission narrowed to)."""
+
+    return _PREFILL_CHUNK_SIZE_OVERRIDE.get()
 
 
 @contextmanager
@@ -902,7 +2424,13 @@ def _iter_prefill_chunk_spans(
     )
 
 
-def _sustained_prefill_layout() -> str:
+def _sustained_prefill_layout(context_tokens: int | None = None) -> str:
+    """The prefill cache layout for the prompt being prefilled.
+
+    ``context_tokens`` asks for a prompt of that length instead (the
+    admission guard prices the layout a request will get before its prefill
+    runs); unset, the length is the one the running prefill published.
+    """
     layout = (
         os.environ.get("MTPLX_SUSTAINED_PREFILL_LAYOUT", "")
         .strip()
@@ -919,14 +2447,52 @@ def _sustained_prefill_layout() -> str:
 
     if paged_kv_quant_mode_from_env() != "off":
         return "contiguous_then_repage"
-    context_tokens = _env_int("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", 0)
+    if context_tokens is None:
+        context_tokens = _env_int("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", 0)
     dense_max = _dense_decode_max_context()
     if context_tokens > 0 and context_tokens <= dense_max:
         return "contiguous_dense_decode"
     return "contiguous_then_repage"
 
 
-_DENSE_AUTO_ANNOUNCED = False
+def prefill_forward_widths(
+    rt: Any, prompt_tokens: int, requested: int | None
+) -> list[int | None]:
+    """The rows one prefill forward of this runtime may run, widest first.
+
+    ``None`` is the uncached part of the prompt in one forward. A backend
+    that runs its own prefill answers for itself
+    (``rt.prefill_forward_widths``: Gemma 4 chunks at the same widths
+    whatever the sustained-prefill switch says). This
+    module's prefill loops forward the whole prompt unless sustained prefill
+    is on, and then run ``requested`` (a caller's chunk,
+    ``--prefill-chunk-tokens``, the Flash-Next wide chunk) or the profile's
+    chunk when that is narrower: the width a request can be narrowed to
+    (``prefill_chunk_size_override``).
+    """
+
+    own = getattr(rt, "prefill_forward_widths", None)
+    if callable(own):
+        return list(own(int(prompt_tokens), requested))
+    if not _sustained_prefill_enabled():
+        return [None]
+    default = max(1, int(_prefill_chunk_size(prompt_tokens)))
+    first = max(1, int(requested)) if requested else default
+    return [first, default] if default < first else [first]
+
+
+def prefill_cache_layout(rt: Any, context_tokens: int) -> str:
+    """The cache layout a prefill of ``context_tokens`` gets on this runtime:
+    the backend's own answer when it builds its own caches
+    (``rt.prefill_cache_layout``), else the sustained-prefill layout."""
+
+    own = getattr(rt, "prefill_cache_layout", None)
+    if callable(own):
+        return str(own(int(context_tokens)))
+    return _sustained_prefill_layout(context_tokens)
+
+
+_DENSE_AUTO_ANNOUNCED: Any = False
 
 
 def _memory_budget_env_bytes() -> int:
@@ -966,12 +2532,15 @@ def _dense_decode_max_context() -> int:
         os.environ.get("MTPLX_SUSTAINED_DENSE_DECODE_MAX_CONTEXT") or ""
     ).strip().lower()
     if raw == "auto":
-        # Dense KV bytes per token of context. 65536 = Qwen3.8-27B truth
-        # (16 full-attn layers x K+V x 4 kv heads x D256 x bf16); model
-        # repos with other geometry set the env alongside their config.
-        bytes_per_token = max(
-            1, _env_int("MTPLX_DENSE_KV_BYTES_PER_TOKEN", 65536)
-        )
+        # Dense KV bytes per token of context: the operator's env, else the
+        # value the loader derived from the served model's config.json
+        # (runtime.load exports it; Flash-Next is 24,576), else 65536, the
+        # Qwen3.8-27B truth (16 full-attn layers x K+V x 4 kv heads x D256
+        # x bf16). Before 2.12.0 nothing set the env, so every model was
+        # budgeted with the 27B's geometry.
+        operator_bytes = _env_int("MTPLX_DENSE_KV_BYTES_PER_TOKEN", 0)
+        derived_bytes = _env_int("MTPLX_DENSE_KV_BYTES_PER_TOKEN_DERIVED", 0)
+        bytes_per_token = max(1, operator_bytes or derived_bytes or 65536)
         ram_fraction = max(
             1, min(50, _env_int("MTPLX_DENSE_DECODE_RAM_PERCENT", 15))
         )
@@ -990,21 +2559,31 @@ def _dense_decode_max_context() -> int:
         window = _env_int("MTPLX_CONTEXT_WINDOW_TOKENS", 0)
         if window > 0:
             budget_tokens = min(budget_tokens, window)
-        resolved = max(131072, budget_tokens)
-        # Announce once: a new model that forgot to ship its
-        # MTPLX_DENSE_KV_BYTES_PER_TOKEN gets its budget computed on the
-        # 65536 Qwen3.8 default — this line is how a wrong-geometry day-0
-        # shows itself in the serve log instead of as a silent OOM or a
-        # silently conservative ceiling.
+        # The speed floor (never slower than the shipped 131072 literal)
+        # holds while its dense slab is affordable: a quarter of RAM. Every
+        # seat from 32 GB up keeps it on the 27B geometry (8 GiB slab);
+        # a 16 or 24 GB seat loses it, so an overcommitted explicit window
+        # there no longer pins an 8 GiB dense slab the machine cannot hold.
+        floor_tokens = min(131072, int(total_ram * 25 / 100) // bytes_per_token)
+        resolved = max(floor_tokens, budget_tokens)
+        # Announce once, with the source of the geometry: a model whose
+        # config.json does not describe its attention falls back to the
+        # 65536 Qwen3.8 default, and this line is how a wrong-geometry
+        # day-0 shows itself in the serve log instead of as a silent OOM or
+        # a silently conservative ceiling.
+        # Keyed by the geometry source: the server asks once before the
+        # model load (no derived geometry yet) and again after it, and the
+        # second answer is the one the process serves with.
         global _DENSE_AUTO_ANNOUNCED
-        if not _DENSE_AUTO_ANNOUNCED:
-            _DENSE_AUTO_ANNOUNCED = True
+        announce_key = (bytes_per_token, operator_bytes > 0, derived_bytes > 0)
+        if _DENSE_AUTO_ANNOUNCED != announce_key:
+            _DENSE_AUTO_ANNOUNCED = announce_key
             try:
                 print(
                     "[mtplx] dense-decode ceiling auto: "
                     f"{resolved} tokens ({ram_fraction}% RAM over "
                     f"{bytes_per_token} B/token"
-                    f"{'' if os.environ.get('MTPLX_DENSE_KV_BYTES_PER_TOKEN') else ' — MODEL DEFAULT, set MTPLX_DENSE_KV_BYTES_PER_TOKEN for non-Qwen3.8 geometry'})",
+                    f"{', operator env' if operator_bytes > 0 else ', from the model config' if derived_bytes > 0 else ' — MODEL DEFAULT, set MTPLX_DENSE_KV_BYTES_PER_TOKEN for non-Qwen3.8 geometry'})",
                     flush=True,
                 )
             except Exception:
@@ -1201,6 +2780,38 @@ def _tree_nbytes(value: Any, seen: set[int] | None = None) -> int:
     if isinstance(attrs, dict):
         return sum(_tree_nbytes(item, seen) for item in attrs.values())
     return 0
+
+
+def _history_state_arrays(value: Any, seen: set[int] | None = None) -> list[mx.array]:
+    """Every array a draft history cache holds, less its undo rows.
+
+    A tensor-offset entry's ``rollback_state`` is the undo record of its last
+    write, replaced every round. After a compiled draft core's trace it can
+    hold the trace's placeholders, arrays with no data and no primitive that
+    nothing reads and nothing can evaluate, so it stays out. Everything else
+    is walked the way ``_tree_mx_arrays`` walks it, and no array is created.
+    """
+
+    if seen is None:
+        seen = set()
+    if value is None or id(value) in seen:
+        return []
+    seen.add(id(value))
+    if isinstance(value, mx.array):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        items = value
+    elif isinstance(value, dict):
+        items = value.values()
+    else:
+        attrs = getattr(value, "__dict__", None)
+        if not isinstance(attrs, dict):
+            return []
+        items = [item for name, item in attrs.items() if name != "rollback_state"]
+    arrays: list[mx.array] = []
+    for item in items:
+        arrays.extend(_history_state_arrays(item, seen))
+    return arrays
 
 
 def _tree_mx_arrays(value: Any, seen: set[int] | None = None) -> list[mx.array]:
@@ -1420,7 +3031,26 @@ class _DecodeTrace:
                             ),
                             "verify_calls": totals.get("verify_calls"),
                             "verify_time_s": totals.get("verify_time_s"),
+                            "verify_forward_time_s": totals.get("verify_forward_time_s"),
+                            "verify_logits_eval_time_s": totals.get("verify_logits_eval_time_s"),
+                            "verify_hidden_eval_time_s": totals.get("verify_hidden_eval_time_s"),
+                            "verify_target_distribution_time_s": totals.get("verify_target_distribution_time_s"),
+                            "verify_eval_unattributed_time_s": totals.get("verify_eval_unattributed_time_s"),
                             "draft_time_s": totals.get("draft_time_s"),
+                            "accept_time_s": totals.get("accept_time_s"),
+                            "commit_time_s": totals.get("commit_time_s"),
+                            "repair_time_s": totals.get("repair_time_s"),
+                            "snapshot_time_s": totals.get("snapshot_time_s"),
+                            "bonus_time_s": totals.get("bonus_time_s"),
+                            "capture_commit_time_s": totals.get("capture_commit_time_s"),
+                            "verify_route": totals.get("verify_route"),
+                            "compiled_verify_calls": totals.get("compiled_verify_calls"),
+                            "eager_verify_calls": totals.get("eager_verify_calls"),
+                            # Host allocator counters only: no mx.eval or GPU
+                            # synchronization on this existing ~1 Hz hook.
+                            "active_memory_bytes": mx.get_active_memory(),
+                            "cache_memory_bytes": mx.get_cache_memory(),
+                            "peak_memory_bytes": mx.get_peak_memory(),
                         }
                     )
                 except Exception:
@@ -2027,6 +3657,9 @@ class GenerationStats:
     # the existing cumulative timers. Observational only — no metric above
     # is redefined and no evaluation point moves.
     session_restore_served: dict[str, object] = field(default_factory=dict)
+    # Recurrent checkpoints the prompt left for later turns, and an image
+    # prompt's pre-image coverage (PromptState.checkpoint_coverage).
+    session_checkpoints: dict[str, object] = field(default_factory=dict)
     prompt_state_total_time_s: float = 0.0
     prompt_state_unattributed_time_s: float = 0.0
     first_primary_sample_time_s: float = 0.0
@@ -2080,6 +3713,15 @@ class GenerationStats:
     capture_commit_time_s: float = 0.0
     mtp_history_materialize_every: int = 0
     mtp_history_materialize_events: int = 0
+    # Host time spent scheduling the draft history's unevaluated work (see
+    # settle_mtp_history in generate_mtpk). append: before each history
+    # commit inside the decode rounds, counted in draft_time_s. final: before
+    # the final pending-token append and once when the generation ends, both
+    # after elapsed_s is taken, so outside the generator's tok/s; the
+    # server's request wall time includes it. Neither counts the GPU work the
+    # scheduling hands off.
+    mtp_history_append_settle_time_s: float = 0.0
+    mtp_history_final_settle_time_s: float = 0.0
     clear_cache_every: int = 0
     clear_cache_events: int = 0
     clear_cache_time_s: float = 0.0
@@ -2126,10 +3768,22 @@ class GenerationStats:
     speculative_depth: int = 0
     requested_speculative_depth: int = 0
     long_context_mtp_depth_policy: dict[str, object] = field(default_factory=dict)
+    fixed_m4_admission: dict[str, object] = field(default_factory=dict)
+    # The dense families' sibling of fixed_m4_admission: whether the compiled
+    # verify bank carried this request's positions, and why not otherwise.
+    compiled_verify_admission: dict[str, object] = field(default_factory=dict)
+    # Demotions recorded while this request ran (mtplx/demotions.py):
+    # kind -> count. Exact on the serial scheduler.
+    demotions: dict[str, int] = field(default_factory=dict)
     accepted_by_depth: list[int] = field(default_factory=list)
     drafted_by_depth: list[int] = field(default_factory=list)
     accept_probability_sum_by_depth: list[float] = field(default_factory=list)
     mean_accept_probability_by_depth: list[float | None] = field(default_factory=list)
+    # Which commit path produced the stop token when finish_reason == "stop"
+    # (#414 telemetry): accepted_draft | residual_correction | bonus |
+    # primary | context_copy | repetition_stop | grammar_terminal | unknown.
+    # None for length/aborted finishes and loops that don't stamp it.
+    finish_stop_origin: str | None = None
     # Acceptance-EMA adaptive draft temperature (MTPLX_ADAPTIVE_DTEMP).
     # {} when the gate is off (quiet envelopes stay byte-stable — the server
     # stamps this into mtplx_stats and the request-log envelope only when
@@ -2152,9 +3806,16 @@ class GenerationStats:
     context_copy_accepted_blocks: int = 0
     context_copy_accepted_tokens: int = 0
     context_copy_suspensions: int = 0
+    context_copy_capacity_growths: int = 0
     context_copy_suspended: bool = False
     context_copy_backoff_tokens: int = 0
     context_copy_disabled_reason: str | None = None
+    # MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN: rounds drafted with one eval, rounds whose
+    # device prediction the host did not confirm (finished serially), and why
+    # the lane stood aside when it did ("installed" when it ran).
+    sampled_draft_chain_rounds: int = 0
+    sampled_draft_chain_cuts: int = 0
+    sampled_draft_chain_status: str = "off"
     # Grammar-constrained decoding (response_format). constraint_completed is
     # None when no constraint was active, False when generation ended before
     # the grammar reached a complete document (truncation is never passed off
@@ -2171,10 +3832,15 @@ class GenerationStats:
     adapter_ensemble_q: dict[str, object] = field(default_factory=dict)
     mtp_topk_reranker: dict[str, object] = field(default_factory=dict)
     draft_core: dict[str, object] = field(default_factory=dict)
+    #: MTPLX_QWEN4_DRAFT_K20_PRESCATTER receipt: ``{installed, rows, ...}``.
+    draft_k20_prescatter: dict[str, object] = field(default_factory=dict)
     owned_recurrent_state: dict[str, object] = field(default_factory=dict)
     owned_attn_kv: dict[str, object] = field(default_factory=dict)
     repetition_stop_triggered: bool = False
     repetition_stop_reason: str | None = None
+    # The answer ended between rounds because the fast path's bank could not
+    # grow (graphbank.FixedM4GrowthRefused): what was asked and refused.
+    memory_stop: dict[str, Any] | None = None
     repetition_stop_block_tokens: int = 0
     repetition_stop_repeats: int = 0
     repetition_stop_trimmed_tokens: int = 0
@@ -2190,6 +3856,22 @@ class GenerationStats:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class FirstTokenLogprobs:
+    """Raw next-token distribution behind the first generated token.
+
+    ``logprob`` is the sampled token's log-probability and ``top`` the K most
+    likely ``(token_id, logprob)`` pairs, sorted descending. Both come from a
+    plain log-softmax of the target logits row that produced the token:
+    before temperature, top-k/top-p, penalties, steering overlays or grammar
+    masks, so they describe the model, not the sampler.
+    """
+
+    token_id: int
+    logprob: float
+    top: tuple[tuple[int, float], ...]
+
+
 @dataclass
 class GenerationOutput:
     tokens: list[int]
@@ -2197,6 +3879,7 @@ class GenerationOutput:
     stats: GenerationStats
     final_state: GenerationFinalState | None = None
     finish_reason: str | None = None
+    first_token_logprobs: FirstTokenLogprobs | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -2215,6 +3898,12 @@ class RepetitionStopConfig:
     min_repeats: int = 4
     min_block_tokens: int = 1
     max_block_tokens: int = 96
+    # Long-cycle stop (_LongCycleStop): exact loops whose period is above
+    # max_block_tokens and at most max_cycle_tokens fire at
+    # min_cycle_copies whole copies spanning min_cycle_span_tokens or more.
+    max_cycle_tokens: int = 8192
+    min_cycle_copies: int = 3
+    min_cycle_span_tokens: int = 512
 
 
 @dataclass(frozen=True)
@@ -2222,7 +3911,12 @@ class RepetitionStopResult:
     trim_start: int
     block_tokens: int
     repeats: int
+    # Length of the suffix the stop removes (trim_start == len - this).
+    # The long-cycle stop removes nothing and reports 0 here; its period and
+    # copies are block_tokens and repeats.
     repeated_tokens: int
+    # "exact_repeated_token_suffix" (short-block stop) or "long_cycle".
+    reason: str = "exact_repeated_token_suffix"
 
 
 def _repetition_stop_config(enabled: bool) -> RepetitionStopConfig:
@@ -2239,6 +3933,14 @@ def _repetition_stop_config(enabled: bool) -> RepetitionStopConfig:
         min_block_tokens,
         _env_int("MTPLX_REPETITION_STOP_MAX_BLOCK_TOKENS", 96),
     )
+    # A value at or below max_block_tokens leaves the long-cycle stop no
+    # period to cover and turns it off on its own.
+    max_cycle_tokens = _env_int("MTPLX_REPETITION_STOP_MAX_CYCLE_TOKENS", 8192)
+    min_cycle_copies = max(2, _env_int("MTPLX_REPETITION_STOP_MIN_CYCLE_COPIES", 3))
+    min_cycle_span_tokens = max(
+        1,
+        _env_int("MTPLX_REPETITION_STOP_MIN_CYCLE_SPAN_TOKENS", 512),
+    )
     return RepetitionStopConfig(
         enabled=True,
         min_tokens=min_tokens,
@@ -2246,6 +3948,9 @@ def _repetition_stop_config(enabled: bool) -> RepetitionStopConfig:
         min_repeats=min_repeats,
         min_block_tokens=min_block_tokens,
         max_block_tokens=max_block_tokens,
+        max_cycle_tokens=max_cycle_tokens,
+        min_cycle_copies=min_cycle_copies,
+        min_cycle_span_tokens=min_cycle_span_tokens,
     )
 
 
@@ -2437,6 +4142,11 @@ class PromptState:
     # matches[0] before generation may skip it on achievable-boundary
     # checks, so served truth is recorded where the restore succeeds.
     restore_served: dict = field(default_factory=dict)
+    # The recurrent checkpoints this prompt leaves for later turns
+    # (checkpoint_anchors.checkpoint_coverage): positions, bytes, budget, and
+    # for an image prompt how close to its first image the newest one sits
+    # ({} when no session bank took part).
+    checkpoint_coverage: dict = field(default_factory=dict)
 
 
 class PostcommitAbort(RuntimeError):
@@ -2461,6 +4171,12 @@ class GenerationFinalState:
     mtp_history_window_tokens: int = 0
     mtp_history_position_base: int = 0
     extra_state: dict[str, Any] | None = None
+    # Optional pre-decode state for backends whose rolling cache cannot safely
+    # reconstruct an earlier prompt boundary from the generated tail.
+    prompt_boundary_cache: list[Any] | None = None
+    prompt_boundary_logits: Any | None = None
+    prompt_boundary_hidden: Any | None = None
+    prompt_boundary_extra_state: dict[str, Any] | None = None
 
 
 def _finish_reason_from_tokens(
@@ -2528,13 +4244,173 @@ def _detect_repeated_token_suffix(
     return best
 
 
+# Long-cycle stop (2.12.0). The short-block scan above re-slices every block
+# size on every commit, so its cost grows with the longest period it covers
+# (per commit on a 16.9k-token output: 0.018 ms at 96 tokens, 0.28 ms at 512,
+# 3.2 ms at 2,048), and loops longer than 96 tokens went unseen: on
+# 2026-09-22 a 4-bit MiMo 9B build repeated a 1,323-token cycle 72 times
+# (100,912 tokens, no answer) and a 129-token cycle 94 times. This detector
+# does constant work per committed token (0.4 to 1.6 microseconds a commit,
+# AR or three-token MTP rounds).
+_LONG_CYCLE_WINDOW = 32
+_LONG_CYCLE_HASH_BASE = 1_000_003
+_LONG_CYCLE_HASH_MOD = (1 << 61) - 1
+
+
+class _LongCycleStop:
+    """Per-request exact-loop detector for periods above max_block_tokens.
+
+    A rolling hash of the last _LONG_CYCLE_WINDOW committed tokens indexes
+    where each window last ended. A window seen again P tokens later proposes
+    period P, and each proposed period keeps an exact run counter
+    (token[t] == token[t - P]) that the first mismatch drops. The stop fires
+    when a run holds min_cycle_copies whole copies spanning at least
+    min_cycle_span_tokens, and never before min_tokens (the stop's arming
+    point). Hashes only propose; token comparisons decide, so a collision
+    costs a few comparisons and can never fire.
+
+    It trims nothing: its copies run to thousands of tokens that are already
+    on the wire (the F35 holdback covers only the short-block window), so the
+    response keeps them and the stream and non-stream results stay equal.
+
+    State is bounded by max_cycle_tokens: a ring of the last
+    max_cycle_tokens + 1 window hashes expires index entries as they fall out
+    of range (about 1.2 MB at the 8,192 default).
+    """
+
+    __slots__ = (
+        "_arm_at",
+        "_drop",
+        "_extra_copies",
+        "_hash",
+        "_last",
+        "_min_period",
+        "_min_span",
+        "_ring",
+        "_runs",
+        "_seen",
+        "_width",
+    )
+
+    def __init__(self, config: RepetitionStopConfig) -> None:
+        self._min_period = int(config.max_block_tokens) + 1
+        self._extra_copies = int(config.min_cycle_copies) - 1
+        self._min_span = int(config.min_cycle_span_tokens)
+        self._arm_at = max(1, int(config.min_tokens)) - 1
+        self._width = int(config.max_cycle_tokens) + 1
+        self._drop = pow(
+            _LONG_CYCLE_HASH_BASE, _LONG_CYCLE_WINDOW, _LONG_CYCLE_HASH_MOD
+        )
+        self._reset()
+
+    def _reset(self) -> None:
+        self._seen = 0
+        self._hash = 0
+        # Window hash -> the position where that window last ended.
+        self._last: dict[int, int] = {}
+        # Slot q % width holds the hash of the window that ended at q.
+        self._ring = [0] * self._width
+        # Proposed period -> tokens its run still needs before it fires.
+        self._runs: dict[int, int] = {}
+
+    def _need(self, period: int) -> int:
+        # A run of r tokens at period P ends in (r + P) // P whole copies
+        # spanning r + P tokens.
+        return max(self._extra_copies * period, self._min_span - period)
+
+    def observe(self, tokens: list[int]) -> RepetitionStopResult | None:
+        """Consume every token committed since the last call."""
+        total = len(tokens)
+        if total < self._seen:
+            # The decode loops only grow the list until they stop; a rewind
+            # invalidates the rolling state, so rebuild it from the start.
+            self._reset()
+        start = self._seen
+        if total == start:
+            return None
+        window = _LONG_CYCLE_WINDOW
+        base = _LONG_CYCLE_HASH_BASE
+        mod = _LONG_CYCLE_HASH_MOD
+        drop = self._drop
+        h = self._hash
+        last = self._last
+        ring = self._ring
+        width = self._width
+        runs = self._runs
+        min_period = self._min_period
+        arm_at = self._arm_at
+        fired = 0
+        t = start
+        for t in range(start, total):
+            # int(): a numpy scalar in the list would overflow the hash math.
+            token = int(tokens[t])
+            if runs:
+                for period in list(runs):
+                    if tokens[t - period] != token:
+                        del runs[period]
+                        continue
+                    left = runs[period] - 1
+                    runs[period] = left
+                    if left <= 0 and t >= arm_at and not fired:
+                        fired = period
+            if t >= window:
+                h = (h * base + token - int(tokens[t - window]) * drop) % mod
+            else:
+                h = (h * base + token) % mod
+            if t >= window - 1:
+                slot = t % width
+                stale = ring[slot]
+                if last.get(stale) == t - width:
+                    del last[stale]
+                ring[slot] = h
+                prev = last.get(h)
+                last[h] = t
+                if prev is not None and not fired:
+                    period = t - prev
+                    if period >= min_period and period not in runs:
+                        need = self._need(period)
+                        limit = min(need, prev + 1)
+                        run = 0
+                        while run < limit and tokens[t - run] == tokens[prev - run]:
+                            run += 1
+                        # Fewer than a window of matches is a hash collision.
+                        if run >= window:
+                            runs[period] = need - run
+                            if need <= run and t >= arm_at:
+                                fired = period
+            if fired:
+                break
+        self._hash = h
+        self._seen = t + 1
+        if not fired:
+            return None
+        run = self._need(fired) - runs[fired]
+        return RepetitionStopResult(
+            trim_start=total,
+            block_tokens=fired,
+            repeats=(run + fired) // fired,
+            repeated_tokens=0,
+            reason="long_cycle",
+        )
+
+
+def _long_cycle_stop(config: RepetitionStopConfig) -> _LongCycleStop | None:
+    """Per-request long-cycle detector; None when there is nothing to cover."""
+    if not config.enabled or config.max_cycle_tokens <= config.max_block_tokens:
+        return None
+    return _LongCycleStop(config)
+
+
 def _trim_repeated_suffix(
     tokens: list[int],
     config: RepetitionStopConfig,
+    long_cycle: _LongCycleStop | None = None,
 ) -> RepetitionStopResult | None:
     result = _detect_repeated_token_suffix(tokens, config)
     if result is None:
-        return None
+        # The long-cycle stop keeps its own cursor, so callers that check
+        # once per speculative round still hand it every committed token.
+        return long_cycle.observe(tokens) if long_cycle is not None else None
     del tokens[result.trim_start :]
     return result
 
@@ -2555,6 +4431,7 @@ def _prefill_restored_prompt_suffix(
     gdn_boundary_sink: list[tuple[int, Any, Any]] | None = None,
     vision_splice: Any | None = None,
     stable_prefix_len: int | None = None,
+    plan_ids: Sequence[int] | None = None,
 ) -> tuple[Any, Any, float, float]:
     """Extend a restored SessionBank prefix without one giant suffix forward.
 
@@ -2576,6 +4453,50 @@ def _prefill_restored_prompt_suffix(
     cached_tokens = max(0, int(cached_tokens))
     suffix_total = int(len(suffix))
     suffix_done = 0
+
+    def _lookahead_plan(
+        spans_rel: Sequence[tuple[int, int]],
+    ) -> tuple[Sequence[int], list[tuple[int, int]]]:
+        """(plan ids, spans) for this suffix's chunk grid, in PROMPT coords.
+
+        A restored suffix is the same chunked prefill as a fresh prompt's,
+        over a shorter span: the same two grid helpers, one ``stage()`` per
+        chunk, in chunk order.  The one difference that matters to the PLE
+        lookahead is where a chunk's n-gram history comes from -- the owner
+        reads it off the RESTORED state cache, so the worker has to rebuild it
+        from the whole prompt, not from the suffix alone.  Hence absolute
+        spans over ``plan_ids``, which both callers already hold.
+
+        The prompt is compared against the suffix rather than assumed: a plan
+        whose tail is not what the chunks carry would make every
+        ``span_index_of`` miss, and an armed lane reads a required span it
+        never served as inertness.
+        """
+
+        from mtplx.ple_prefill_lookahead import enabled as _lookahead_enabled
+
+        rel = [(int(start), int(end)) for start, end in spans_rel]
+        if not _lookahead_enabled():
+            # Unarmed: the scope is a no-op that only needs a non-empty plan
+            # to know the prefill is not empty.  Walking the whole prompt here
+            # would be host work on the control arm's TTFT path.
+            return suffix, rel
+        if (
+            plan_ids is not None
+            and len(plan_ids) == cached_tokens + len(suffix)
+            and list(plan_ids[cached_tokens:]) == list(suffix)
+        ):
+            return plan_ids, [
+                (cached_tokens + start, cached_tokens + end) for start, end in rel
+            ]
+        # No prompt handed down, or one that is not this suffix's: the suffix
+        # alone is a correct plan for every chunk but the first, whose n-gram
+        # history reaches back into the restored prefix.  That chunk's rows
+        # then fail the row-equality check in `_take_prefill_lookahead` and it
+        # pays the ordinary gather -- counted (`miss_row_mismatch`), exact,
+        # never silent.
+        return suffix, rel
+
     # A committed history needs a draft head to append to. Requiring
     # rt.mtp_enabled here is the chokepoint that keeps the hidden-only chunk
     # branch (and every append_history call) off target-only AR runtimes, whose
@@ -2587,6 +4508,17 @@ def _prefill_restored_prompt_suffix(
         and _mtp_history_uses_committed_cache(mtp_history_policy)
         and restored.mtp_history_cache is not None
     )
+    if use_committed_mtp:
+        _dense_mrope = _dense_mrope_state_of(vision_splice)
+        if _dense_mrope is not None and _mtp_cache_offset(
+            restored.mtp_history_cache
+        ) != int(restored.entry.prefix_len) - 1:
+            # A full draft history holds one row per prefix token but the
+            # last. A shorter one was reset in an earlier turn: its rows were
+            # stored with the stock rope, so the rows appended now must match.
+            _dense_mrope_release_draft_head(
+                _dense_mrope, _DRAFT_HEAD_MISALIGNED_RESTORE_REASON
+            )
     # Vision suffixes: the caller pre-advanced the cursor past pads inside
     # the restored prefix; trunk chunks consume the remaining rows
     # sequentially, history windows read the same rows cursor-free.
@@ -2704,6 +4636,7 @@ def _prefill_restored_prompt_suffix(
     if (
         stable_prefix_len is not None
         and gdn_boundary_sink is not None
+        and _sink_cuts_forwards(gdn_boundary_sink)
         and 0 < int(stable_prefix_len) - int(cached_tokens) < max(0, len(suffix) - 1)
     ):
         _stable_edge_rel = int(stable_prefix_len) - int(cached_tokens)
@@ -2712,7 +4645,15 @@ def _prefill_restored_prompt_suffix(
         fused_array = mx.array([suffix])
         fused_embeddings = _suffix_chunk_embeddings(fused_array)
         started = time.perf_counter()
-        with attention_phase("prefill"):
+        # One fused forward is one `stage()`: nothing to look ahead TO, which
+        # is the lane's own `single_span` decline -- counted in the W84
+        # receipt by the scope, never a raise.
+        with (
+            _ple_prefill_lookahead_scope(
+                rt, *_lookahead_plan([(0, len(suffix))])
+            ),
+            attention_phase("prefill"),
+        ):
             suffix_logits, suffix_hidden = _forward_ar_optional_hidden(
                 rt,
                 fused_array,
@@ -2754,26 +4695,55 @@ def _prefill_restored_prompt_suffix(
         gdn_boundary_sink is not None
         and _cache_has_recurrent_entries(restored.cache)
     )
-    if len(suffix) > 1:
-        body = suffix[:-1]
+    # Whether the checkpoints may reshape this prefill (the tail ladder, the
+    # stable edge, in-forward captures). An image prompt's sink may not: it
+    # records only at the plain chunk ends.
+    shape_boundaries = capture_boundaries and _sink_cuts_forwards(
+        gdn_boundary_sink
+    )
+    body = suffix[:-1]
+    body_array = None
+    spans: list[tuple[int, int]] = []
+    _inforward_hooks = (
+        _resolve_inforward_boundary_hooks(rt, vision_splice=vision_splice)
+        if shape_boundaries
+        else None
+    )
+    _inforward_edges: tuple[int, ...] = ()
+    if body:
         body_array = mx.array([body])
-        spans = (
-            _prefill_spans_with_tail_grid(
-                len(body),
-                tail_interval=_gdn_boundary_tail_interval(),
-                mandatory_edges=(
-                    (_stable_edge_rel,) if _stable_edge_rel is not None else ()
-                ),
-            )
-            if capture_boundaries
-            else _iter_prefill_chunk_spans(len(body))
+        spans, _inforward_edges = _prefill_boundary_plan(
+            len(body),
+            capture_boundaries=shape_boundaries,
+            inforward=_inforward_hooks is not None,
+            tail_interval=_gdn_boundary_tail_interval(),
+            mandatory_edges=(
+                (_stable_edge_rel,) if _stable_edge_rel is not None else ()
+            ),
         )
+    # PLE n-gram prefill lookahead (MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD, off by
+    # default), wired to the warm loop exactly as to the cold one: chunk k+1's
+    # 32,768 sidecar rows are hashed and page-warmed on a worker thread while
+    # chunk k's forward owns the GPU.  The final single-token pass below stays
+    # OUTSIDE the scope, as it does on the cold path.  A one-token suffix has
+    # no chunk loop at all -- the final pass IS its prefill -- so the scope is
+    # opened on that single span and declines itself as `single_span`, which
+    # is the lane's by-design decline, counted, never a raise.
+    with _ple_prefill_lookahead_scope(
+        rt, *_lookahead_plan(spans or [(0, len(suffix))])
+    ):
         for start, end in spans:
             _check_postcommit_abort(abort_check)
             chunk_array = body_array[:, start:end]
             chunk_embeddings = _suffix_chunk_embeddings(chunk_array)
             started = time.perf_counter()
-            with attention_phase("prefill"):
+            chunk_gather_before = _ple_stage_seconds()
+            with (
+                attention_phase("prefill"),
+                _inforward_capture_scope(
+                    _inforward_hooks, _inforward_edges, start, end
+                ) as _capture_rows,
+            ):
                 if use_committed_mtp:
                     logits_chunk, hidden_chunk = rt.forward_ar(
                         chunk_array,
@@ -2791,23 +4761,43 @@ def _prefill_restored_prompt_suffix(
                         restored.cache,
                         input_embeddings=chunk_embeddings,
                     )
-            if hidden_chunk is None:
-                if logits_chunk is None:
-                    _eval_cache_roots(restored.cache)
-                else:
-                    _eval(logits_chunk)
-            elif logits_chunk is None:
-                _eval(hidden_chunk)
-            else:
-                _eval(logits_chunk, hidden_chunk)
+            _captured = (
+                _inforward_hooks[1](restored.cache) if _capture_rows else {}
+            )
+            _eval_prefill_chunk(logits_chunk, hidden_chunk, restored.cache, _captured)
             chunk_elapsed = time.perf_counter() - started
             target_forward_time += chunk_elapsed
+            # The same two numbers the cold loop records, for the same reason:
+            # the PLE gather is a host stall INSIDE the chunk's wall, so a
+            # reader can separate "the GPU was slow" from "the host was late"
+            # on a warm restore too.  Without it the driver's per-chunk
+            # receipt was empty for every request the session bank served.
+            _record_prefill_chunk(
+                start=float(cached_tokens + start),
+                end=float(cached_tokens + end),
+                wall_s=chunk_elapsed,
+                ple_gather_s=_ple_stage_seconds() - chunk_gather_before,
+                group_chunks=1.0,
+            )
             _runtime_count(rt, "restored_suffix_prefill_chunks")
             _runtime_count(rt, "prefill_chunks")
             suffix_done = min(suffix_total, end)
             emit_chunk(end - start, chunk_elapsed, started)
             _check_postcommit_abort(abort_check)
 
+            # Boundaries recorded INSIDE this forward come first: their
+            # positions are below the span end captured next.
+            _bank_inforward_boundaries(
+                rt,
+                gdn_boundary_sink,
+                restored.cache,
+                _captured,
+                _capture_rows,
+                span_start=start,
+                position_base=cached_tokens,
+                hidden_chunk=hidden_chunk,
+            )
+            del _captured
             if capture_boundaries:
                 # Warm prefills must capture boundaries exactly like cold
                 # ones (absolute positions; hidden of the chunk's last token
@@ -2880,8 +4870,13 @@ def _emit_prefill_restore_progress(
     ssd_cached_tokens: int = 0,
     ssd_restore_s: float = 0.0,
     ssd_suffix_tokens: int | None = None,
+    reread: dict[str, Any] | None = None,
 ) -> None:
-    """Publish useful prefill state immediately after a prefix restore."""
+    """Publish useful prefill state immediately after a prefix restore.
+
+    ``reread`` (mtplx.prefill_plan.reread_facts): what matched, where the
+    state resumes and how much is recomputed, published before the replay.
+    """
 
     if callback is None:
         return
@@ -2900,6 +4895,8 @@ def _emit_prefill_restore_progress(
         }
         if cache_source:
             payload["cache_source"] = str(cache_source)
+        if reread is not None:
+            payload["reread"] = dict(reread)
         if ssd_cache_hit:
             payload.update(
                 {
@@ -3011,6 +5008,21 @@ def _opencode_compact_tool_history_policy(policy_fingerprint: str | None) -> boo
     )
 
 
+def _note_near_prefix_miss(session_bank: Any, reason: str | None) -> None:
+    """Keep the RAM-lane refusal next to the bank's prefix diagnostic.
+
+    The SSD lookup that runs after a refused candidate reports its own
+    ``ssd_prefix_miss``; without this note the RAM reason (for example
+    ``boundary_not_better``) was only visible under
+    MTPLX_DEBUG_PREFIX_DIVERGENCE.
+    """
+    if reason is None:
+        return
+    diagnostic = getattr(session_bank, "last_prefix_diagnostic", None)
+    if isinstance(diagnostic, dict):
+        diagnostic["ram_miss_reason"] = reason
+
+
 def _restore_near_prefix_prompt_state(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -3029,24 +5041,41 @@ def _restore_near_prefix_prompt_state(
     chunk_started_s: float | None = None,
     cache_factory: Callable[[], Any] | None = None,
     stable_prefix_len: int | None = None,
-    matched_ceiling: int | None = None,
+    match_ids: Sequence[int] | None = None,
+    checkpoint_image_spans: Sequence[tuple[int, int]] = (),
     vision_splice: Any | None = None,
+    session_id: str | None = None,
+    reread: Callable[[int, str], dict[str, Any]] | None = None,
 ) -> PromptState | None:
-    """matched_ceiling: hard cap on any candidate's matched length.
+    """match_ids: the prompt as the bank knows it, when that differs from the
+    model ids: an image prompt's content-keyed view (vision_bank_key_ids).
 
-    Vision requests pass the FIRST image-pad position: this lane matches on
-    raw token ids, where every pad equals every pad, so an uncapped match
-    can run INTO an image span and a boundary restore there resurrects KV
-    whose embeddings came from different pixels (2026-08-07 pillar
-    alias-leg regression — served restore_point 14704 vs content divergence
-    at the span start). Capping at the first pad keeps this lane text-only;
-    full-image warm reuse stays with the exact restore path, which matches
-    on content-keyed surrogate ids.
+    checkpoint_image_spans: an image prompt's image spans; the suffix prefill
+    keeps no recurrent checkpoint inside one (see ``_checkpoint_sink``).
+
+    session_id: the requesting conversation. Another conversation's lease is
+    served as a copy of the shared prefix (session_bank._lease_owned_by).
+
+    reread(restore_point, source) builds the facts the prefill event carries
+    before the suffix replay (restore_or_prefill_prompt_state passes it).
+
+    An image prompt is matched in its keyed view, never on raw ids: every pad
+    id equals every other, so a raw match ran into images whose embeddings
+    came from other pixels (the 2026-08-07 pillar alias-leg regression), and
+    this lane used to be capped at the first image for that reason. A keyed
+    match is content-true: the same text and the same pixels at the same
+    positions. A restore still never cuts an image
+    (``vision.splice.image_safe_restore_len``); the bank applies that to its
+    own candidates, and this lane applies it to the SSD tier's as well.
     """
     if not _near_prefix_restore_enabled() or len(prompt_ids) < 2:
         return None
-    if matched_ceiling is not None and int(matched_ceiling) < 2:
-        return None
+    image_keyed = match_ids is not None
+    if image_keyed:
+        from mtplx.vision.splice import image_safe_restore_len
+
+        if len(match_ids) != len(prompt_ids):
+            raise ValueError("the keyed view must cover the prompt token for token")
     candidates = getattr(session_bank, "near_prefix_candidates", None)
     if not callable(candidates):
         return None
@@ -3063,10 +5092,14 @@ def _restore_near_prefix_prompt_state(
         _env_int("MTPLX_SESSION_BLOCK_PREFIX_MIN_MATCH_TOKENS", 512),
     )
     candidates_seen = 0
+    first_reject: str | None = None
     _prefix_restore_fn = getattr(session_bank, "restore_entry_prefix_cache", None)
     _prefix_restore_supports_served = callable(
         _prefix_restore_fn
     ) and _accepts_served_out(_prefix_restore_fn)
+    _prefix_restore_supports_session = callable(
+        _prefix_restore_fn
+    ) and _accepts_keyword(_prefix_restore_fn, "session_id")
     # Pass the serve floor so the bank's resident-duplicate shadow gate can
     # mirror THIS caller's eligibility exactly (explicit capability
     # attribute; duck-typed banks get the legacy call shape).
@@ -3074,7 +5107,7 @@ def _restore_near_prefix_prompt_state(
     if getattr(session_bank, "SUPPORTS_NEAR_PREFIX_MIN_RESTORE", False):
         _candidates_kwargs["min_restore_tokens"] = int(min_restore_tokens)
     for entry, matched in candidates(
-        prompt_ids,
+        match_ids if image_keyed else prompt_ids,
         max_token_gap=max_gap,
         min_matched_tokens=min_match,
         **_candidates_kwargs,
@@ -3092,8 +5125,12 @@ def _restore_near_prefix_prompt_state(
         _check_postcommit_abort(abort_check)
         candidates_seen += 1
         matched = int(matched)
-        if matched_ceiling is not None and matched > int(matched_ceiling):
-            matched = int(matched_ceiling)
+        if image_keyed:
+            matched = image_safe_restore_len(
+                match_ids,
+                matched,
+                reforwards_last_token=not bool(getattr(entry, "has_recurrent", False)),
+            )
 
         def _near_debug(reason: str) -> None:
             if os.environ.get("MTPLX_DEBUG_PREFIX_DIVERGENCE"):
@@ -3106,11 +5143,18 @@ def _restore_near_prefix_prompt_state(
                     flush=True,
                 )
 
+        def _near_reject(reason: str) -> None:
+            # Candidates arrive best-first: the first refusal explains the miss.
+            nonlocal first_reject
+            if first_reject is None:
+                first_reject = reason
+            _near_debug(reason)
+
         if matched <= int(min_restore_tokens):
-            _near_debug("matched_below_min_restore")
+            _near_reject("matched_below_min_restore")
             continue
         if matched < 2 or matched >= int(getattr(entry, "prefix_len", 0) or 0):
-            _near_debug("matched_out_of_range")
+            _near_reject("matched_out_of_range")
             continue
         if not _entry_matches_restore_lookup(
             entry,
@@ -3121,7 +5165,7 @@ def _restore_near_prefix_prompt_state(
             draft_head_identity=draft_head_identity,
             policy_fingerprint=policy_fingerprint,
         ):
-            _near_debug("identity_mismatch")
+            _near_reject("identity_mismatch")
             continue
         committed_history_required = _mtp_history_uses_committed_cache(
             mtp_history_policy
@@ -3131,27 +5175,26 @@ def _restore_near_prefix_prompt_state(
             or getattr(entry, "mtp_history_cache_ref", None) is not None
         )
         if committed_history_required and not has_committed_history:
-            _near_debug("missing_committed_mtp_history")
+            _near_reject("missing_committed_mtp_history")
             continue
         if getattr(entry, "has_recurrent", False):
-            gap_from_entry = int(getattr(entry, "prefix_len", 0) or 0) - matched
-            if gap_from_entry > max_gap:
-                # Boundary-true restores land at the newest recurrent boundary
-                # at/below `matched`, not at `matched` itself. A candidate is
-                # only worth taking when that achievable point still beats the
-                # exact-prefix alternative — otherwise a boundary-quantized
-                # restore silently LOSES tokens vs the plain exact restore
-                # (observed: block candidate matched=2560 restoring at 2354
-                # while an exact 2383-entry existed).
-                probe = getattr(entry, "recurrent_boundary_at_or_below", None)
-                achievable = 0
-                if callable(probe):
-                    boundary_probe = probe(matched)
-                    if boundary_probe is not None:
-                        achievable = int(boundary_probe[0])
-                if achievable <= int(min_restore_tokens):
-                    _near_debug(f"boundary_not_better:{achievable}")
-                    continue
+            # Every partial restore of a recurrent entry lands at the newest
+            # recurrent boundary at/below `matched`, not at `matched` itself
+            # (the GDN state cannot be trimmed; tiny gaps included since
+            # 2026-09-08). A candidate is only worth taking when that
+            # achievable point still beats the exact-prefix alternative --
+            # otherwise a boundary-quantized restore silently LOSES tokens vs
+            # the plain exact restore (observed: block candidate matched=2560
+            # restoring at 2354 while an exact 2383-entry existed).
+            probe = getattr(entry, "recurrent_boundary_at_or_below", None)
+            achievable = 0
+            if callable(probe):
+                boundary_probe = probe(matched)
+                if boundary_probe is not None:
+                    achievable = int(boundary_probe[0])
+            if achievable <= int(min_restore_tokens):
+                _near_reject(f"boundary_not_better:{achievable}")
+                continue
 
         prefix_restore = None
         cache_restore_time_s = 0.0
@@ -3179,6 +5222,8 @@ def _restore_near_prefix_prompt_state(
                 restore_kwargs: dict[str, Any] = {"served_out": attempt_served}
                 if not _prefix_restore_supports_served:
                     restore_kwargs = {}
+                if _prefix_restore_supports_session:
+                    restore_kwargs["session_id"] = session_id
                 restore_started = time.perf_counter()
                 prefix_restore = restore_entry_prefix_cache(
                     rt,
@@ -3212,7 +5257,7 @@ def _restore_near_prefix_prompt_state(
                     prefix_restore = (cache, mtp_history_cache, "clone")
             cache_restore_time_s = time.perf_counter() - restore_started
         if prefix_restore is None:
-            _near_debug(
+            _near_reject(
                 "restore_failed:"
                 + str(getattr(session_bank, "last_miss_reason", None))
             )
@@ -3253,190 +5298,247 @@ def _restore_near_prefix_prompt_state(
             served_truth["encode_completed_age_s"] = round(
                 max(0.0, time.monotonic() - float(_done_at)), 3
             )
-        if committed_history_required and mtp_history_cache is None:
-            continue
-        if (
-            boundary_restore
-            and committed_history_required
-            and boundary_hidden is None
-        ):
-            # Without the boundary's hidden state the committed MTP history
-            # cannot resume exactly at b; running a seed forward instead would
-            # advance the recurrent state twice. Fail closed to the next
-            # candidate (or cold).
-            continue
-        cache_source = str(getattr(entry, "cache_source", "ram") or "ram")
-        ssd_cache_hit = bool(getattr(entry, "ssd_cache_hit", False)) or cache_source == "ssd"
-        ssd_restore_s = float(getattr(entry, "ssd_restore_s", 0.0) or 0.0)
-        ssd_cached_tokens = restore_point if ssd_cache_hit else 0
-        total_cache_restore_time_s = (
-            cache_restore_time_s + ssd_restore_s if ssd_cache_hit else cache_restore_time_s
+        # A one-copy lease taken at a boundary goes back to the bank at that
+        # boundary on every way out of this candidate but serving it (the
+        # checks below, a yielding postcommit, a cancel, an error).
+        lease_back = (
+            one_copy_lease_return(
+                session_bank,
+                rt,
+                restore_mode=storage_restore_mode,
+                cache=cache,
+                mtp_history_cache=mtp_history_cache,
+                token_ids=(
+                    tuple(entry.token_ids[:restore_point])
+                    if getattr(entry, "token_ids", None) is not None
+                    else None
+                ),
+                hidden=boundary_hidden,
+                source=entry,
+                boundaries=_inherited_gdn_boundaries(
+                    entry,
+                    restore_point,
+                    budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
+                ),
+            )
+            if boundary_hidden is not None
+            else None
         )
-
-        _check_postcommit_abort(abort_check)
-        if boundary_restore:
-            # Boundary-true restore: KV and recurrent state both sit exactly
-            # at restore_point; token restore_point-1 must NOT be re-run (the
-            # recurrent state already consumed it). The suffix prefill below
-            # regenerates logits; MTP history resumes from boundary_hidden.
-            logits = None
-            hidden = boundary_hidden
-            repair_time = 0.0
-        else:
-            started = time.perf_counter()
-            with attention_phase("prefill"):
-                logits, hidden = _forward_ar_optional_hidden(
-                    rt,
-                    mx.array([[int(prompt_ids[restore_point - 1])]]),
-                    cache=cache,
-                    hidden_variant=base_hidden_variant,
-                    emit_logits=True,
-                    logits_keep=1 if _final_logits_prefill_enabled() else None,
-                )
-            if hidden is None:
-                _eval(logits)
-            else:
-                _eval(logits, hidden)
-            repair_time = time.perf_counter() - started
-        _check_postcommit_abort(abort_check)
-        restore_kind_base = (
-            "block_prefix" if int(entry.prefix_len) - matched > max_gap else "near_prefix"
-        )
-        if restore_point < matched:
-            restore_kind_base = f"{restore_kind_base}_boundary"
-        restore_kind_suffix = (
-            "reference_lease"
-            if str(storage_restore_mode) == "reference_lease"
-            else "clone"
-        )
-        restore_kind = f"{restore_kind_base}_{restore_kind_suffix}"
-        if ssd_cache_hit:
-            restore_kind = f"ssd_{restore_kind}"
+        served = False
         try:
-            diagnostic = getattr(session_bank, "last_prefix_diagnostic", None)
-            if isinstance(diagnostic, dict):
-                diagnostic["restore_kind"] = restore_kind
-                diagnostic["cache_source"] = cache_source
-                diagnostic["ssd_cache_hit"] = bool(ssd_cache_hit)
-                diagnostic["ssd_cached_tokens"] = int(ssd_cached_tokens)
-                diagnostic["ssd_restore_s"] = float(ssd_restore_s)
-        except Exception:
-            pass
-        suffix = list(prompt_ids[restore_point:])
-        if boundary_restore and not suffix:
-            # A boundary restore has no seed logits; decode cannot start from
-            # an empty suffix. (Only reachable when a boundary coincides with
-            # a fully-contained prompt — fall through to other candidates.)
-            continue
-        inherited_boundaries = _inherited_gdn_boundaries(entry, restore_point)
-        restored = SimpleNamespace(
-            entry=SimpleNamespace(prefix_len=restore_point),
-            cache=cache,
-            logits=logits[:, -1, :] if logits is not None else None,
-            hidden=hidden[:, -1:, :] if hidden is not None else None,
-            mtp_history_cache=mtp_history_cache,
-            restore_mode=restore_kind,
-        )
-        _emit_prefill_restore_progress(
-            chunk_callback,
-            tokens_total=len(prompt_ids),
-            cached_tokens=restore_point,
-            new_prefill_tokens=len(suffix),
-            started_s=chunk_started_s if chunk_started_s is not None else started,
-            cache_source=cache_source,
-            ssd_cache_hit=ssd_cache_hit,
-            ssd_cached_tokens=ssd_cached_tokens,
-            ssd_restore_s=ssd_restore_s,
-            ssd_suffix_tokens=len(suffix),
-        )
-        if not suffix:
+            if committed_history_required and mtp_history_cache is None:
+                continue
+            if (
+                boundary_restore
+                and committed_history_required
+                and boundary_hidden is None
+            ):
+                # Without the boundary's hidden state the committed MTP history
+                # cannot resume exactly at b; running a seed forward instead would
+                # advance the recurrent state twice. Fail closed to the next
+                # candidate (or cold).
+                continue
+            cache_source = str(getattr(entry, "cache_source", "ram") or "ram")
+            ssd_cache_hit = bool(getattr(entry, "ssd_cache_hit", False)) or cache_source == "ssd"
+            ssd_restore_s = float(getattr(entry, "ssd_restore_s", 0.0) or 0.0)
+            ssd_cached_tokens = restore_point if ssd_cache_hit else 0
+            total_cache_restore_time_s = (
+                cache_restore_time_s + ssd_restore_s if ssd_cache_hit else cache_restore_time_s
+            )
+
+            _check_postcommit_abort(abort_check)
+            if boundary_restore:
+                # Boundary-true restore: KV and recurrent state both sit exactly
+                # at restore_point; token restore_point-1 must NOT be re-run (the
+                # recurrent state already consumed it). The suffix prefill below
+                # regenerates logits; MTP history resumes from boundary_hidden.
+                logits = None
+                hidden = boundary_hidden
+                repair_time = 0.0
+            else:
+                started = time.perf_counter()
+                with attention_phase("prefill"):
+                    logits, hidden = _forward_ar_optional_hidden(
+                        rt,
+                        mx.array([[int(prompt_ids[restore_point - 1])]]),
+                        cache=cache,
+                        hidden_variant=base_hidden_variant,
+                        emit_logits=True,
+                        logits_keep=1 if _final_logits_prefill_enabled() else None,
+                    )
+                if hidden is None:
+                    _eval(logits)
+                else:
+                    _eval(logits, hidden)
+                repair_time = time.perf_counter() - started
+            _check_postcommit_abort(abort_check)
+            restore_kind_base = (
+                "block_prefix" if int(entry.prefix_len) - matched > max_gap else "near_prefix"
+            )
+            if restore_point < matched:
+                restore_kind_base = f"{restore_kind_base}_boundary"
+            restore_kind_suffix = (
+                "reference_lease"
+                if str(storage_restore_mode) == "reference_lease"
+                else "clone"
+            )
+            restore_kind = f"{restore_kind_base}_{restore_kind_suffix}"
+            if ssd_cache_hit:
+                restore_kind = f"ssd_{restore_kind}"
+            try:
+                diagnostic = getattr(session_bank, "last_prefix_diagnostic", None)
+                if isinstance(diagnostic, dict):
+                    diagnostic["restore_kind"] = restore_kind
+                    diagnostic["cache_source"] = cache_source
+                    diagnostic["ssd_cache_hit"] = bool(ssd_cache_hit)
+                    diagnostic["ssd_cached_tokens"] = int(ssd_cached_tokens)
+                    diagnostic["ssd_restore_s"] = float(ssd_restore_s)
+            except Exception:
+                pass
+            suffix = list(prompt_ids[restore_point:])
+            if boundary_restore and not suffix:
+                # A boundary restore has no seed logits; decode cannot start from
+                # an empty suffix. (Only reachable when a boundary coincides with
+                # a fully-contained prompt — fall through to other candidates.)
+                continue
+            inherited_boundaries = _inherited_gdn_boundaries(
+                entry,
+                restore_point,
+                budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
+            )
+            restored = SimpleNamespace(
+                entry=SimpleNamespace(prefix_len=restore_point),
+                cache=cache,
+                logits=logits[:, -1, :] if logits is not None else None,
+                hidden=hidden[:, -1:, :] if hidden is not None else None,
+                mtp_history_cache=mtp_history_cache,
+                restore_mode=restore_kind,
+            )
+            _emit_prefill_restore_progress(
+                chunk_callback,
+                tokens_total=len(prompt_ids),
+                cached_tokens=restore_point,
+                new_prefill_tokens=len(suffix),
+                started_s=chunk_started_s if chunk_started_s is not None else started,
+                cache_source=cache_source,
+                ssd_cache_hit=ssd_cache_hit,
+                ssd_cached_tokens=ssd_cached_tokens,
+                ssd_restore_s=ssd_restore_s,
+                ssd_suffix_tokens=len(suffix),
+                reread=(
+                    reread(restore_point, "ssd" if ssd_cache_hit else cache_source)
+                    if reread is not None and chunk_callback is not None and suffix
+                    else None
+                ),
+            )
+            if not suffix:
+                entry.hits += 1
+                entry.last_access_s = time.time()
+                repage_time = _maybe_repage_target_prefill_cache(rt, cache)
+                served = True
+                return PromptState(
+                    trunk_cache=cache,
+                    logits=logits[:, -1, :],
+                    hidden=hidden[:, -1:, :] if hidden is not None else None,
+                    committed_mtp_cache=mtp_history_cache,
+                    token_prefix=tuple(int(token) for token in prompt_ids),
+                    prompt_eval_time_s=repair_time + repage_time,
+                    cache_restore_time_s=total_cache_restore_time_s,
+                    mtp_history_policy=mtp_history_policy,
+                    cached_tokens=restore_point,
+                    suffix_tokens=0,
+                    cache_hit=True,
+                    cache_source=cache_source,
+                    ssd_cache_hit=ssd_cache_hit,
+                    ssd_cached_tokens=ssd_cached_tokens,
+                    ssd_restore_s=ssd_restore_s,
+                    restore_mode=restore_kind,
+                    gdn_boundaries=inherited_boundaries,
+                    restore_served=served_truth,
+                )
+            # This lane has always shaped an image prompt's suffix prefill like
+            # a text one's (the ladder), so its sink keeps cutting forwards;
+            # an image prompt keeps no checkpoint inside an image, as in the
+            # cold and exact lanes.
+            suffix_boundary_sink: list[tuple[int, Any, Any]] | None = (
+                _checkpoint_sink(
+                    inherited_boundaries,
+                    session_bank=session_bank,
+                    prompt_len=len(prompt_ids),
+                    restore_point=restore_point,
+                    stable_prefix_len=stable_prefix_len,
+                    image_spans=checkpoint_image_spans,
+                )
+                if _gdn_boundary_capture_enabled()
+                else None
+            )
+            if vision_splice is not None:
+                # #296: this lane was vision-blind — with no splice the suffix
+                # forwarded image-pad ids as plain tokens and the image rows
+                # never reached the KV (silent wrong answers after a warm
+                # restore). Rows for pads inside the restored prefix are already
+                # baked into that KV; the suffix consumes strictly after them.
+                # A restore may now resume past whole images, so the cursor
+                # skips their rows; the unconsumed-rows assert downstream stays
+                # a live guard.
+                pad_id = int(vision_splice.image_pad_token_id)
+                vision_splice.cursor = sum(
+                    1 for token in prompt_ids[:restore_point] if token == pad_id
+                )
+            suffix_logits, suffix_hidden, suffix_time, mtp_history_time = (
+                _prefill_restored_prompt_suffix(
+                    rt,
+                    restored,
+                    suffix,
+                    base_hidden_variant=base_hidden_variant,
+                    mtp_hidden_variant=mtp_hidden_variant,
+                    mtp_history_policy=mtp_history_policy,
+                    abort_check=abort_check,
+                    chunk_callback=chunk_callback,
+                    tokens_total=len(prompt_ids),
+                    cached_tokens=restore_point,
+                    chunk_started_s=chunk_started_s,
+                    gdn_boundary_sink=suffix_boundary_sink,
+                    stable_prefix_len=stable_prefix_len,
+                    vision_splice=vision_splice,
+                    # The whole prompt, so the PLE lookahead's worker rebuilds
+                    # each suffix chunk's n-gram history from the same tokens the
+                    # restored state cache holds.
+                    plan_ids=prompt_ids,
+                )
+            )
             entry.hits += 1
             entry.last_access_s = time.time()
-            repage_time = _maybe_repage_target_prefill_cache(rt, cache)
+            served = True
             return PromptState(
                 trunk_cache=cache,
-                logits=logits[:, -1, :],
-                hidden=hidden[:, -1:, :] if hidden is not None else None,
+                logits=suffix_logits,
+                hidden=suffix_hidden,
                 committed_mtp_cache=mtp_history_cache,
                 token_prefix=tuple(int(token) for token in prompt_ids),
-                prompt_eval_time_s=repair_time + repage_time,
+                prompt_eval_time_s=repair_time + suffix_time + mtp_history_time,
+                prompt_mtp_history_time_s=mtp_history_time,
                 cache_restore_time_s=total_cache_restore_time_s,
                 mtp_history_policy=mtp_history_policy,
                 cached_tokens=restore_point,
-                suffix_tokens=0,
+                suffix_tokens=len(suffix),
                 cache_hit=True,
                 cache_source=cache_source,
                 ssd_cache_hit=ssd_cache_hit,
                 ssd_cached_tokens=ssd_cached_tokens,
                 ssd_restore_s=ssd_restore_s,
                 restore_mode=restore_kind,
-                gdn_boundaries=inherited_boundaries,
+                gdn_boundaries=(
+                    suffix_boundary_sink
+                    if suffix_boundary_sink is not None
+                    else inherited_boundaries
+                ),
                 restore_served=served_truth,
             )
-        suffix_boundary_sink: list[tuple[int, Any, Any]] | None = (
-            list(inherited_boundaries)
-            if _gdn_boundary_capture_enabled()
-            else None
-        )
-        if vision_splice is not None:
-            # #296: this lane was vision-blind — with no splice the suffix
-            # forwarded image-pad ids as plain tokens and the image rows
-            # never reached the KV (silent wrong answers after a warm
-            # restore). Rows for pads inside the restored prefix are already
-            # baked into that KV; the suffix consumes strictly after them.
-            # matched_ceiling clamps restore_point to before the first pad,
-            # so this cursor is provably 0 today — computed explicitly so the
-            # invariant survives any future ceiling change, and the
-            # unconsumed-rows assert downstream stays a live guard.
-            pad_id = int(vision_splice.image_pad_token_id)
-            vision_splice.cursor = sum(
-                1 for token in prompt_ids[:restore_point] if token == pad_id
-            )
-        suffix_logits, suffix_hidden, suffix_time, mtp_history_time = (
-            _prefill_restored_prompt_suffix(
-                rt,
-                restored,
-                suffix,
-                base_hidden_variant=base_hidden_variant,
-                mtp_hidden_variant=mtp_hidden_variant,
-                mtp_history_policy=mtp_history_policy,
-                abort_check=abort_check,
-                chunk_callback=chunk_callback,
-                tokens_total=len(prompt_ids),
-                cached_tokens=restore_point,
-                chunk_started_s=chunk_started_s,
-                gdn_boundary_sink=suffix_boundary_sink,
-                stable_prefix_len=stable_prefix_len,
-                vision_splice=vision_splice,
-            )
-        )
-        entry.hits += 1
-        entry.last_access_s = time.time()
-        return PromptState(
-            trunk_cache=cache,
-            logits=suffix_logits,
-            hidden=suffix_hidden,
-            committed_mtp_cache=mtp_history_cache,
-            token_prefix=tuple(int(token) for token in prompt_ids),
-            prompt_eval_time_s=repair_time + suffix_time + mtp_history_time,
-            prompt_mtp_history_time_s=mtp_history_time,
-            cache_restore_time_s=total_cache_restore_time_s,
-            mtp_history_policy=mtp_history_policy,
-            cached_tokens=restore_point,
-            suffix_tokens=len(suffix),
-            cache_hit=True,
-            cache_source=cache_source,
-            ssd_cache_hit=ssd_cache_hit,
-            ssd_cached_tokens=ssd_cached_tokens,
-            ssd_restore_s=ssd_restore_s,
-            restore_mode=restore_kind,
-            gdn_boundaries=(
-                suffix_boundary_sink
-                if suffix_boundary_sink is not None
-                else inherited_boundaries
-            ),
-            restore_served=served_truth,
-        )
+        finally:
+            if lease_back is not None and not served:
+                lease_back.give_back()
+    _note_near_prefix_miss(session_bank, first_reject)
     return None
 
 
@@ -3454,14 +5556,6 @@ def _gdn_boundary_capture_enabled() -> bool:
     """Interior recurrent boundary capture during cold prefill (kvcache-v2)."""
     raw = str(os.environ.get("MTPLX_GDN_BOUNDARY_CAPTURE", "1")).strip().lower()
     return raw not in {"0", "false", "off", "no"}
-
-
-def _gdn_boundary_max_count() -> int:
-    raw = os.environ.get("MTPLX_GDN_BOUNDARY_MAX", "8")
-    try:
-        return max(2, int(raw))
-    except (TypeError, ValueError):
-        return 8
 
 
 def _gdn_boundary_tail_interval() -> int:
@@ -3484,65 +5578,72 @@ def _cache_has_recurrent_entries(cache: list[Any] | None) -> bool:
     return any(not _is_trimmable(entry) for entry in (cache or []))
 
 
-def _thin_gdn_boundary_records(
-    records: list[tuple[int, Any, Any]], cap: int
-) -> list[tuple[int, Any, Any]]:
-    """Thin boundary records to `cap` with geometric distance-from-tail coverage.
+def _sink_admits(sink: Any, position: int) -> bool:
+    """Whether a checkpoint at ``position`` belongs in ``sink`` at all (an
+    image prompt's sink takes none past its first image). Plain lists take
+    every position."""
 
-    The retired policy ("keep the oldest + a dense tail", implemented as
-    pop(1) on every over-cap append) had no coverage guarantee in the middle:
-    any append churn after the cap — postcommit re-forward chunk edges,
-    inheritance re-thinning on clone/lease chains — ate the mid-prefix records
-    one by one, leaving [oldest, <recent tail>]. A near-miss prefix match that
-    landed in the hole then restored at the OLDEST boundary: measured
-    2026-07-17 on the Hermes lane, matched≈22.5k restored at 2,048 → 20k+
-    re-prefill and 35-50s TTFT (MEASUREMENTS 01:05 §B).
+    admits = getattr(sink, "admits", None)
+    return True if admits is None else bool(admits(int(position)))
 
-    This policy keeps, in one pass over the records sorted by position:
-      - the newest record (divergence distance ~0),
-      - one record per power-of-two bucket of distance-from-newest
-        (256..512, 512..1024, ... tokens), preferring the record CLOSEST to
-        the newest inside each bucket,
-      - the oldest record (deep-divergence anchor).
-    Coverage invariant (unit-tested): for any matched position covered by the
-    original records, restoring at the nearest kept boundary at or below it
-    re-prefills at most ~3x the true divergence distance from the tail (plus
-    one capture-grid interval) — cost stays proportional to how far the
-    request actually diverged, never a cliff.
-    """
-    if len(records) <= max(2, cap):
-        return list(records)
-    ordered = sorted(records, key=lambda record: int(record[0]))
-    newest = ordered[-1]
-    oldest = ordered[0]
-    newest_pos = int(newest[0])
-    kept: dict[int, tuple[int, Any, Any]] = {int(newest[0]): newest, int(oldest[0]): oldest}
-    # Walk from the tail toward the head (distance from newest increasing).
-    # Keep the first record past each doubling floor — one keeper per
-    # distance scale, geometric spacing by construction regardless of how
-    # dense or lumpy the input grid is. The first floor adapts to the record
-    # span so the doubling chain always reaches the oldest record within the
-    # cap budget (cap-2 scales after newest+oldest): full-span coverage with
-    # worst-case slack span/2^(cap-2) instead of an uncovered deep-middle.
-    span = max(1, newest_pos - int(oldest[0]))
-    base = 256
-    scales = max(1, cap - 2)
-    while base * (1 << (scales - 1)) < span and base < span:
-        base *= 2
-    floor = 0
-    next_floor = base
-    idx = len(ordered) - 2
-    while idx > 0 and len(kept) < cap:
-        pos = int(ordered[idx][0])
-        distance = newest_pos - pos
-        if distance > floor:
-            kept.setdefault(pos, ordered[idx])
-            while next_floor < distance:
-                next_floor *= 2
-            floor = next_floor
-            next_floor *= 2
-        idx -= 1
-    return sorted(kept.values(), key=lambda record: int(record[0]))
+
+def _sink_cuts_forwards(sink: Any) -> bool:
+    """Whether the prefill may end forwards or add in-forward captures for
+    this sink. False for image prompts' sinks: they record only where the
+    forwards already end, so their prefill is unchanged."""
+
+    return bool(getattr(sink, "cuts_forwards", True))
+
+
+def _retain_boundary_sink(sink: list) -> None:
+    """Trim a checkpoint list to its anchors and byte budget (see
+    ``mtplx.checkpoint_anchors``). A plain list, one built outside
+    ``restore_or_prefill_prompt_state``, keeps the anchors its positions
+    alone determine within the default budget."""
+
+    if isinstance(sink, CheckpointSink):
+        sink.retain()
+        return
+    sink[:] = retain_checkpoints(
+        sink, AnchorPlan(tail_backoff=_gdn_boundary_tail_backoff())
+    )
+
+
+def _checkpoint_sink(
+    records: Any,
+    *,
+    session_bank: Any,
+    prompt_len: int,
+    restore_point: int | None = None,
+    stable_prefix_len: int | None = None,
+    ceiling: int | None = None,
+    image_spans: Sequence[tuple[int, int]] = (),
+    cuts_forwards: bool = True,
+) -> CheckpointSink:
+    """The checkpoint list one prefill fills, with everything its retention
+    needs known up front: the prompt end, the restore point, the stable edge,
+    the ceiling, an image prompt's image spans and the session bank's byte
+    budget."""
+
+    sink = CheckpointSink(
+        records or (),
+        plan=AnchorPlan(
+            budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
+            prompt_end=max(0, int(prompt_len) - 1),
+            tail_backoff=_gdn_boundary_tail_backoff(),
+            restore_point=None if restore_point is None else int(restore_point),
+            stable_prefix=(
+                None if stable_prefix_len is None else int(stable_prefix_len)
+            ),
+            ceiling=None if ceiling is None else int(ceiling),
+            image_spans=tuple(
+                (int(start), int(end)) for start, end in (image_spans or ())
+            ),
+        ),
+        cuts_forwards=cuts_forwards,
+    )
+    sink.retain()
+    return sink
 
 
 def _capture_gdn_boundary(
@@ -3551,7 +5652,7 @@ def _capture_gdn_boundary(
     cache: list[Any],
     hidden_last: Any | None = None,
 ) -> None:
-    """Append a recurrent-only snapshot at `tokens_done`, geometric retention.
+    """Append a recurrent-only snapshot at `tokens_done`, then keep the anchors.
 
     `hidden_last` is the base hidden state of token `tokens_done - 1` when the
     producing chunk computed hidden (MTP streaming prefill). Restores use it to
@@ -3560,12 +5661,16 @@ def _capture_gdn_boundary(
     second time and break exactness (temp-0 divergence, found 2026-07-03).
 
     Snapshot cost is MB-scale per boundary (conv tail + GDN matrix state), so
-    the count is capped; over cap the list is re-thinned to geometric
-    distance-from-tail coverage (see _thin_gdn_boundary_records — the previous
-    oldest+dense-tail pop(1) policy left a mid-prefix coverage hole that
-    near-miss restores fell into).
+    the list is trimmed after every capture to its explicit anchors within the
+    byte budget (``mtplx.checkpoint_anchors``). The repeated geometric
+    thinning it replaces re-ranked every record against the newest one and
+    eroded the middle (a 16,371-token match restored at 4,096, 2026-09-29).
+    A position the sink does not admit (past an image prompt's first image)
+    is not snapshotted at all.
     """
     if sink is None or tokens_done < 1:
+        return
+    if not _sink_admits(sink, tokens_done):
         return
     try:
         hidden_leaf = None
@@ -3574,13 +5679,108 @@ def _capture_gdn_boundary(
         sink.append(
             (int(tokens_done), snapshot_untrimmable_cache(cache), hidden_leaf)
         )
-        cap = _gdn_boundary_max_count()
-        if len(sink) > cap:
-            sink[:] = _thin_gdn_boundary_records(sink, cap)
+        _retain_boundary_sink(sink)
     except Exception:
         # Boundary capture is an accelerator for future restores; never let it
         # break the cold prefill that is running right now.
         pass
+
+
+def _gdn_boundary_tail_layout() -> str:
+    """``geometric`` (default) or ``dense`` (the layout through 2.11.3).
+
+    The dense layout cut the WHOLE final chunk into ``tail_interval`` pieces:
+    eight 256-row forwards behind every cold prompt at the default chunk, and
+    the entire prompt when the chunk is wider than the prompt.  Measured on
+    Flash-Next (M5 Max, 2026-09-18): a 256-row forward runs at about 750
+    tok/s against 1,720 for a 2,048-row one, so a 4K prompt spent 2.6 s of
+    its 3.7 s in that tail, and widening the chunk made prefill slower.  The
+    boundary list keeps only a few anchors within its byte budget
+    (``mtplx.checkpoint_anchors``), so most of what the dense grid captured
+    was dropped again.
+    """
+
+    raw = (os.environ.get("MTPLX_GDN_BOUNDARY_TAIL_LAYOUT") or "").strip().lower()
+    return "dense" if raw == "dense" else "geometric"
+
+
+def _gdn_boundary_tail_min_rung() -> int:
+    """Narrowest span the tail ladder may create behind the nearest boundary.
+
+    Measured on Flash-Next (M5 Max, 2026-09-18, 4K context): a 2,048-row
+    forward runs at 1,763 tok/s, 1,024 rows at 1,508, 512 at 1,199 and 256 at
+    842, so every rung narrower than 1,024 rows costs a cold prompt about
+    0.15 s and buys a restore point only a mid-tail edit can use.  The rung
+    nearest the prompt end (the one an agent turn restores from) is exempt.
+    """
+
+    raw = os.environ.get("MTPLX_GDN_BOUNDARY_TAIL_MIN_RUNG", "1024")
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 1024
+
+
+def _gdn_boundary_tail_backoff() -> int:
+    """How far before the prompt end the nearest boundary sits (0 = old grid).
+
+    The next turn of an agent session diverges from this prompt a few tokens
+    before its end (the generation prompt is re-rendered as the assistant
+    turn), so the closer this boundary is, the less the warm turn re-prefills:
+    64 tokens instead of up to 256 on the interval grid.  It also shortens the
+    one narrow forward every cold prompt still pays (64 rows cost about
+    0.15 s on Flash-Next, 220 to 256 rows about 0.30 s).  The rung it places
+    is the prompt-end anchor ``mtplx.checkpoint_anchors`` keeps first, which
+    owns the parse so the session bank reads the same value.
+    """
+
+    return default_tail_backoff()
+
+
+def _geometric_tail_edges(
+    start: int,
+    end: int,
+    tail_interval: int,
+    min_rung: int | None = None,
+    backoff: int | None = None,
+) -> list[int]:
+    """Boundary positions inside the final chunk ``[start, end)``, ascending.
+
+    ``top`` is the nearest boundary to the prompt end: ``end - backoff``, or,
+    with a backoff of 0 or a chunk too short for it, the last point of the
+    chunk's own ``interval`` grid below ``end`` (the dense layout's final
+    boundary).  It is never further from the prompt end than the dense
+    grid's.  Behind it the
+    edges sit at ``top - (2**k - 1) * rung``, ``rung`` being the minimum rung
+    width rounded up to the interval grid: their distances from the prompt
+    end fall one into each power-of-two bucket, so a mid-tail edit finds a
+    rung near it while the budget keeps them (the top edge is the prompt-end
+    anchor ``mtplx.checkpoint_anchors`` always keeps first).  The deepest
+    edge is dropped while
+    the span in front of it would be narrower than the one behind it, so
+    widths only shrink toward the prompt end and the wide part of the chunk
+    stays wide.
+    """
+
+    if min_rung is None:
+        min_rung = _gdn_boundary_tail_min_rung()
+    if backoff is None:
+        backoff = _gdn_boundary_tail_backoff()
+    rung = -(-max(int(min_rung), tail_interval) // tail_interval) * tail_interval
+    top = start + ((end - 1 - start) // tail_interval) * tail_interval
+    if top - start < tail_interval:
+        return []
+    if 0 < backoff < end - top and end - backoff - start >= tail_interval:
+        top = end - backoff
+    edges = [top]
+    reach = rung
+    while top - reach - start >= rung:
+        edges.append(top - reach)
+        reach = 2 * reach + rung
+    edges.sort()
+    while len(edges) >= 2 and edges[0] - start < edges[1] - edges[0]:
+        edges.pop(0)
+    return edges
 
 
 def _prefill_spans_with_tail_grid(
@@ -3597,14 +5797,305 @@ def _prefill_spans_with_tail_grid(
     if end - start <= tail_interval:
         return _split_spans_at(spans, mandatory_edges)
     refined = spans[:-1]
+    if _gdn_boundary_tail_layout() == "dense":
+        cursor = start
+        while cursor < end:
+            refined.append((cursor, min(end, cursor + tail_interval)))
+            cursor += tail_interval
+        return _split_spans_at(refined, mandatory_edges)
     cursor = start
-    while cursor < end:
-        refined.append((cursor, min(end, cursor + tail_interval)))
-        cursor += tail_interval
+    for edge in _geometric_tail_edges(start, end, tail_interval):
+        refined.append((cursor, edge))
+        cursor = edge
+    refined.append((cursor, end))
     return _split_spans_at(refined, mandatory_edges)
 
 
-def _inherited_gdn_boundaries(entry: Any, restore_point: int) -> list:
+def _gdn_boundary_inforward_enabled() -> bool:
+    """Record tail boundaries INSIDE the last wide forward instead of ending a
+    forward at each of them.  On by default; ``MTPLX_GDN_BOUNDARY_INFORWARD=0``
+    restores the ladder.
+
+    On Flash-Next every forward of 64 rows or more reads nearly all 512
+    experts of every layer once, about 0.1 s whatever its width (M5 Max,
+    2026-09-18: 64 rows 0.17 to 0.26 s, 1,024 rows 0.69 to 1.28 s), and the
+    tail ladder puts two of them behind every cold prompt and one behind every
+    warm agent turn.  Through the daemon (M5 Max, 2026-09-22, off/on/on/off)
+    a cold 4,061-token prompt prefills in 2.79 to 2.81 s against 3.06 to
+    3.10 s.  The boundary POSITIONS are the ladder's, so restores,
+    retention and the bank see the same records; what changes is the chunk
+    layout of the last chunk, which is the rounding class every chunk-layout
+    change is in (the recurrent state at p now comes from the wide forward's
+    own arithmetic, exactly as the KV rows before p do).
+    """
+
+    return not _env_falsey("MTPLX_GDN_BOUNDARY_INFORWARD")
+
+
+def _resolve_inforward_boundary_hooks(rt: Any, *, vision_splice: Any = None):
+    """``(scope, take)`` when this request may capture in-forward, else None.
+
+    The two hooks live on the family's text model (found the way the PLE
+    lookahead is).  A family without them keeps the ladder.  Image requests
+    keep the ladder too: their restore rules are keyed on the image span and
+    were proven against forwards that END at the boundary.
+    """
+
+    if vision_splice is not None or not _gdn_boundary_inforward_enabled():
+        return None
+    scope = _resolve_ple_lookahead_hook(rt, "boundary_capture_scope")
+    take = _resolve_ple_lookahead_hook(rt, "take_boundary_captures")
+    if scope is None or take is None:
+        return None
+    return scope, take
+
+
+def _prefill_boundary_plan(
+    token_count: int,
+    *,
+    capture_boundaries: bool,
+    inforward: bool,
+    tail_interval: int,
+    mandatory_edges: tuple[int, ...] = (),
+    chunk_size: int | None = None,
+) -> tuple[list[tuple[int, int]], tuple[int, ...]]:
+    """``(spans to forward, boundary positions to record inside them)``.
+
+    One owner for the three prefill loops.  Without boundary capture it is
+    the plain chunk grid.  With it, the boundary positions are ALWAYS the
+    span ends of the tail ladder (geometric or dense, plus the mandatory
+    edges); the only question is whether the forwards are cut there
+    (``inforward`` false: the ladder itself, no interior positions) or stay
+    the plain chunks with those positions recorded inside them.
+    """
+
+    if not capture_boundaries:
+        return list(_iter_prefill_chunk_spans(token_count, chunk_size=chunk_size)), ()
+    ladder = _prefill_spans_with_tail_grid(
+        token_count,
+        tail_interval=tail_interval,
+        mandatory_edges=mandatory_edges,
+        chunk_size=chunk_size,
+    )
+    if not inforward:
+        return ladder, ()
+    plain = list(_iter_prefill_chunk_spans(token_count, chunk_size=chunk_size))
+    plain_ends = {int(end) for _start, end in plain}
+    interior = tuple(
+        sorted(int(end) for _start, end in ladder if int(end) not in plain_ends)
+    )
+    return plain, interior
+
+
+def _prefill_eval_recurrent_state_enabled() -> bool:
+    """``MTPLX_PREFILL_EVAL_RECURRENT_STATE=0`` restores the old eval set."""
+
+    return not _env_falsey("MTPLX_PREFILL_EVAL_RECURRENT_STATE")
+
+
+def _recurrent_state_leaves(cache: list[Any] | None) -> list[mx.array]:
+    """The recurrent entries' state arrays, to be named in the chunk's eval.
+
+    A GDN layer leaves ``cache[0] = contiguous(pre_conv_stream[:, -3:, :])``
+    behind.  The prefill loops evaluated only the chunk's hidden states, so
+    that 3-row copy stayed LAZY and kept its parent alive: the whole chunk's
+    pre-conv stream, ``[1, rows + 3, conv_dim]``.  On Flash-Next that is
+    84 MB per GDN layer at 4,096 rows, 3.1 GB over 36 layers and the PLE
+    window (1.5 GB at 2,048 rows, 6.2 GB at 8,192), held until the NEXT
+    chunk's graph reaches that layer, so nearly all of it sits under the next
+    chunk's first attention layer and under the MTP-history pass.  Naming the
+    states in the same eval runs the copies while their parents are being
+    freed anyway.  Same graph, same kernels, a larger eval set: bit-identical.
+    """
+
+    if not cache or not _prefill_eval_recurrent_state_enabled():
+        return []
+    from .cache_state import _is_trimmable
+
+    leaves: list[mx.array] = []
+    for entry in cache:
+        if entry is None or _is_trimmable(entry):
+            continue
+        # The recurrent containers (mlx-lm's ArraysCache and the owned
+        # variant) hold their leaves in a plain ``cache`` list.  Anything
+        # else that refuses to trim is left alone: reading an unknown
+        # container's ``state`` property can itself be work.
+        slots = getattr(entry, "cache", None)
+        if isinstance(slots, list):
+            leaves.extend(leaf for leaf in slots if isinstance(leaf, mx.array))
+    return leaves
+
+
+def _boundary_snapshot_from_capture(
+    cache: list[Any], states: list[Any]
+) -> CacheSnapshot | None:
+    """A boundary snapshot laid out exactly like ``snapshot_untrimmable_cache``.
+
+    ``states`` is one in-forward capture: a state list per recurrent entry,
+    None for the entries that roll back by trimming.  None when the capture
+    does not cover every recurrent entry, so a partial capture can never
+    become a boundary.
+    """
+
+    from .cache_state import _clone_tree, _is_trimmable
+
+    if len(states) != len(cache):
+        return None
+    snapshot_states: list[Any] = []
+    meta_states: list[Any] = []
+    for entry, state in zip(cache, states):
+        if _is_trimmable(entry):
+            snapshot_states.append(None)
+            meta_states.append(None)
+            continue
+        if state is None:
+            return None
+        snapshot_states.append(list(state))
+        meta_states.append(_clone_tree(getattr(entry, "meta_state", None)))
+    return CacheSnapshot(states=tuple(snapshot_states), meta_states=tuple(meta_states))
+
+
+def _append_gdn_boundary_record(
+    sink: list[tuple[int, Any, Any]],
+    tokens_done: int,
+    snapshot: CacheSnapshot,
+    hidden_leaf: Any | None,
+) -> None:
+    """Append one boundary record and keep the anchors (see
+    ``_capture_gdn_boundary``)."""
+
+    if not _sink_admits(sink, tokens_done):
+        return
+    sink.append((int(tokens_done), snapshot, hidden_leaf))
+    _retain_boundary_sink(sink)
+
+
+def _record_inforward_gdn_boundary(
+    sink: list[tuple[int, Any, Any]],
+    cache: list[Any],
+    states: list[Any],
+    *,
+    position: int,
+    row: int,
+    hidden_chunk: Any | None,
+) -> bool:
+    """Bank ONE in-forward capture; False when it does not cover every
+    recurrent entry.
+
+    The boundary at row ``row`` of the forward sits at prompt position
+    ``position`` and its hidden state is the chunk's row ``row - 1``: the same
+    leaf the ladder takes from the last row of a forward that ends there.
+    """
+
+    snapshot = _boundary_snapshot_from_capture(cache, states)
+    if snapshot is None:
+        return False
+    hidden_leaf = None
+    if hidden_chunk is not None:
+        hidden_leaf = detach_array_leaf(
+            hidden_chunk[:, row - 1 : row, :], mode="contiguous_eval"
+        )
+    _append_gdn_boundary_record(sink, position, snapshot, hidden_leaf)
+    return True
+
+
+@contextlib.contextmanager
+def _inforward_capture_scope(
+    hooks: Any, edges: tuple[int, ...], start: int, end: int
+):
+    """Arm the model for the boundary positions strictly inside ``[start, end)``.
+
+    Yields the row offsets asked for (empty when nothing is armed, which is
+    every forward of every request while the switch is off).
+    """
+
+    rows = (
+        tuple(int(edge) - int(start) for edge in edges if start < edge < end)
+        if hooks is not None
+        else ()
+    )
+    if not rows:
+        yield ()
+        return
+    with hooks[0](rows):
+        yield rows
+
+
+def _eval_prefill_chunk(
+    logits_chunk: Any, hidden_chunk: Any, cache: Any, captured: dict | None = None
+) -> None:
+    """The one blocking eval of a prefill chunk's trunk forward.
+
+    Roots: whatever the forward returned, the in-forward boundary captures
+    (they are slices of streams this eval is about to free), and the
+    recurrent entries' states (see ``_recurrent_state_leaves``).  A cache-only
+    forward returns nothing, so the whole cache is the root set, as before.
+    """
+
+    roots = [value for value in (logits_chunk, hidden_chunk) if value is not None]
+    extra = _tree_mx_arrays(captured) if captured else []
+    if roots:
+        _eval(*roots, *extra, *_recurrent_state_leaves(cache), _caller_depth=2)
+        return
+    if extra:
+        _eval(*extra, _caller_depth=2)
+    _eval_cache_roots(cache)
+
+
+def _bank_inforward_boundaries(
+    rt: Any,
+    sink: list[tuple[int, Any, Any]] | None,
+    cache: list[Any],
+    captured: dict,
+    rows: tuple[int, ...],
+    *,
+    span_start: int,
+    position_base: int,
+    hidden_chunk: Any | None,
+) -> int:
+    """Bank one forward's captures; a miss is counted and named, never silent.
+
+    Like ``_capture_gdn_boundary`` this never breaks the prefill that is
+    running: a boundary is an accelerator for a LATER turn.  Unlike it, a
+    failure lands on the demotion ledger (``/health``, the request log,
+    ``mtplx doctor``) with its reason, because a lost boundary is a slower
+    warm turn somebody will ask about.
+    """
+
+    if not rows or sink is None:
+        return 0
+    reason = "the model returned no complete capture for a requested row"
+    banked = 0
+    # Ascending, so the sink stays in position order and sees the records in
+    # the order the ladder appends them.
+    for row in sorted(int(row) for row in rows):
+        states = (captured or {}).get(row)
+        if states is None:
+            continue
+        try:
+            if _record_inforward_gdn_boundary(
+                sink,
+                cache,
+                states,
+                position=int(position_base) + int(span_start) + row,
+                row=row,
+                hidden_chunk=hidden_chunk,
+            ):
+                banked += 1
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+    if banked:
+        _runtime_count(rt, "prefill_inforward_boundary_captures", banked)
+    if banked < len(rows):
+        _note_demotion(
+            "inforward_boundary_capture_missed", reason, count=len(rows) - banked
+        )
+    return banked
+
+
+def _inherited_gdn_boundaries(
+    entry: Any, restore_point: int, *, budget_bytes: int | None = None
+) -> list:
     """Boundaries carried over from a restored SessionBank entry.
 
     A boundary record (position, recurrent snapshot[, hidden]) describes the
@@ -3617,16 +6108,35 @@ def _inherited_gdn_boundaries(entry: Any, restore_point: int) -> list:
     last completed postcommit (measured 2026-07-04: rounds pinned at a stale
     6.5k prefix while prompts grew to 12.5k, and the follow-up turn went
     fully cold with `no_snapshot_coverage`).
+
+    The inherited set keeps its anchors under ``budget_bytes`` (the session
+    bank's checkpoint budget; None keeps the default count). The restore
+    point is the only anchor it protects (the prefill that follows protects
+    its own prompt end): it sits at the previous prompt's end, where a later
+    turn may diverge again, and the grid covers everything before it. A set
+    already within the budget is kept whole. Re-thinning here was the second
+    site that hollowed out mid-prefix coverage on clone/lease chains.
     """
     records = list(getattr(entry, "gdn_boundaries", None) or [])
     kept = [record for record in records if int(record[0]) <= int(restore_point)]
-    cap = _gdn_boundary_max_count()
-    if len(kept) > cap:
-        # Geometric retention, mirroring _capture_gdn_boundary — the old
-        # oldest+dense-tail pop(1) here was the second churn site that
-        # hollowed out mid-prefix coverage on clone/lease chains.
-        kept = _thin_gdn_boundary_records(kept, cap)
-    return kept
+    return retain_checkpoints(
+        kept,
+        AnchorPlan(
+            budget_bytes=budget_bytes,
+            prompt_end=int(restore_point),
+            tail_backoff=0,
+            restore_point=int(restore_point),
+        ),
+    )
+
+
+def _accepts_keyword(fn: Any, name: str) -> bool:
+    """Whether ``fn`` takes keyword ``name`` (detected once, never by retry)."""
+
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _accepts_served_out(fn: Any) -> bool:
@@ -3735,6 +6245,156 @@ def _debug_prefix_divergence(rt: MTPLXRuntime, prompt_ids: list[int], session_ba
         print(f"[mtplx] prefix-diverge diagnostic failed: {exc}", file=sys.stderr)
 
 
+def _dense_mrope_state_of(vision_splice: Any | None):
+    """The dense-path image position state a splice carries, or None.
+
+    None for text requests (no import, no work), for every family but the
+    dense Qwen3.5 / Qwen3.8 packs, and for requests that fell back to
+    sequential positions.
+    """
+    if vision_splice is None or getattr(vision_splice, "dense_mrope", None) is None:
+        return None
+    from .dense_mrope import state_of
+
+    return state_of(vision_splice)
+
+
+_DRAFT_HEAD_WINDOWED_REASON = (
+    "the draft head's history is windowed or on an explicit position mode, so "
+    "its rows are not the prompt rows the image position table indexes"
+)
+_DRAFT_HEAD_MISALIGNED_RESTORE_REASON = (
+    "the restored draft-head history is shorter than the restored prompt "
+    "prefix (a history reset in an earlier turn), so its rows keep the stock "
+    "positions they were stored with"
+)
+_DENSE_MROPE_DRAFT_REFUSED_REASON = (
+    "this image request was kept off the compiled verify route (see "
+    "vision_request_eager_verify), so its draft head keeps the stock route "
+    "too: only an admitted request hands its compiled draft core the image "
+    "delta"
+)
+
+
+def _dense_mrope_capable(rt: Any) -> bool:
+    """Whether the served model carries the dense image position adapter."""
+
+    from .dense_mrope import INSTALL_ATTR, DenseMRopeInstall
+
+    install = getattr(getattr(rt, "model", None), INSTALL_ATTR, None)
+    return isinstance(install, DenseMRopeInstall) and bool(install.installed)
+
+
+def _dense_vision_compiled_verify_admission(
+    vision_splice: Any | None, prompt_ids: Sequence[int], *, dense_model: bool = True
+) -> dict[str, object]:
+    """Can the compiled verify bank carry this dense-path request's positions?
+
+    The dense sibling of ``_qwen4_vision_compiled_verify_admission``, with the
+    same vocabulary: ``positions`` (``text`` | ``vision_sequential`` |
+    ``vision_delta``), ``rope_delta`` (the request's delta, recorded whether
+    or not it is admitted), ``images`` and ``refusal`` (a key of
+    ``_VISION_COMPILED_VERIFY_REFUSALS``, or None). Host arithmetic only.
+
+    Past the last image every position of the request's table is the
+    sequence index plus one delta on all three axes, and a decode forward
+    never writes a prompt row, so a bank whose containers rotate at
+    ``offset + delta`` is the eager route bit for bit for every row it can
+    write. The dense family has no pooled indexer keys, so the Flash-Next
+    tail-block rule has no counterpart here. The draft head's first decode
+    row is the LAST prompt row; a prompt ending on an image row would put a
+    grid position there, but the prefill refuses that shape on every route
+    (the final prompt token is forwarded without embeddings and may never be
+    an image pad), so no rule is needed for it.
+
+    The refusals that keep EVERY image request eager come before the
+    sequential-positions answer, so a request whose table could not be
+    built is kept eager by the same switches as one whose table was.
+    """
+
+    if vision_splice is None:
+        return {"positions": "text", "rope_delta": None, "images": 0, "refusal": None}
+    state = _dense_mrope_state_of(vision_splice)
+    verdict: dict[str, object] = {
+        "positions": "vision_delta" if state is not None else "vision_sequential",
+        "rope_delta": None if state is None else int(state.delta),
+        "images": _vision_image_count(vision_splice, prompt_ids),
+        "refusal": None,
+    }
+    if not env_bool("MTPLX_QWEN4_VISION_COMPILED_VERIFY", default=True):
+        # One kill switch for both families: the behaviour before the
+        # compiled image routes, for every image request.
+        verdict["refusal"] = "vision_kill_switch"
+    elif _env_int("MTPLX_STATE_REBASE_EVERY", 0) > 0:
+        verdict["refusal"] = "vision_state_rebase"
+    elif dense_model and not env_bool("MTPLX_DENSE_VISION_COMPILED_VERIFY", default=True):
+        # The dense route ships on, like Flash-Next's: every compiled image
+        # round is bit-exact with the eager verifier from the same cache
+        # (762 rounds, 09-21). Its free-running reply can differ from a
+        # separately run eager arm through SDPA over padded buffers, the same
+        # rounding class the compiled text lane has always carried. This is
+        # the family-specific opt-out for that.
+        verdict["refusal"] = "vision_dense_kill_switch"
+    # No table (the request was prefilled at plain sequence positions and
+    # decodes at them): the text trace, unless a switch above said no.
+    return verdict
+
+
+def _dense_draft_rope_delta(state: Any | None) -> int | None:
+    """The delta a compiled draft core's promoted history cache owns.
+
+    The request's delta while the draft head is row-aligned with the prompt:
+    every row the core writes then sits past the last image row, at the
+    sequence index plus the delta. None otherwise, because the eager draft
+    route ropes a released draft head at its raw offset (a fresh, windowed
+    or reset history holds no prompt rows).
+    """
+
+    if state is None or not state.mtp_aligned:
+        return None
+    return int(state.delta)
+
+
+def _dense_mrope_release_draft_head(state: Any | None, reason: str | None) -> None:
+    """Put the draft head of an armed request back on the stock rope.
+
+    The adapter indexes the position table with the draft cache's own offset,
+    which is the prompt index only while that cache holds one row per
+    committed token from the start. ``reason`` None means the stock rope is
+    exactly equivalent (every row left in the cache is past the prompt, where
+    image positions are the sequence index plus one constant), so nothing is
+    counted; otherwise the request is counted once.
+    """
+    if state is None or not state.mtp_aligned:
+        return
+    state.mtp_aligned = False
+    if reason is not None:
+        _note_demotion("vision_draft_head_sequential_positions", reason)
+
+
+def _with_dense_mrope_request(fn):
+    """Arm the dense-path image positions for a whole generation.
+
+    Prefill, verify, repair, bonus, commit and copy rounds, and the draft
+    head all rope through the same per-layer adapter, so one scope around the
+    request covers every forward it runs. Text requests, and families whose
+    splice carries no dense state, call straight through.
+    """
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        state = _dense_mrope_state_of(kwargs.get("vision_splice"))
+        if state is None:
+            return fn(*args, **kwargs)
+        from .dense_mrope import dense_mrope_scope
+
+        with dense_mrope_scope(state):
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
 def _vision_rope_scope_for(vision_splice: Any | None):
     """Context manager arming M-RoPE for forwards of a vision request.
 
@@ -3743,14 +6403,64 @@ def _vision_rope_scope_for(vision_splice: Any | None):
     read it via vision_rope_state() inside attention and self-slice by cache
     offset, so no per-forward plumbing is needed. Text requests and families
     without a table get a nullcontext — zero behavior change.
+
+    The dense Qwen3.5 / Qwen3.8 path carries its own host-side state on the
+    splice (mtplx.dense_mrope) and arms that instead; a splice holds one or
+    the other, never both.
     """
-    table = getattr(vision_splice, "mrope_table", None) if vision_splice else None
-    delta = int(getattr(vision_splice, "mrope_delta", 0) or 0) if vision_splice else 0
-    if table is None and delta == 0:
+    if vision_splice is None:
+        # Text request: nothing to read, and the vision package stays
+        # unimported.
+        return contextlib.nullcontext()
+    dense_mrope = _dense_mrope_state_of(vision_splice)
+    if dense_mrope is not None:
+        from .dense_mrope import dense_mrope_scope
+
+        return dense_mrope_scope(dense_mrope)
+    from mtplx.vision.splice import mrope_rope_state
+
+    # The one predicate the session bank key is salted on as well, so a
+    # request that ropes through this scope can never share a key with one
+    # that does not.
+    state = mrope_rope_state(vision_splice)
+    if state is None:
         return contextlib.nullcontext()
     from .attention_context import vision_rope
 
-    return vision_rope(table, delta)
+    return vision_rope(*state)
+
+
+def _decode_trunk_scope(vision_splice: Any | None):
+    """The scope of ONE trunk (target model) forward inside the decode loop.
+
+    Every trunk forward of the loop writes K rows and pooled indexer keys into
+    the live cache, and the session bank stores that cache: the main verify, a
+    copy round and its single-row repair, the repair forward, the lazy bonus
+    commit and the final pending commit. For an image request all of them must
+    rope at sequence index + M-RoPE delta, so the position scope travels with
+    the verify attention phase instead of being opened by hand at one site.
+    Builds 2.10.1 to 2.11.3 opened it around the main verify only; the other
+    forwards roped at the raw cache index, |delta| positions away from every
+    other row of the conversation (about 990 with one 1,024-token image).
+
+    Draft-head forwards and history appends never enter this scope: they run
+    through rt.draft_mtp and _append_mtp_history, outside the verify phase,
+    and keep the rope they had. They cannot break exactness (the verify
+    decides every token); their positions are a separate, measured change.
+
+    A text request gets the very context manager this loop entered before,
+    the verify phase, so nothing about its forwards changes.
+    """
+
+    if vision_splice is None:
+        return attention_phase("decode_verify")
+    return _decode_trunk_scope_with_positions(vision_splice)
+
+
+@contextmanager
+def _decode_trunk_scope_with_positions(vision_splice: Any):
+    with attention_phase("decode_verify"), _vision_rope_scope_for(vision_splice):
+        yield
 
 
 def _with_vision_rope(fn):
@@ -3771,6 +6481,7 @@ def _with_vision_rope(fn):
     return wrapper
 
 
+@_with_ple_first_gather_early
 @_with_vision_rope
 def restore_or_prefill_prompt_state(
     rt: MTPLXRuntime,
@@ -3835,6 +6546,21 @@ def restore_or_prefill_prompt_state(
         # KV. Full-span matches (same pixels -> same surrogates through the
         # span) stay fully warm. 2026-08-07 pillar alias-leg regression.
         vision_restore_spans = vision_image_spans(bank_key_ids, vision_splice)
+    # An image prompt keeps recurrent checkpoints anywhere but inside its
+    # images: a restore resumes at a whole image's edge, never in its rows
+    # (vision.splice.inside_image). Without known spans nothing says where
+    # the images are, so such a prompt keeps none.
+    checkpoint_image_spans: tuple[tuple[int, int], ...] = tuple(
+        (int(start), int(end)) for start, end in (vision_restore_spans or ())
+    )
+    first_image_start: int | None = (
+        checkpoint_image_spans[0][0] if checkpoint_image_spans else None
+    )
+    keep_checkpoints = (
+        session_bank is not None
+        and _gdn_boundary_capture_enabled()
+        and (vision_splice is None or first_image_start is not None)
+    )
     base_hidden_variant = _resolve_runtime_base_hidden_variant(rt, base_hidden_variant)
     mtp_hidden_variant = _resolve_runtime_mtp_hidden_variant(rt, mtp_hidden_variant)
     mtp_position_mode = _resolve_runtime_mtp_position_mode(rt)
@@ -3855,6 +6581,18 @@ def restore_or_prefill_prompt_state(
     mtp_history_window_tokens = (
         _mtp_history_last_window_tokens() if mtp_history_policy == "last_window" else 0
     )
+    _dense_mrope = _dense_mrope_state_of(vision_splice)
+    if _dense_mrope is not None:
+        # The table was built for the ids the splice was built for; refuse a
+        # prompt whose image tokens moved since (a suffix appended after the
+        # last image is fine, those rows rope at index + delta).
+        _dense_mrope.check_prompt(prompt_ids, int(vision_splice.image_pad_token_id))
+        if mtp_history_policy == "cycle":
+            # Per-cycle draft caches hold rows past the prompt only, where
+            # the stock rope is exactly the image-request rope.
+            _dense_mrope_release_draft_head(_dense_mrope, None)
+        elif mtp_history_policy != "committed" or mtp_position_mode != "cache":
+            _dense_mrope_release_draft_head(_dense_mrope, _DRAFT_HEAD_WINDOWED_REASON)
     # Dashboard prefill instrumentation. We fire `phase: "started"` before
     # any restore/prefill work runs (so the UI can flip into prefill mode
     # immediately), `phase: "chunk"` from inside the chunked path after
@@ -3862,6 +6600,21 @@ def restore_or_prefill_prompt_state(
     # function returns. The callback must be cheap and exception-safe —
     # it runs on the generation hot path.
     prefill_started_s = time.perf_counter()
+
+    def _reread(restore_point: int, source: str) -> dict[str, Any]:
+        # Why part of the prompt is read again, published before the replay
+        # (mtplx/prefill_plan.py): bank accessors only, no tensor work.
+        from mtplx.prefill_plan import reread_facts
+
+        return reread_facts(
+            session_bank=session_bank,
+            session_id=session_id,
+            bank_ids=bank_key_ids if bank_key_ids is not None else prompt_ids,
+            restore_point=restore_point,
+            source=source,
+            image_spans=vision_restore_spans,
+        )
+
     if prefill_callback is not None:
         try:
             prefill_callback(
@@ -3885,9 +6638,18 @@ def restore_or_prefill_prompt_state(
             else bool(store_prefix_snapshot)
         )
         if not enabled or session_bank is None:
+            if session_bank is None:
+                skip_reason = "no_bank"
+            elif store_prefix_snapshot is None:
+                # The operator's kill switch.
+                skip_reason = "disabled"
+            else:
+                # This request's caller decided (the memory admission, or a
+                # postcommit whose snapshot could never be banked).
+                skip_reason = "skipped_for_request"
             state.prefill_store_snapshot = {
                 "stored": False,
-                "skip_reason": "disabled" if session_bank is not None else "no_bank",
+                "skip_reason": skip_reason,
             }
             return
         if vision_splice is not None and bank_key_ids is None:
@@ -3916,11 +6678,31 @@ def restore_or_prefill_prompt_state(
         store_started = time.perf_counter()
         snapshot_done = store_started
         try:
-            mtp_snapshot = (
-                snapshot_cache(state.committed_mtp_cache)
-                if state.committed_mtp_cache is not None
-                else None
-            )
+            boundaries = list(getattr(state, "gdn_boundaries", None) or [])
+            if one_copy_runtime(rt):
+                # One-copy store: a lease plus a prompt-end anchor, never a
+                # snapshot of views the decode would then have to copy.
+                bank_fields = prompt_lease_fields(
+                    state.trunk_cache,
+                    committed_mtp_cache=state.committed_mtp_cache,
+                    hidden=state.hidden,
+                    prompt_len=len(prompt_ids),
+                    boundaries=boundaries,
+                    runtime=rt,
+                )
+                has_mtp = state.committed_mtp_cache is not None
+            else:
+                mtp_snapshot = (
+                    snapshot_cache(state.committed_mtp_cache)
+                    if state.committed_mtp_cache is not None
+                    else None
+                )
+                bank_fields = {
+                    "keep_live_ref": False,
+                    "mtp_history_snapshot": mtp_snapshot,
+                    "gdn_boundaries": boundaries,
+                }
+                has_mtp = mtp_snapshot is not None
             snapshot_done = time.perf_counter()
             put_timing: dict[str, object] = {}
             entry = session_bank.put(
@@ -3930,17 +6712,15 @@ def restore_or_prefill_prompt_state(
                 logits=state.logits,
                 hidden=state.hidden,
                 hidden_variant=base_hidden_variant,
-                keep_live_ref=False,
                 session_id=session_id,
                 template_hash=template_hash,
                 mtp_history_policy=mtp_history_policy,
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
-                mtp_history_snapshot=mtp_snapshot,
                 snapshot_epoch=len(prompt_ids),
-                mtp_snapshot_epoch=len(prompt_ids) if mtp_snapshot is not None else None,
-                gdn_boundaries=list(getattr(state, "gdn_boundaries", None) or []),
+                mtp_snapshot_epoch=len(prompt_ids) if has_mtp else None,
                 timing_out=put_timing,
+                **bank_fields,
             )
             put_done = time.perf_counter()
             state.prefill_store_snapshot = _prefill_store_result(
@@ -3963,6 +6743,12 @@ def restore_or_prefill_prompt_state(
             }
 
     def _emit_prefill_complete(state: PromptState) -> PromptState:
+        if session_bank is not None:
+            state.checkpoint_coverage = checkpoint_coverage(
+                state.gdn_boundaries,
+                budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
+                first_image_start=first_image_start,
+            )
         _maybe_store_prefix_snapshot(state)
         if prefill_callback is None:
             return state
@@ -4029,11 +6815,11 @@ def restore_or_prefill_prompt_state(
             exact_prefix_len = 0
 
         tried_larger_near_prefix = False
-        # Vision prompts stay off the near/block-prefix lane for now: that
-        # path interleaves bank matching with model forwards and would need
-        # the keyed/real id split threaded through it. Exact-prefix restores
-        # cover the strictly-extending agent flow; divergent vision histories
-        # fall back to a full prefill exactly like the pre-keying behavior.
+        # Image prompts take the near/block-prefix lanes in their content-keyed
+        # view (bank_key_ids, passed as match_ids; the model still reads the
+        # real ids): a divergent screenshot turn resumes at the newest
+        # checkpoint under the divergence instead of re-reading the whole
+        # conversation (2026-09-29: 123K-138K tokens cold on every such turn).
         # Fires on RAM exact-miss too (exact_prefix_len == 0): supersede
         # removes short same-lineage RAM entries as turns extend, so a
         # divergent agent turn often has rich near-prefix candidates in RAM
@@ -4042,7 +6828,7 @@ def restore_or_prefill_prompt_state(
         # stale short clean-prefix entry instead (#121, turns 6+ in the
         # 2026-07-16 replay: ssd_clone at 2361 while RAM candidates matched
         # 2770+ with boundaries).
-        if exact_prefix_len < len(prompt_ids) and vision_splice is None:
+        if exact_prefix_len < len(prompt_ids):
             # A short exact-prefix entry must not shadow a longer entry that
             # shares a bigger prompt prefix. Pre-v2 the block-prefix lane was
             # OpenCode-compact-only because broad block reuse could restore KV
@@ -4081,12 +6867,10 @@ def restore_or_prefill_prompt_state(
                 abort_check=abort_check,
                 chunk_callback=prefill_callback,
                 chunk_started_s=prefill_started_s,
-                matched_ceiling=(
-                    vision_restore_spans[0][0]
-                    if vision_restore_spans
-                    else None
-                ),
+                match_ids=bank_key_ids,
+                checkpoint_image_spans=checkpoint_image_spans,
                 vision_splice=vision_splice,
+                session_id=session_id,
                 cache_factory=restore_cache_factory,
                 # Tool-round prefix stability (defect A): the suffix prefill
                 # behind this lane must treat the pre-nudge stable edge as a
@@ -4096,6 +6880,7 @@ def restore_or_prefill_prompt_state(
                 # omitting it here left the hottest tool-round path
                 # block-rounding down ~one 256-token block per round.
                 stable_prefix_len=stable_prefix_len,
+                reread=_reread,
             )
             if near_prompt_state is not None:
                 return _emit_prefill_complete(near_prompt_state)
@@ -4118,11 +6903,35 @@ def restore_or_prefill_prompt_state(
             not _mtp_history_uses_committed_cache(mtp_history_policy)
             or restored.mtp_history_cache is not None
         ):
-            _check_postcommit_abort(abort_check)
             suffix = list(prompt_ids[restored.entry.prefix_len :])
             inherited_boundaries = _inherited_gdn_boundaries(
-                restored.entry, restored.entry.prefix_len
+                restored.entry,
+                restored.entry.prefix_len,
+                budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
             )
+            # A one-copy lease taken for a suffix prefill goes back to the
+            # bank at its restore point if the prefill stops early.
+            lease_back = (
+                one_copy_lease_return(
+                    session_bank,
+                    rt,
+                    restore_mode=restored.restore_mode,
+                    cache=restored.cache,
+                    mtp_history_cache=restored.mtp_history_cache,
+                    token_ids=getattr(restored.entry, "token_ids", None),
+                    hidden=restored.hidden,
+                    source=restored.entry,
+                    boundaries=inherited_boundaries,
+                )
+                if suffix
+                else None
+            )
+            try:
+                _check_postcommit_abort(abort_check)
+            except BaseException:
+                if lease_back is not None:
+                    lease_back.give_back()
+                raise
             exact_served: dict[str, Any] = {
                 "entry_prefix_len": int(restored.entry.prefix_len),
                 "entry_token_hash": str(
@@ -4175,56 +6984,81 @@ def restore_or_prefill_prompt_state(
                     restore_served=exact_served,
                 ))
 
-            _check_postcommit_abort(abort_check)
-            _emit_prefill_restore_progress(
-                prefill_callback,
-                tokens_total=len(prompt_ids),
-                cached_tokens=restored.entry.prefix_len,
-                new_prefill_tokens=len(suffix),
-                started_s=prefill_started_s,
-                cache_source=getattr(restored, "cache_source", "ram"),
-                ssd_cache_hit=bool(getattr(restored, "ssd_cache_hit", False)),
-                ssd_cached_tokens=int(
-                    getattr(restored, "ssd_cached_tokens", 0) or 0
-                ),
-                ssd_restore_s=float(getattr(restored, "ssd_restore_s", 0.0) or 0.0),
-                ssd_suffix_tokens=len(suffix),
-            )
-            suffix_boundary_sink: list[tuple[int, Any, Any]] | None = (
-                list(inherited_boundaries)
-                if session_bank is not None
-                and vision_splice is None
-                and _gdn_boundary_capture_enabled()
-                else None
-            )
-            if vision_splice is not None:
-                # Rows for pads inside the restored prefix are already baked
-                # into the restored KV; the suffix consumes strictly after
-                # them.
-                pad_id = int(vision_splice.image_pad_token_id)
-                vision_splice.cursor = sum(
-                    1
-                    for token in prompt_ids[: restored.entry.prefix_len]
-                    if token == pad_id
-                )
-            suffix_logits, suffix_hidden, suffix_time, mtp_history_time = (
-                _prefill_restored_prompt_suffix(
-                    rt,
-                    restored,
-                    suffix,
-                    base_hidden_variant=base_hidden_variant,
-                    mtp_hidden_variant=mtp_hidden_variant,
-                    mtp_history_policy=mtp_history_policy,
-                    abort_check=abort_check,
-                    chunk_callback=prefill_callback,
+            try:
+                _check_postcommit_abort(abort_check)
+                _emit_prefill_restore_progress(
+                    prefill_callback,
                     tokens_total=len(prompt_ids),
                     cached_tokens=restored.entry.prefix_len,
-                    chunk_started_s=prefill_started_s,
-                    gdn_boundary_sink=suffix_boundary_sink,
-                    vision_splice=vision_splice,
-                    stable_prefix_len=stable_prefix_len,
+                    new_prefill_tokens=len(suffix),
+                    started_s=prefill_started_s,
+                    cache_source=getattr(restored, "cache_source", "ram"),
+                    ssd_cache_hit=bool(getattr(restored, "ssd_cache_hit", False)),
+                    ssd_cached_tokens=int(
+                        getattr(restored, "ssd_cached_tokens", 0) or 0
+                    ),
+                    ssd_restore_s=float(getattr(restored, "ssd_restore_s", 0.0) or 0.0),
+                    ssd_suffix_tokens=len(suffix),
+                    reread=(
+                        _reread(
+                            int(restored.entry.prefix_len),
+                            str(getattr(restored, "cache_source", "ram") or "ram"),
+                        )
+                        if prefill_callback is not None
+                        else None
+                    ),
                 )
-            )
+                # An image prompt's sink records only where the plain chunk
+                # grid already ends a forward, and nothing inside an image:
+                # its suffix prefill stays exactly what it was when it kept
+                # none.
+                suffix_boundary_sink: list[tuple[int, Any, Any]] | None = (
+                    _checkpoint_sink(
+                        inherited_boundaries,
+                        session_bank=session_bank,
+                        prompt_len=len(prompt_ids),
+                        restore_point=restored.entry.prefix_len,
+                        stable_prefix_len=stable_prefix_len,
+                        image_spans=checkpoint_image_spans,
+                        cuts_forwards=vision_splice is None,
+                    )
+                    if keep_checkpoints
+                    else None
+                )
+                if vision_splice is not None:
+                    # Rows for pads inside the restored prefix are already
+                    # baked into the restored KV; the suffix consumes strictly
+                    # after them.
+                    pad_id = int(vision_splice.image_pad_token_id)
+                    vision_splice.cursor = sum(
+                        1
+                        for token in prompt_ids[: restored.entry.prefix_len]
+                        if token == pad_id
+                    )
+                suffix_logits, suffix_hidden, suffix_time, mtp_history_time = (
+                    _prefill_restored_prompt_suffix(
+                        rt,
+                        restored,
+                        suffix,
+                        base_hidden_variant=base_hidden_variant,
+                        mtp_hidden_variant=mtp_hidden_variant,
+                        mtp_history_policy=mtp_history_policy,
+                        abort_check=abort_check,
+                        chunk_callback=prefill_callback,
+                        tokens_total=len(prompt_ids),
+                        cached_tokens=restored.entry.prefix_len,
+                        chunk_started_s=prefill_started_s,
+                        gdn_boundary_sink=suffix_boundary_sink,
+                        vision_splice=vision_splice,
+                        stable_prefix_len=stable_prefix_len,
+                        # The whole prompt: see the near-prefix caller above.
+                        plan_ids=prompt_ids,
+                    )
+                )
+            except BaseException:
+                if lease_back is not None:
+                    lease_back.give_back()
+                raise
             return _emit_prefill_complete(PromptState(
                 trunk_cache=restored.cache,
                 logits=suffix_logits,
@@ -4268,25 +7102,46 @@ def restore_or_prefill_prompt_state(
             chunk_started_s=prefill_started_s,
             cache_factory=restore_cache_factory,
             stable_prefix_len=stable_prefix_len,
-            matched_ceiling=(
-                vision_restore_spans[0][0] if vision_restore_spans else None
-            ),
+            match_ids=bank_key_ids,
+            checkpoint_image_spans=checkpoint_image_spans,
             vision_splice=vision_splice,
+            session_id=session_id,
+            reread=_reread,
         )
         if near_prompt_state is not None:
             return _emit_prefill_complete(near_prompt_state)
 
+    if prefill_callback is not None:
+        # Nothing restorable: say why before the full read starts.
+        _emit_prefill_restore_progress(
+            prefill_callback,
+            tokens_total=len(prompt_ids),
+            cached_tokens=0,
+            new_prefill_tokens=len(prompt_ids),
+            started_s=prefill_started_s,
+            reread=_reread(0, "none"),
+        )
     mtp_history_cache = None
     prompt_history_time = 0.0
     mtp_history_position_base = 1 if mtp_position_mode == "absolute" else 0
     # kvcache-v2: capture interior recurrent boundaries during the cold prefill
     # whenever the result will be banked — they are what make sub-prefix
-    # restores on hybrid models exact instead of approximate.
+    # restores on hybrid models exact instead of approximate. An image
+    # prompt keeps the ones outside its images (a later turn that changes
+    # something after an image resumes under the change, past the images it
+    # shares), recorded only where the plain chunk grid ends a forward so
+    # its prefill is unchanged; it kept none until 2026-09-30, so every
+    # screenshot turn that missed the cache re-read the whole conversation.
     gdn_boundary_sink: list[tuple[int, Any]] | None = (
-        []
-        if session_bank is not None
-        and vision_splice is None
-        and _gdn_boundary_capture_enabled()
+        _checkpoint_sink(
+            [],
+            session_bank=session_bank,
+            prompt_len=len(prompt_ids),
+            stable_prefix_len=stable_prefix_len,
+            image_spans=checkpoint_image_spans,
+            cuts_forwards=vision_splice is None,
+        )
+        if keep_checkpoints
         else None
     )
     if _mtp_history_uses_committed_cache(mtp_history_policy):
@@ -4446,6 +7301,30 @@ def _strip_terminal_stop(tokens: list[int], stop_token_ids: set[int]) -> list[in
     return stripped
 
 
+def _stop_origin_for_committed(
+    committed: list[int],
+    stop_token_ids: set[int],
+    *,
+    has_correction: bool,
+) -> str | None:
+    """Name the commit path of the first stop token in a committed block.
+
+    ``committed`` is ``[primary, *accepted_drafts]`` plus, when
+    ``has_correction``, the residual correction at the tail (#414
+    telemetry: an early ``finish_reason=stop`` must be attributable to the
+    exact speculative branch that emitted it).
+    """
+
+    for index, token in enumerate(committed):
+        if _is_stop(token, stop_token_ids):
+            if index == 0:
+                return "primary"
+            if has_correction and index == len(committed) - 1:
+                return "residual_correction"
+            return "accepted_draft"
+    return None
+
+
 def _truncate_after_first_stop(
     tokens: list[int], stop_token_ids: set[int]
 ) -> list[int]:
@@ -4499,6 +7378,66 @@ def _batched_distributions_from_mlx_logits(
     return batched_sparse_distributions_from_mlx_logits(logits, config)
 
 
+def _point_mass_block_accept(
+    block_logits: mx.array,
+    block: Sequence[int],
+    sampler: SamplerConfig,
+    rng: np.random.Generator,
+) -> tuple[int, int | None]:
+    """Sampled acceptance of a context-copy block, in block order.
+
+    Each copied token is a point-mass proposal, so it is accepted with the
+    target's own shaped probability of that token, and the first rejection
+    draws the correction from the residual (the target with that token's mass
+    removed, renormalized). That is the probability-ratio contract of the MTP
+    verify path: the emitted stream follows the target sampling distribution
+    exactly at any temperature. Row ``i`` of ``block_logits`` scores
+    ``block[i]``.
+
+    The target rows are read from the device a chunk at a time
+    (``sparse_distribution_rows_from_mlx_logits``: 8 rows at the Qwen 3.5+
+    vocabulary) instead of one read per examined row, which a 24-token block
+    used to pay up to 24 times; a fully accepted 24-token block now costs 3
+    reads, and a rejection stops the reading at its own chunk. Row ``i`` is
+    exactly the per-row reader's distribution for that row, the host
+    arithmetic runs only for the rows examined, and the generator is drawn in
+    the same order (one uniform per examined token, then the correction), so
+    the accepted count, the correction and the generator state afterwards are
+    those of the per-row loop.
+
+    Returns ``(accepted, correction)``; ``correction`` is None when every
+    copied token was accepted.
+    """
+
+    if not block:
+        return 0, None
+    vocab = int(block_logits.shape[-1])
+    rows = sparse_distribution_rows_from_mlx_logits(
+        block_logits[: len(block)], sampler
+    )
+    accepted = 0
+    for index, drafted in enumerate(block):
+        if rows is not None:
+            target_p = rows[index]
+        else:
+            target_p = _distribution_from_mlx_logits(
+                block_logits[index], sampler, token_counts=None
+            )
+        draft_q = SparseDistribution(
+            np.array([int(drafted)], dtype=np.int64),
+            np.array([1.0], dtype=np.float64),
+            vocab,
+        )
+        accept_prob = compute_acceptance_probability(target_p, draft_q, int(drafted))
+        if float(rng.random()) <= accept_prob:
+            accepted += 1
+            continue
+        return accepted, int(
+            sample_from_distribution(residual_distribution(target_p, draft_q), rng)
+        )
+    return accepted, None
+
+
 def _validate_target_prefix_sampler_request(config: SamplerConfig) -> None:
     """Reject an unsupported external target-prefix sampler before prompt work."""
     if (
@@ -4539,45 +7478,91 @@ def _sample_from_logits(
                 config.frequency_penalty,
                 penalty_overlay=penalty_overlay,
             )
-        _eval(logits)
-        return int(mx.argmax(logits, axis=-1).item()), None
+        # argmax of a NaN row is token 0 (``!``); two tiny reductions in the
+        # same eval keep the greedy lane as loud as the sampled one. -inf on
+        # its own is legitimate (grammar masks, penalties); NaN anywhere or a
+        # non-finite maximum (+inf, or every token masked) is the fault.
+        chosen = mx.argmax(logits, axis=-1)
+        bad = mx.logical_or(mx.any(mx.isnan(logits)), mx.isinf(mx.max(logits)))
+        _eval(chosen, bad)
+        if bool(bad.item()):
+            row = np.asarray(logits.astype(mx.float32))
+            raise non_finite_logits_error(row, "greedy argmax")
+        return int(chosen.item()), None
     probs = _distribution_from_mlx_logits(
         logits, config, token_counts=token_counts, penalty_overlay=penalty_overlay
     )
     return sample_from_distribution(probs, rng), probs
 
 
-def _mx_lazy_sample(row: mx.array, config: SamplerConfig, key: mx.array) -> mx.array:
-    """Device-side shaped sampling (temp -> top-k -> top-p -> categorical)
-    returning a LAZY scalar token array — the pipelined-AR lane's sampler.
+def _mx_lazy_shape(
+    row: mx.array, config: SamplerConfig
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Shape one logits row on device: ``(ids, log_weights, bad)``.
 
-    Shaping is distribution-identical to the CPU sampler; the randomness
-    stream is mx.random keyed from the request seed instead of the numpy
-    generator, so runs stay deterministic per seed but the streams differ.
-    Callers gate on temperature > 0 and 1 < top_k < vocab.
+    ``ids`` are the top-k token ids ranked by value, ``log_weights`` their
+    temperature-scaled logits with the entries outside the nucleus set to
+    -inf (a categorical over ``log_weights`` is the shaped distribution),
+    and ``bad`` a lazy scalar that is true when the row carries NaN or +inf
+    (or is all -inf).
+
+    Shaping is distribution-identical to the CPU sampler
+    (``sampling.apply_top_p_top_k``): the nucleus keeps the ranked top-k
+    entries whose cumulative mass BEFORE them, measured on the softmax over
+    the FULL vocabulary, is below top_p, and the survivors are renormalised
+    for the draw. Until 2026-09-08 the nucleus was measured on the softmax of
+    the k survivors alone; that renormalisation made the mass cross top_p
+    one to five tokens earlier than every other lane at the family's
+    1.0/0.95/20 settings (three audits: 4-5% total variation per token), so
+    Flash-Next AR was sharper than Flash-Next MTP and not a clean control.
 
     The top-k selection runs on the model dtype (half the bytes over the
-    248k vocab); only the k survivors are cast to fp32 for temperature,
-    top-p and the draw — bf16 argpartition ranks by value exactly.
+    248k vocab); only the k survivors are cast to fp32 for temperature and
+    top-p — bf16 argpartition ranks by value exactly. The full row is read
+    once more for the fp32 log-normaliser and the finiteness flag; both are
+    single reductions on a row the model just wrote.
     """
     k = int(config.top_k or 0)
+    inv_temperature = 1.0 / max(float(config.temperature), 1e-6)
     top_idx = mx.argpartition(-row, kth=k - 1)[:k]
-    logits = mx.take(row, top_idx).astype(mx.float32) * (
-        1.0 / max(float(config.temperature), 1e-6)
-    )
-    top_vals = logits
+    top_vals = mx.take(row, top_idx).astype(mx.float32) * inv_temperature
+    order = mx.argsort(-top_vals)
+    ids = mx.take(top_idx, order)
+    log_weights = mx.take(top_vals, order)
+    bad = mx.logical_or(mx.any(mx.isnan(row)), mx.isinf(mx.max(row)))
     top_p = float(config.top_p or 1.0)
     if 0.0 < top_p < 1.0:
-        order = mx.argsort(-top_vals)
-        sv = mx.take(top_vals, order)
-        sp = mx.softmax(sv)
-        # nucleus keep-rule incl. the first probability that crosses top_p
+        # nucleus keep-rule incl. the first probability that crosses top_p,
+        # on the FULL-vocabulary softmax (the reference law), not the k-slice
+        log_total = mx.logsumexp(row.astype(mx.float32) * inv_temperature)
+        sp = mx.exp(log_weights - log_total)
         keep_n = mx.maximum(mx.sum((mx.cumsum(sp) - sp) < top_p), 1)
-        sv = mx.where(mx.arange(k) < keep_n, sv, mx.array(float("-inf")))
-        local = mx.random.categorical(sv[None], key=key)[0]
-        return mx.take(top_idx, mx.take(order, local))
-    local = mx.random.categorical(top_vals[None], key=key)[0]
-    return mx.take(top_idx, local)
+        log_weights = mx.where(
+            mx.arange(k) < keep_n, log_weights, mx.array(float("-inf"))
+        )
+    return ids, log_weights, bad
+
+
+def _mx_lazy_sample(row: mx.array, config: SamplerConfig, key: mx.array) -> mx.array:
+    """Device-side shaped sampling returning a LAZY scalar token array
+    (shaping: :func:`_mx_lazy_shape`); a device-sampler primitive, no longer
+    on the decode path.
+
+    The randomness stream is mx.random keyed from the caller-supplied key
+    instead of the numpy generator, so runs stay deterministic per key but the
+    stream differs from :func:`_sample_from_logits` — which is exactly why it
+    is off the decode path. Callers gate on temperature > 0 and 1 < top_k < vocab.
+
+    A row with NaN or +inf (or all -inf) returns -1 instead of a token so a
+    caller can raise NonFiniteLogitsError when it reads the value, rather than
+    emitting token 0 (``!``); the check rides the same lazy graph, so a reader
+    keeps its one sync per token.
+    """
+    ids, log_weights, bad = _mx_lazy_shape(row, config)
+    local = mx.random.categorical(log_weights[None], key=key)[0]
+    # argpartition ids are uint32; the sentinel needs a signed token
+    token = mx.take(ids, local).astype(mx.int32)
+    return mx.where(bad, mx.array(-1, dtype=mx.int32), token)
 
 
 def _greedy_draft_token_and_top_values(
@@ -4894,7 +7879,13 @@ def _make_device_d2_draft_core(
     token_ids: mx.array,
     *,
     mtp_hidden_variant: str,
+    rope_delta: int | None = None,
 ) -> dict[str, Any]:
+    """``rope_delta``: the image delta the promoted draft cache rotates at
+    (``_dense_draft_rope_delta``), None for text and released draft heads.
+    The closure captures the cache's ``compile_state``, which carries it as
+    an implicit input."""
+
     mtp_cache = rt.make_mtp_cache()
     if not qsa_mtp_outer_device_core_supported(mtp_cache):
         raise RuntimeError(
@@ -4911,6 +7902,7 @@ def _make_device_d2_draft_core(
     )
     _eval(logits, draft_hidden)
     promoted, failures = promote_kv_cache_offsets(mtp_cache, reserve_tokens=4)
+    stamp_rope_delta(mtp_cache, rope_delta)
     _reset_tensor_offset_cache(mtp_cache)
 
     def draft2_fn(hidden_states, first_token_ids):
@@ -5067,6 +8059,7 @@ def _make_device_draft_core(
     mtp_cache: Any,
     draft_sampler: SamplerConfig,
     seed: int,
+    rope_delta: int | None = None,
 ) -> dict[str, Any]:
     # FR-Spec pruned draft head: swapped in only around the inner maker's
     # warm+trace window and restored unconditionally, so legacy draft paths
@@ -5096,6 +8089,7 @@ def _make_device_draft_core(
             mtp_cache=mtp_cache,
             draft_sampler=draft_sampler,
             seed=seed,
+            rope_delta=rope_delta,
             frspec_ids=None,
             frspec_full_vocab=0,
         )
@@ -5112,6 +8106,7 @@ def _make_device_draft_core(
             mtp_cache=mtp_cache,
             draft_sampler=draft_sampler,
             seed=seed,
+            rope_delta=rope_delta,
             frspec_ids=getattr(frspec_text, "_mtplx_frspec_ids", None),
             frspec_full_vocab=int(
                 getattr(frspec_text, "_mtplx_frspec_full_vocab", 0)
@@ -5133,6 +8128,7 @@ def _make_device_draft_core_inner(
     seed: int,
     frspec_ids: mx.array | None,
     frspec_full_vocab: int,
+    rope_delta: int | None = None,
 ) -> dict[str, Any]:
     temperature = float(draft_sampler.temperature)
     top_k = int(draft_sampler.top_k)
@@ -5145,6 +8141,9 @@ def _make_device_draft_core_inner(
         reserve_tokens=depth + 2,
         initial_reserve_tokens=_DEVICE_CORE_HISTORY_RESERVE,
     )
+    # An admitted image request: the promoted history cache rotates at
+    # offset + delta, read by the traced chain through its compile_state.
+    stamp_rope_delta(mtp_cache, rope_delta)
     # Warm one forward per level so every module and cache view is built
     # before tracing, then trim the warm entries back off the live history.
     warm_hidden, warm_tok = hidden, token_ids
@@ -5295,6 +8294,7 @@ def _prefill(
     gdn_boundary_sink: list[tuple[int, Any]] | None = None,
     stable_prefix_len: int | None = None,
 ):
+    _reject_unwired_ple_lookahead("_prefill")
     if not prompt_ids:
         raise ValueError("prompt_ids must not be empty")
 
@@ -5305,6 +8305,9 @@ def _prefill(
     capture_boundaries = (
         gdn_boundary_sink is not None and _cache_has_recurrent_entries(cache)
     )
+    # An image prompt's sink records only at the plain chunk ends (see
+    # _sink_cuts_forwards): no ladder, no stable edge, no in-forward capture.
+    shape_boundaries = capture_boundaries and _sink_cuts_forwards(gdn_boundary_sink)
 
     if len(prompt_ids) > 1:
         body = prompt_ids[:-1]
@@ -5312,18 +8315,21 @@ def _prefill(
         _cold_edges: tuple[int, ...] = ()
         if (
             stable_prefix_len is not None
-            and capture_boundaries
+            and shape_boundaries
             and 0 < int(stable_prefix_len) < len(body)
         ):
             _cold_edges = (int(stable_prefix_len),)
-        spans = (
-            _prefill_spans_with_tail_grid(
-                len(body),
-                tail_interval=_gdn_boundary_tail_interval(),
-                mandatory_edges=_cold_edges,
-            )
-            if capture_boundaries
-            else _iter_prefill_chunk_spans(len(body))
+        _inforward_hooks = (
+            _resolve_inforward_boundary_hooks(rt, vision_splice=vision_splice)
+            if shape_boundaries
+            else None
+        )
+        spans, _inforward_edges = _prefill_boundary_plan(
+            len(body),
+            capture_boundaries=shape_boundaries,
+            inforward=_inforward_hooks is not None,
+            tail_interval=_gdn_boundary_tail_interval(),
+            mandatory_edges=_cold_edges,
         )
         for start, end in spans:
             _check_postcommit_abort(abort_check)
@@ -5336,17 +8342,33 @@ def _prefill(
                     rt.embed_tokens, chunk_array, vision_splice
                 )
             started = time.perf_counter()
-            with attention_phase("prefill"):
+            with (
+                attention_phase("prefill"),
+                _inforward_capture_scope(
+                    _inforward_hooks, _inforward_edges, start, end
+                ) as _capture_rows,
+            ):
                 prefill = _prefill_cache_only_forward(
                     rt, chunk_array, cache, input_embeddings=chunk_embeddings
                 )
-            if prefill is None:
-                _eval_cache_roots(cache)
-            else:
-                _eval(prefill)
+            _captured = _inforward_hooks[1](cache) if _capture_rows else {}
+            _eval_prefill_chunk(prefill, None, cache, _captured)
             _runtime_count(rt, "prefill_chunks")
             target_forward_time += time.perf_counter() - started
             target_forward_time += _prefill_chunk_cache_cleanup(rt)
+            # No hidden on this lane: a record carries the recurrent state
+            # alone, as the span-end capture below does.
+            _bank_inforward_boundaries(
+                rt,
+                gdn_boundary_sink,
+                cache,
+                _captured,
+                _capture_rows,
+                span_start=start,
+                position_base=0,
+                hidden_chunk=None,
+            )
+            del _captured
             if capture_boundaries:
                 _capture_gdn_boundary(gdn_boundary_sink, end, cache)
             _check_postcommit_abort(abort_check)
@@ -5410,6 +8432,9 @@ def _prefill_committed_mtp_history_streaming(
     capture_boundaries = (
         gdn_boundary_sink is not None and _cache_has_recurrent_entries(cache)
     )
+    # An image prompt's sink records only at the plain chunk ends (see
+    # _sink_cuts_forwards): no ladder, no stable edge, no in-forward capture.
+    shape_boundaries = capture_boundaries and _sink_cuts_forwards(gdn_boundary_sink)
     body = prompt_ids[:-1]
     history_start_token_index = 1
     use_absolute_positions = mtp_position_mode == "absolute"
@@ -5439,163 +8464,209 @@ def _prefill_committed_mtp_history_streaming(
     _cold_edges: tuple[int, ...] = ()
     if (
         stable_prefix_len is not None
-        and capture_boundaries
+        and shape_boundaries
         and 0 < int(stable_prefix_len) < len(body)
     ):
         _cold_edges = (int(stable_prefix_len),)
-    mtp_streaming_spans = (
-        _prefill_spans_with_tail_grid(
-            len(body),
-            tail_interval=_gdn_boundary_tail_interval(),
-            mandatory_edges=_cold_edges,
-            chunk_size=prefill_chunk_size,
-        )
-        if capture_boundaries
-        else _iter_prefill_chunk_spans(
-            len(body), chunk_size=prefill_chunk_size
-        )
+    _inforward_hooks = (
+        _resolve_inforward_boundary_hooks(rt, vision_splice=vision_splice)
+        if shape_boundaries
+        else None
     )
-    for start, end in mtp_streaming_spans:
-        _check_postcommit_abort(abort_check)
-        chunk_array = body_array[:, start:end]
-        chunk_len = end - start
-        token_start_index = cursor + 1
-        token_end_index = token_start_index + chunk_len
-        needs_history_hidden = (
-            history_window_tokens is None or token_end_index > history_start_token_index
-        )
-        chunk_embeddings = None
-        if vision_splice is not None:
-            from mtplx.vision.splice import spliced_chunk_embeddings
-
-            chunk_embeddings = spliced_chunk_embeddings(
-                rt.embed_tokens, chunk_array, vision_splice
+    mtp_streaming_spans, _inforward_edges = _prefill_boundary_plan(
+        len(body),
+        capture_boundaries=shape_boundaries,
+        inforward=_inforward_hooks is not None,
+        tail_interval=_gdn_boundary_tail_interval(),
+        mandatory_edges=_cold_edges,
+        chunk_size=prefill_chunk_size,
+    )
+    # PLE n-gram prefill lookahead (MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD, off
+    # by default). Every prompt token is known here, so a worker thread can
+    # hash and page-warm chunk k+1's 32,768 sidecar rows while chunk k's
+    # forward owns the GPU. The census measures those gathers as 8 host-late
+    # stalls totalling 2,313 ms with the GPU fully idle.
+    with _ple_prefill_lookahead_scope(rt, body, mtp_streaming_spans):
+        _chunk_trace = _prefill_chunk_trace_enabled()
+        for start, end in mtp_streaming_spans:
+            _iter_started = time.perf_counter()
+            _check_postcommit_abort(abort_check)
+            chunk_array = body_array[:, start:end]
+            chunk_len = end - start
+            token_start_index = cursor + 1
+            token_end_index = token_start_index + chunk_len
+            needs_history_hidden = (
+                history_window_tokens is None or token_end_index > history_start_token_index
             )
-        started = time.perf_counter()
-        with attention_phase("prefill"):
-            if needs_history_hidden:
-                logits_chunk, hidden_chunk = rt.forward_ar(
-                    chunk_array,
-                    cache=cache,
-                    return_hidden=True,
-                    hidden_variant=base_hidden_variant,
-                    emit_logits=not final_logits_only,
-                    input_embeddings=chunk_embeddings,
-                )
-            else:
-                hidden_chunk = None
-                logits_chunk = _prefill_cache_only_forward(
-                    rt, chunk_array, cache, input_embeddings=chunk_embeddings
-                )
-        if hidden_chunk is None:
-            if logits_chunk is None:
-                _eval_cache_roots(cache)
-            else:
-                _eval(logits_chunk)
-        elif logits_chunk is None:
-            _eval(hidden_chunk)
-        else:
-            _eval(logits_chunk, hidden_chunk)
-        target_forward_time += time.perf_counter() - started
-        _runtime_count(rt, "prefill_chunks")
-        if chunk_callback is not None:
-            try:
-                now = time.perf_counter()
-                phase_start = chunk_started_s if chunk_started_s is not None else started
-                chunk_elapsed = max(0.0, now - started)
-                elapsed = max(0.0, now - phase_start)
-                tokens_done = int(cursor + chunk_len)
-                chunk_tok_s = (
-                    float(chunk_len) / chunk_elapsed
-                    if chunk_elapsed > 0.0
-                    else None
-                )
-                cumulative_tok_s = (
-                    float(tokens_done) / elapsed
-                    if elapsed > 0.0 and tokens_done > 0
-                    else None
-                )
-                chunk_callback(
-                    {
-                        "phase": "chunk",
-                        "tokens_done": tokens_done,
-                        "tokens_total": int(len(prompt_ids)),
-                        "cached_tokens": int(cached_tokens),
-                        "elapsed_s": elapsed,
-                        "prefill_tok_s": cumulative_tok_s,
-                        "cumulative_prefill_tok_s": cumulative_tok_s,
-                        "prefill_wall_tok_s": cumulative_tok_s,
-                        "live_prefill_tok_s": (
-                            chunk_tok_s if chunk_tok_s is not None else cumulative_tok_s
-                        ),
-                        "chunk_size": int(chunk_len),
-                        "chunk_elapsed_s": chunk_elapsed,
-                        "chunk_prefill_tok_s": chunk_tok_s,
-                    }
-                )
-            except Exception:
-                pass
-        _check_postcommit_abort(abort_check)
+            chunk_embeddings = None
+            if vision_splice is not None:
+                from mtplx.vision.splice import spliced_chunk_embeddings
 
-        if hidden_chunk is not None:
-            token_ids = prompt_ids[token_start_index : token_start_index + chunk_len]
-            slice_start = max(0, history_start_token_index - token_start_index)
-            if slice_start < len(token_ids):
-                sliced_token_ids = token_ids[slice_start:]
-                sliced_hidden = hidden_chunk[
-                    :,
-                    slice_start : slice_start + len(sliced_token_ids),
-                    :,
-                ]
-                history_embeddings = None
-                if vision_splice is not None and pad_prefix_counts is not None:
-                    window_start = token_start_index + slice_start
-                    window_end = window_start + len(sliced_token_ids)
-                    if (
-                        pad_prefix_counts[window_end]
-                        > pad_prefix_counts[window_start]
-                    ):
-                        from mtplx.vision.splice import (
-                            spliced_embeddings_for_window,
-                        )
-
-                        history_embeddings = spliced_embeddings_for_window(
-                            rt.embed_tokens,
-                            prompt_array[:, window_start:window_end],
-                            vision_splice,
-                            rows_before=pad_prefix_counts[window_start],
-                        )
-                prompt_history_time += _append_mtp_history(
-                    rt,
-                    mtp_history_cache,
-                    sliced_hidden,
-                    sliced_token_ids,
-                    phase="prefill",
-                    mtp_hidden_variant=mtp_hidden_variant,
-                    position_offset=(
-                        token_start_index + slice_start
-                        if use_absolute_positions
-                        else token_start_index + slice_start - 1
-                        if history_window_tokens is not None
+                chunk_embeddings = spliced_chunk_embeddings(
+                    rt.embed_tokens, chunk_array, vision_splice
+                )
+            started = time.perf_counter()
+            gather_before = _ple_stage_seconds()
+            with (
+                attention_phase("prefill"),
+                _inforward_capture_scope(
+                    _inforward_hooks, _inforward_edges, start, end
+                ) as _capture_rows,
+            ):
+                if needs_history_hidden:
+                    logits_chunk, hidden_chunk = rt.forward_ar(
+                        chunk_array,
+                        cache=cache,
+                        return_hidden=True,
+                        hidden_variant=base_hidden_variant,
+                        emit_logits=not final_logits_only,
+                        input_embeddings=chunk_embeddings,
+                    )
+                else:
+                    hidden_chunk = None
+                    logits_chunk = _prefill_cache_only_forward(
+                        rt, chunk_array, cache, input_embeddings=chunk_embeddings
+                    )
+            _captured = (
+                _inforward_hooks[1](cache) if _capture_rows else {}
+            )
+            _eval_prefill_chunk(logits_chunk, hidden_chunk, cache, _captured)
+            chunk_wall_s = time.perf_counter() - started
+            target_forward_time += chunk_wall_s
+            # Cheap: two perf_counter reads and one dict per chunk.  The PLE
+            # gather is a host stall INSIDE the chunk's wall, so recording both
+            # separates "the GPU was slow" from "the host was late".
+            _record_prefill_chunk(
+                start=float(start),
+                end=float(end),
+                wall_s=chunk_wall_s,
+                ple_gather_s=_ple_stage_seconds() - gather_before,
+            )
+            _runtime_count(rt, "prefill_chunks")
+            _history_before = prompt_history_time
+            if chunk_callback is not None:
+                try:
+                    now = time.perf_counter()
+                    phase_start = chunk_started_s if chunk_started_s is not None else started
+                    chunk_elapsed = max(0.0, now - started)
+                    elapsed = max(0.0, now - phase_start)
+                    tokens_done = int(cursor + chunk_len)
+                    chunk_tok_s = (
+                        float(chunk_len) / chunk_elapsed
+                        if chunk_elapsed > 0.0
                         else None
-                    ),
-                    force_eval=True,
-                    input_embeddings=history_embeddings,
-                )
-                _check_postcommit_abort(abort_check)
-        cursor += chunk_len
-        boundary_hidden = (
-            hidden_chunk[:, -1:, :] if hidden_chunk is not None else None
-        )
-        del hidden_chunk
-        del logits_chunk
-        target_forward_time += _prefill_chunk_cache_cleanup(rt)
-        if capture_boundaries:
-            _capture_gdn_boundary(
-                gdn_boundary_sink, cursor, cache, hidden_last=boundary_hidden
+                    )
+                    cumulative_tok_s = (
+                        float(tokens_done) / elapsed
+                        if elapsed > 0.0 and tokens_done > 0
+                        else None
+                    )
+                    chunk_callback(
+                        {
+                            "phase": "chunk",
+                            "tokens_done": tokens_done,
+                            "tokens_total": int(len(prompt_ids)),
+                            "cached_tokens": int(cached_tokens),
+                            "elapsed_s": elapsed,
+                            "prefill_tok_s": cumulative_tok_s,
+                            "cumulative_prefill_tok_s": cumulative_tok_s,
+                            "prefill_wall_tok_s": cumulative_tok_s,
+                            "live_prefill_tok_s": (
+                                chunk_tok_s if chunk_tok_s is not None else cumulative_tok_s
+                            ),
+                            "chunk_size": int(chunk_len),
+                            "chunk_elapsed_s": chunk_elapsed,
+                            "chunk_prefill_tok_s": chunk_tok_s,
+                        }
+                    )
+                except Exception:
+                    pass
+            _check_postcommit_abort(abort_check)
+
+            if hidden_chunk is not None:
+                token_ids = prompt_ids[token_start_index : token_start_index + chunk_len]
+                slice_start = max(0, history_start_token_index - token_start_index)
+                if slice_start < len(token_ids):
+                    sliced_token_ids = token_ids[slice_start:]
+                    sliced_hidden = hidden_chunk[
+                        :,
+                        slice_start : slice_start + len(sliced_token_ids),
+                        :,
+                    ]
+                    history_embeddings = None
+                    if vision_splice is not None and pad_prefix_counts is not None:
+                        window_start = token_start_index + slice_start
+                        window_end = window_start + len(sliced_token_ids)
+                        if (
+                            pad_prefix_counts[window_end]
+                            > pad_prefix_counts[window_start]
+                        ):
+                            from mtplx.vision.splice import (
+                                spliced_embeddings_for_window,
+                            )
+
+                            history_embeddings = spliced_embeddings_for_window(
+                                rt.embed_tokens,
+                                prompt_array[:, window_start:window_end],
+                                vision_splice,
+                                rows_before=pad_prefix_counts[window_start],
+                            )
+                    prompt_history_time += _append_mtp_history(
+                        rt,
+                        mtp_history_cache,
+                        sliced_hidden,
+                        sliced_token_ids,
+                        phase="prefill",
+                        mtp_hidden_variant=mtp_hidden_variant,
+                        position_offset=(
+                            token_start_index + slice_start
+                            if use_absolute_positions
+                            else token_start_index + slice_start - 1
+                            if history_window_tokens is not None
+                            else None
+                        ),
+                        force_eval=True,
+                        input_embeddings=history_embeddings,
+                    )
+                    _check_postcommit_abort(abort_check)
+            _inforward_started = time.perf_counter()
+            _inforward_banked = _bank_inforward_boundaries(
+                rt,
+                gdn_boundary_sink,
+                cache,
+                _captured,
+                _capture_rows,
+                span_start=start,
+                position_base=0,
+                hidden_chunk=hidden_chunk,
             )
-        del boundary_hidden
-        _check_postcommit_abort(abort_check)
+            _inforward_s = time.perf_counter() - _inforward_started
+            del _captured
+            cursor += chunk_len
+            boundary_hidden = (
+                hidden_chunk[:, -1:, :] if hidden_chunk is not None else None
+            )
+            del hidden_chunk
+            del logits_chunk
+            _cleanup_s = _prefill_chunk_cache_cleanup(rt)
+            target_forward_time += _cleanup_s
+            _boundary_started = time.perf_counter()
+            if capture_boundaries:
+                _capture_gdn_boundary(
+                    gdn_boundary_sink, cursor, cache, hidden_last=boundary_hidden
+                )
+            _boundary_s = time.perf_counter() - _boundary_started + _inforward_s
+            del boundary_hidden
+            _check_postcommit_abort(abort_check)
+            if _chunk_trace:
+                _annotate_prefill_chunk(
+                    mtp_history_s=prompt_history_time - _history_before,
+                    cleanup_s=_cleanup_s,
+                    boundary_s=_boundary_s,
+                    inforward_boundaries=float(_inforward_banked),
+                    iter_s=time.perf_counter() - _iter_started,
+                    **_prefill_chunk_memory_fields(),
+                )
 
     started = time.perf_counter()
     _check_postcommit_abort(abort_check)
@@ -5609,9 +8680,20 @@ def _prefill_committed_mtp_history_streaming(
             logits_keep=1 if final_logits_only else None,
         )
     _eval(logits, hidden)
-    target_forward_time += time.perf_counter() - started
-    target_forward_time += _maybe_repage_target_prefill_cache(rt, cache)
+    _final_token_s = time.perf_counter() - started
+    target_forward_time += _final_token_s
+    _repage_s = _maybe_repage_target_prefill_cache(rt, cache)
+    target_forward_time += _repage_s
     _check_postcommit_abort(abort_check)
+    if _prefill_chunk_trace_enabled():
+        _emit_prefill_chunk_trace(
+            "committed_mtp_history_streaming",
+            prompt_tokens=len(prompt_ids),
+            target_forward_s=target_forward_time,
+            mtp_history_s=prompt_history_time,
+            final_token_s=_final_token_s,
+            repage_s=_repage_s,
+        )
     return (
         cache,
         logits[:, -1, :],
@@ -5630,6 +8712,7 @@ def _prefill_with_hidden_sequence(
     hidden_variant: str,
     vision_splice: Any | None = None,
 ):
+    _reject_unwired_ple_lookahead("_prefill_with_hidden_sequence")
     if not prompt_ids:
         raise ValueError("prompt_ids must not be empty")
 
@@ -5824,8 +8907,171 @@ def _append_mtp_history(
         )
     if _env_truthy("MTPLX_LAZY_MTP_HISTORY_APPEND") and not force_eval:
         return time.perf_counter() - started
-    _eval(hidden)
+    cache_arrays = (
+        mtp_history_cache_arrays(mtp_cache)
+        if phase == "prefill" and mtp_history_cache_only_enabled()
+        else None
+    )
+    if cache_arrays is not None:
+        _runtime_count(rt, "mtp_history_cache_only_appends")
+        _eval(*cache_arrays)
+    else:
+        _eval(hidden)
     return time.perf_counter() - started
+
+
+# Block width of the top-K prefilter. 248,320 (the Qwen3.6 vocabulary) is
+# 3,880 blocks of 64, so the real vocabulary needs no tail.
+_TOP_K_PREFILTER_BLOCK = 64
+
+
+def _row_logsumexp_f32(logits: mx.array) -> mx.array:
+    """Per-row float32 logsumexp, shape ``[rows, 1]``."""
+
+    return mx.logsumexp(logits.astype(mx.float32), axis=-1, keepdims=True)
+
+
+def _logprobs_at(logits: mx.array, row_lse: mx.array, ids: mx.array) -> mx.array:
+    """float32 logprobs of ``ids`` per row: the same ``float32(logit) - lse``
+    a full log-softmax would hold at those ids, without building it."""
+
+    return mx.take_along_axis(logits, ids, axis=-1).astype(mx.float32) - row_lse
+
+
+def _exact_top_k_ids(logits: mx.array, k: int) -> mx.array:
+    """Ids of the ``k`` largest logits per row, without a full-vocab sort.
+
+    The vocabulary is cut into blocks of ``_TOP_K_PREFILTER_BLOCK``; only the
+    ``k`` blocks with the highest maxima can hold the top ``k`` (any other
+    block's elements are beaten by ``k`` block maxima), so the final
+    selection runs over ``k`` blocks plus the ragged tail of the vocabulary.
+    Raw logits convert to float32 exactly, so ranking them is ranking the
+    logprobs. Which of several exactly tied values fills the last slot is
+    unspecified, as it was with a full-vocab ``argpartition``.
+    """
+
+    rows, vocab = logits.shape
+    block = _TOP_K_PREFILTER_BLOCK
+    full_blocks = vocab // block
+    if k >= full_blocks:
+        return _argpartition_top_k(logits, k)
+    blocked = logits[:, : full_blocks * block].reshape(rows, full_blocks, block)
+    block_ids = _argpartition_top_k(blocked.max(axis=-1), k)
+    candidate_ids = (block_ids[..., None] * block + mx.arange(block)).reshape(
+        rows, k * block
+    )
+    tail_ids = mx.broadcast_to(
+        mx.arange(full_blocks * block, vocab), (rows, vocab - full_blocks * block)
+    )
+    candidate_ids = mx.concatenate([candidate_ids, tail_ids], axis=-1)
+    candidates = mx.take_along_axis(logits, candidate_ids, axis=-1)
+    chosen = _argpartition_top_k(candidates, k)
+    return mx.take_along_axis(candidate_ids, chosen, axis=-1)
+
+
+def _argpartition_top_k(values: mx.array, k: int) -> mx.array:
+    return mx.argpartition(-values, kth=k - 1, axis=-1)[..., :k]
+
+
+def _sorted_top_k(ids: np.ndarray, logprobs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each row by descending logprob; equal logprobs by ascending token id."""
+
+    order = np.lexsort((ids, -logprobs), axis=-1)
+    return (
+        np.take_along_axis(ids, order, axis=-1),
+        np.take_along_axis(logprobs, order, axis=-1),
+    )
+
+
+def _log_softmax_f32(logits: mx.array) -> mx.array:
+    """Lazy float32 log-softmax over the last (vocabulary) axis."""
+    logits = logits.astype(mx.float32)
+    return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+
+
+def _top_k_logprobs(logprobs: mx.array, top_k: int) -> tuple[mx.array, mx.array]:
+    """Lazy ``(ids, values)`` of the ``top_k`` largest entries per row.
+
+    Unordered (argpartition); callers sort the k survivors on the host.
+    """
+    k = min(int(top_k), int(logprobs.shape[-1]))
+    top_idx = mx.argpartition(-logprobs, kth=k - 1, axis=-1)[..., :k]
+    return top_idx, mx.take_along_axis(logprobs, top_idx, axis=-1)
+
+
+def first_token_logprobs(
+    logits_row: mx.array,
+    *,
+    token_id: int,
+    top_k: int,
+) -> FirstTokenLogprobs:
+    """Evaluate the raw distribution of one logits row for ``token_id``.
+
+    ``logits_row`` must be the UNMASKED target row the token was sampled
+    from. Everything is evaluated and copied to the host here, so later cache
+    updates cannot alter the result. ``top_k`` 0 returns the sampled token's
+    logprob with an empty ``top``.
+    """
+    logprobs = _log_softmax_f32(logits_row.reshape(-1))
+    chosen = logprobs[int(token_id)]
+    if int(top_k) <= 0:
+        mx.eval(chosen)
+        return FirstTokenLogprobs(int(token_id), float(chosen.item()), ())
+    top_idx, top_vals = _top_k_logprobs(logprobs, top_k)
+    mx.eval(chosen, top_idx, top_vals)
+    pairs = sorted(
+        zip(np.array(top_idx).tolist(), np.array(top_vals).tolist()),
+        key=lambda pair: pair[1],
+        reverse=True,
+    )
+    return FirstTokenLogprobs(
+        token_id=int(token_id),
+        logprob=float(chosen.item()),
+        top=tuple((int(token), float(value)) for token, value in pairs),
+    )
+
+
+PROMPT_SCORING_CHUNK_SIZE = 256
+
+
+def _prompt_scoring_logit_chunks(
+    rt: MTPLXRuntime,
+    prompt_ids: list[int],
+    *,
+    chunk_size: int,
+    abort_check: Callable[[], bool] | None = None,
+):
+    """Yield ``(start, end, logits)`` per prompt chunk for prompt scoring.
+
+    The Gemma 4 assistant pair has no ``forward_ar``; its backend yields
+    logits from its own chunked target prefill (see
+    ``gemma4_prompt_scoring_logit_chunks``).
+    """
+
+    if getattr(rt, "backend_id", None) == "gemma4_assistant":
+        from .backends.gemma4_assistant import gemma4_prompt_scoring_logit_chunks
+
+        yield from gemma4_prompt_scoring_logit_chunks(
+            rt, prompt_ids, chunk_size=chunk_size, abort_check=abort_check
+        )
+        return
+    cache = _make_target_prefill_cache(rt)
+    n = len(prompt_ids)
+    prompt_array = mx.array([prompt_ids])
+    for start in range(0, n, chunk_size):
+        _check_postcommit_abort(abort_check)
+        end = min(n, start + chunk_size)
+        with attention_phase("prefill"):
+            logits, _hidden = _forward_ar_optional_hidden(
+                rt,
+                prompt_array[:, start:end],
+                cache=cache,
+                hidden_variant=None,
+                emit_logits=True,
+            )
+        yield start, end, logits
+        # Drop this chunk before the next forward: one chunk resident.
+        del logits
 
 
 def score_prompt_logprobs(
@@ -5833,7 +9079,9 @@ def score_prompt_logprobs(
     prompt_ids: list[int],
     *,
     top_k: int,
-    chunk_size: int = 256,
+    chunk_size: int = PROMPT_SCORING_CHUNK_SIZE,
+    abort_check: Callable[[], bool] | None = None,
+    prefill_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Teacher-forced prompt scoring: per-position next-token top-K logprobs.
 
@@ -5852,28 +9100,18 @@ def score_prompt_logprobs(
         raise ValueError("prompt_ids must not be empty")
     top_k = max(1, int(top_k))
     chunk_size = max(16, int(chunk_size))
-    cache = _make_target_prefill_cache(rt)
     n = len(prompt_ids)
-    prompt_array = mx.array([prompt_ids])
     token_logprobs: list[float | None] = []
     top_entries: list[list[tuple[int, float]]] = []
     started = time.perf_counter()
-    for start in range(0, n, chunk_size):
-        end = min(n, start + chunk_size)
-        chunk = prompt_array[:, start:end]
-        with attention_phase("prefill"):
-            logits, _hidden = _forward_ar_optional_hidden(
-                rt,
-                chunk,
-                cache=cache,
-                hidden_variant=None,
-                emit_logits=True,
-            )
-        logprobs = logits[0].astype(mx.float32)
-        logprobs = logprobs - mx.logsumexp(logprobs, axis=-1, keepdims=True)
-        k = min(top_k, int(logprobs.shape[-1]))
-        top_idx = mx.argpartition(-logprobs, kth=k - 1, axis=-1)[..., :k]
-        top_vals = mx.take_along_axis(logprobs, top_idx, axis=-1)
+    for start, end, logits in _prompt_scoring_logit_chunks(
+        rt, prompt_ids, chunk_size=chunk_size, abort_check=abort_check
+    ):
+        rows_logits = logits[0]
+        row_lse = _row_logsumexp_f32(rows_logits)
+        k = min(top_k, int(rows_logits.shape[-1]))
+        top_idx = _exact_top_k_ids(rows_logits, k)
+        top_vals = _logprobs_at(rows_logits, row_lse, top_idx)
         # Positions start..end-1 predict prompt tokens start+1..end; the
         # final prompt position has no target inside the prompt.
         target_rows = min(end, n - 1) - start
@@ -5881,8 +9119,8 @@ def score_prompt_logprobs(
             targets = mx.array(
                 [prompt_ids[start + 1 : start + 1 + target_rows]]
             )[0][:, None]
-            target_lp = mx.take_along_axis(
-                logprobs[:target_rows], targets, axis=-1
+            target_lp = _logprobs_at(
+                rows_logits[:target_rows], row_lse[:target_rows], targets
             )[:, 0]
         else:
             target_lp = None
@@ -5890,12 +9128,7 @@ def score_prompt_logprobs(
             mx.eval(top_idx, top_vals, target_lp)
         else:
             mx.eval(top_idx, top_vals)
-        idx_np = np.array(top_idx)
-        vals_np = np.array(top_vals)
-        # Sort each row descending by logprob.
-        order = np.argsort(-vals_np, axis=-1)
-        idx_np = np.take_along_axis(idx_np, order, axis=-1)
-        vals_np = np.take_along_axis(vals_np, order, axis=-1)
+        idx_np, vals_np = _sorted_top_k(np.array(top_idx), np.array(top_vals))
         rows = end - start
         for row in range(rows):
             # The last prompt position's distribution predicts a token
@@ -5910,7 +9143,10 @@ def score_prompt_logprobs(
             )
         if target_lp is not None:
             token_logprobs.extend(float(v) for v in np.array(target_lp))
-        del logits, logprobs, top_idx, top_vals
+        del logits, rows_logits, row_lse, top_idx, top_vals
+        if prefill_callback is not None:
+            prefill_callback({"phase": "chunk", "tokens_done": end, "tokens_total": n})
+    _check_postcommit_abort(abort_check)
     return {
         "positions": top_entries,
         "token_logprobs": token_logprobs,
@@ -5943,6 +9179,8 @@ def generate_ar(
     session_policy_fingerprint: str | None = None,
     capture_final_state: bool = False,
     abort_check: Callable[[], bool] | None = None,
+    first_token_logprobs_top_k: int | None = None,
+    store_prefix_snapshot: bool | None = None,
 ) -> GenerationOutput:
     reject_non_k1_a3b_whole_moe_request(rt, entrypoint="generate_ar")
     if getattr(rt, "backend_id", None) == "gemma4_assistant":
@@ -5964,8 +9202,11 @@ def generate_ar(
             trace_metadata=trace_metadata,
             prefill_callback=prefill_callback,
             repetition_stop=repetition_stop,
+            first_token_logprobs_top_k=first_token_logprobs_top_k,
+            abort_check=abort_check,
         )
     counter_start = _runtime_counter_snapshot(rt)
+    first_logprobs: FirstTokenLogprobs | None = None
     rng = np.random.default_rng(seed)
     stop_token_ids = (
         _default_stop_tokens(rt.tokenizer) if stop_token_ids is None else stop_token_ids
@@ -6002,6 +9243,7 @@ def generate_ar(
         prefill_callback=prefill_callback,
         abort_check=abort_check,
         capture_hidden=ar_return_hidden,
+        store_prefix_snapshot=store_prefix_snapshot,
     )
     prompt_state_total_time_s = time.perf_counter() - _prompt_state_started
     cache = prompt_state.trunk_cache
@@ -6014,6 +9256,7 @@ def generate_ar(
         # desync the grammar matcher; constrained output is schema-shaped.
         repetition_stop = False
     repetition_config = _repetition_stop_config(bool(repetition_stop))
+    repetition_long_cycle = _long_cycle_stop(repetition_config)
     repetition_result: RepetitionStopResult | None = None
     _loop_guard_config = loop_guard_config_from_env(
         bool(loop_guard), tokenizer=getattr(rt, "tokenizer", None)
@@ -6160,147 +9403,19 @@ def generate_ar(
                         token_callback(released)
         emit_trace()
 
-    # ---- Pipelined AR lane (MTPLX_AR_PIPELINE) ---------------------------
-    # Software pipeline over the decode stream: sampling runs INSIDE the lazy
-    # graph (_mx_lazy_sample), so step k+1's graph is built on step k's
-    # still-lazy sampled token while the GPU executes step k. A token's KV is
-    # only ever written by the forward that consumes it, and only committed
-    # tokens are consumed — the cache never runs ahead of the committed
-    # sequence, so there is no rollback machinery. Guards observe at commit
-    # (lag <= 1 step); when one arms, the lane drains into the classic loop
-    # with its exact entry invariant (logits row + cache both at the last
-    # committed token). Engages only on models that publish
-    # set_ar_pipeline_mode (qwen4_exp: staging off + in-graph mmap gathers).
-    _lane_committed = 0
-    _lane_finished = False
-    _lane_cache_has_final = False
-    _lane_final_row: mx.array | None = None
-    _lane_mode_off = None
-    if (
-        _env_truthy("MTPLX_AR_PIPELINE")
-        and constraint is None
-        and float(sampler.temperature) > 0
-        and 1 < int(sampler.top_k or 0) < 4096
-        and not sampler.presence_penalty
-        and not sampler.frequency_penalty
-        and max_tokens > 2
-    ):
-        _set_lane_mode = getattr(rt.model, "set_ar_pipeline_mode", None)
-        if callable(_set_lane_mode) and _set_lane_mode(True):
-            _lane_mode_off = _set_lane_mode
-    if _lane_mode_off is not None:
-        try:
-            events.append({"ar_pipeline": True})
-            _lane_key = mx.random.key(int(seed) & 0x7FFFFFFF)
-            token, _ = _sample_from_logits(logits[0], sampler, rng)
-            tokens.append(token)
-            emit_token(token)
-            events.append({"step": 0, "token": token})
-            _lane_committed = 1
-            if _is_stop(token, stop_token_ids) or max_tokens <= 1:
-                _lane_finished = True
-            else:
+    # Double-buffered decode (mlx-lm pattern, PR #413-family contribution by
+    # maceip in PR #396): dispatch step t+1's forward without blocking and let
+    # the next sample's materialization be the only block point, so host
+    # bookkeeping overlaps GPU execution. Ported DARK per the house
+    # default-flip discipline: MTPLX_ASYNC_AR=1 arms the double-buffer; the
+    # shipping default keeps the historical blocking eval, and audit runs
+    # (MTPLX_EVAL_AUDIT) always stay synchronous.
+    _ar_sync_eval = not (
+        str(os.environ.get("MTPLX_ASYNC_AR", "")).strip().lower()
+        in ("1", "true", "yes", "on")
+    ) or bool(os.environ.get("MTPLX_EVAL_AUDIT"))
 
-                def _lane_step(tok_lazy: mx.array) -> tuple[mx.array, mx.array]:
-                    nonlocal _lane_key
-                    _lane_key, sub = mx.random.split(_lane_key)
-                    with attention_phase("ar_decode"):
-                        out = rt.forward_ar(tok_lazy.reshape(1, 1), cache=cache)
-                    row = out[:, -1, :]
-                    nxt = _mx_lazy_sample(row[0], sampler, sub)
-                    return row, nxt
-
-                started = time.perf_counter()
-                row_lazy, tok_lazy = _lane_step(mx.array([token]))
-                mx.async_eval(tok_lazy)
-                target_forward_graph_time += time.perf_counter() - started
-                while True:
-                    built = time.perf_counter()
-                    row_next, tok_next = _lane_step(tok_lazy)
-                    mx.async_eval(tok_next)
-                    build_elapsed = time.perf_counter() - built
-                    target_forward_graph_time += build_elapsed
-                    waited = time.perf_counter()
-                    v = int(tok_lazy.item())
-                    wait_elapsed = time.perf_counter() - waited
-                    target_eval_time += wait_elapsed
-                    target_decode_time += build_elapsed + wait_elapsed
-                    verify_calls += 1
-                    step = _lane_committed
-                    tokens.append(v)
-                    emit_token(v)
-                    events.append({"step": step, "token": v})
-                    _lane_committed += 1
-                    armed = False
-                    if _loop_guard is not None:
-                        _lg = _loop_guard.observe(tokens)
-                        if _lg is not None:
-                            events.append(
-                                {
-                                    "step": step,
-                                    "loop_guard": {
-                                        "transition": _lg,
-                                        "completion_tokens": len(tokens),
-                                        **_loop_guard.summary(),
-                                    },
-                                }
-                            )
-                        armed = armed or _loop_guard.armed
-                    if _thinking_guard is not None:
-                        _tg = _thinking_guard.observe(tokens)
-                        if _tg is not None:
-                            events.append(
-                                {
-                                    "step": step,
-                                    "thinking_guard": {
-                                        "transition": _tg,
-                                        "completion_tokens": len(tokens),
-                                        **_thinking_guard.summary(),
-                                    },
-                                }
-                            )
-                        armed = armed or _thinking_guard.steering_active
-                    repetition_result = _trim_repeated_suffix(tokens, repetition_config)
-                    if repetition_result is not None:
-                        events.append(
-                            {
-                                "step": step,
-                                "repetition_stop": {
-                                    "reason": "exact_repeated_token_suffix",
-                                    "block_tokens": repetition_result.block_tokens,
-                                    "repeats": repetition_result.repeats,
-                                    "trimmed_tokens": repetition_result.repeated_tokens,
-                                },
-                            }
-                        )
-                        _lane_finished = True
-                        break
-                    if _is_stop(v, stop_token_ids) or len(tokens) >= max_tokens:
-                        _lane_finished = True
-                        _lane_cache_has_final = True
-                        _lane_final_row = row_next
-                        break
-                    if armed:
-                        # Steering must shape the NEXT sample: hand the
-                        # classic loop its invariant (this row's graph also
-                        # committed v's cache entries).
-                        _eval(row_next)
-                        logits = row_next
-                        break
-                    row_lazy, tok_lazy = row_next, tok_next
-            if _env_truthy("MTPLX_AR_PIPELINE_DEBUG") and _lane_committed > 1:
-                n = max(_lane_committed - 1, 1)
-                print(
-                    f"[ar-lane] steps={n} build={target_forward_graph_time / n * 1e3:.2f}ms "
-                    f"wait={target_eval_time / n * 1e3:.2f}ms "
-                    f"per-step={target_decode_time / n * 1e3:.2f}ms",
-                    flush=True,
-                )
-        finally:
-            _lane_mode_off(False)
-
-    _classic_start = max_tokens if _lane_finished else _lane_committed
-    for step in range(_classic_start, max_tokens):
+    for step in range(max_tokens):
         if _loop_guard is not None:
             _guard_transition = _loop_guard.observe(tokens)
             if _guard_transition is not None:
@@ -6337,6 +9452,12 @@ def generate_ar(
             # both the greedy and sampled branches draw from the constrained
             # distribution (-inf survives temperature/top-p/penalties).
             logits_row = constraint.mask_logits_row(logits_row)
+        if not _ar_sync_eval and step > 0:
+            sync_started = time.perf_counter()
+            _eval(logits_row)
+            sync_elapsed = time.perf_counter() - sync_started
+            target_eval_time += sync_elapsed
+            target_decode_time += sync_elapsed
         token, _ = _sample_from_logits(
             logits_row,
             sampler,
@@ -6346,6 +9467,10 @@ def generate_ar(
             else None,
             penalty_overlay=(_ar_steer_overlay(tokens) if _steer_active else None),
         )
+        if first_token_logprobs_top_k is not None and not tokens:
+            first_logprobs = first_token_logprobs(
+                logits[0], token_id=token, top_k=first_token_logprobs_top_k
+            )
         tokens.append(token)
         emit_token(token)
         events.append({"step": step, "token": token})
@@ -6356,13 +9481,15 @@ def generate_ar(
                 # a stop token; end here rather than decode past the document.
                 events.append({"step": step, "constraint_stop": True})
                 break
-        repetition_result = _trim_repeated_suffix(tokens, repetition_config)
+        repetition_result = _trim_repeated_suffix(
+            tokens, repetition_config, repetition_long_cycle
+        )
         if repetition_result is not None:
             events.append(
                 {
                     "step": step,
                     "repetition_stop": {
-                        "reason": "exact_repeated_token_suffix",
+                        "reason": repetition_result.reason,
                         "block_tokens": repetition_result.block_tokens,
                         "repeats": repetition_result.repeats,
                         "trimmed_tokens": repetition_result.repeated_tokens,
@@ -6392,10 +9519,17 @@ def generate_ar(
             hidden_next = None
         forward_graph_elapsed = time.perf_counter() - started
         eval_started = time.perf_counter()
-        if hidden_next is None:
-            _eval(logits_next)
+        if _ar_sync_eval:
+            if hidden_next is None:
+                _eval(logits_next)
+            else:
+                _eval(logits_next, hidden_next)
         else:
-            _eval(logits_next, hidden_next)
+            if hidden_next is None:
+                mx.async_eval(logits_next)
+            else:
+                mx.async_eval(logits_next, hidden_next)
+            _owner_progress_tick()
         eval_elapsed = time.perf_counter() - eval_started
         elapsed_decode = time.perf_counter() - started
         target_decode_time += elapsed_decode
@@ -6429,22 +9563,17 @@ def generate_ar(
     if capture_final_state and tokens and repetition_result is None:
         # The classic loop samples its final token and breaks before
         # forwarding it, so the cache is one token short of the committed
-        # sequence and must be extended here. The pipelined lane already
-        # consumed the final token (its logits row rode the in-flight graph),
-        # so extending again would double-append its KV — reuse the row.
+        # sequence and must be extended here.
         try:
-            if _lane_cache_has_final and _lane_final_row is not None:
-                tail_logits = _lane_final_row[:, None, :]
-            else:
-                with attention_phase("ar_decode"):
-                    tail_result = rt.forward_ar(
-                        mx.array([[int(tokens[-1])]]),
-                        cache=cache,
-                        return_hidden=False,
-                    )
-                tail_logits = (
-                    tail_result[0] if isinstance(tail_result, tuple) else tail_result
+            with attention_phase("ar_decode"):
+                tail_result = rt.forward_ar(
+                    mx.array([[int(tokens[-1])]]),
+                    cache=cache,
+                    return_hidden=False,
                 )
+            tail_logits = (
+                tail_result[0] if isinstance(tail_result, tuple) else tail_result
+            )
             _eval(tail_logits)
             final_state = GenerationFinalState(
                 final_trunk_cache=cache,
@@ -6522,6 +9651,9 @@ def generate_ar(
         session_restore_served=dict(
             getattr(prompt_state, "restore_served", None) or {}
         ),
+        session_checkpoints=dict(
+            getattr(prompt_state, "checkpoint_coverage", None) or {}
+        ),
         verify_time_s=target_decode_time,
         verify_forward_time_s=target_forward_graph_time,
         verify_eval_time_s=target_eval_time,
@@ -6530,7 +9662,7 @@ def generate_ar(
         peak_memory_bytes=mx.get_peak_memory(),
         repetition_stop_triggered=repetition_result is not None,
         repetition_stop_reason=(
-            "exact_repeated_token_suffix" if repetition_result is not None else None
+            repetition_result.reason if repetition_result is not None else None
         ),
         repetition_stop_block_tokens=(
             0 if repetition_result is None else repetition_result.block_tokens
@@ -6574,6 +9706,7 @@ def generate_ar(
         stats=stats,
         final_state=final_state,
         finish_reason=finish_reason,
+        first_token_logprobs=first_logprobs,
     )
 
 
@@ -6625,6 +9758,7 @@ def generate_mtp1(
     tokens: list[int] = []
     events: list[dict] = []
     repetition_config = _repetition_stop_config(bool(repetition_stop))
+    repetition_long_cycle = _long_cycle_stop(repetition_config)
     repetition_result: RepetitionStopResult | None = None
     accepted = rejected = drafted = 0
     skipped = 0
@@ -6641,13 +9775,15 @@ def generate_mtp1(
 
     step = 0
     while len(tokens) < max_tokens:
-        repetition_result = _trim_repeated_suffix(tokens, repetition_config)
+        repetition_result = _trim_repeated_suffix(
+            tokens, repetition_config, repetition_long_cycle
+        )
         if repetition_result is not None:
             events.append(
                 {
                     "step": step,
                     "repetition_stop": {
-                        "reason": "exact_repeated_token_suffix",
+                        "reason": repetition_result.reason,
                         "block_tokens": repetition_result.block_tokens,
                         "repeats": repetition_result.repeats,
                         "trimmed_tokens": repetition_result.repeated_tokens,
@@ -7219,7 +10355,7 @@ def generate_mtp1(
         deferred_correction_repairs=deferred_correction_repairs,
         repetition_stop_triggered=repetition_result is not None,
         repetition_stop_reason=(
-            "exact_repeated_token_suffix" if repetition_result is not None else None
+            repetition_result.reason if repetition_result is not None else None
         ),
         repetition_stop_block_tokens=(
             0 if repetition_result is None else repetition_result.block_tokens
@@ -7255,6 +10391,7 @@ def generate_mtp1(
     )
 
 
+@_with_dense_mrope_request
 def generate_mtpk(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -7310,8 +10447,16 @@ def generate_mtpk(
     vision_splice: Any | None = None,
     constraint: Any | None = None,
     adaptive_width_policy: Any | None = None,
+    first_token_logprobs_top_k: int | None = None,
+    store_prefix_snapshot: bool | None = None,
 ) -> GenerationOutput:
     """Generate with a fixed native-MTP depth.
+
+    ``store_prefix_snapshot`` is this request's store-on-prefill decision
+    (``restore_or_prefill_prompt_state``): None follows the
+    MTPLX_SESSION_STORE_ON_PREFILL kill switch, False skips the prompt
+    snapshot for this request only (the server's admission does this when
+    the snapshot's copy is what would cross the memory line).
 
     The implementation is deliberately conservative: every reject restores the
     target cache snapshot and re-forwards only the committed prefix. This keeps
@@ -7366,6 +10511,8 @@ def generate_mtpk(
             prefill_callback=prefill_callback,
             repetition_stop=repetition_stop,
             requested_speculative_depth=requested_block_size,
+            first_token_logprobs_top_k=first_token_logprobs_top_k,
+            abort_check=abort_check,
         )
     if not rt.mtp_enabled:
         raise RuntimeError("generate_mtpk requires an MTP-enabled runtime")
@@ -7416,6 +10563,32 @@ def generate_mtpk(
         )
     if draft_core not in {"stock", "device-d2", "device"}:
         raise ValueError("draft_core must be 'stock', 'device-d2', or 'device'")
+    # Dense-path image request roped at grid positions (None otherwise, text
+    # requests included). The compiled routes carry the request's rotary
+    # delta on their tensor-offset caches (mtplx.rope_origin), so an admitted
+    # request takes the compiled verifier, the graph bank and its compiled
+    # draft core like a text request; the admission names what stays eager.
+    _dense_mrope_request = _dense_mrope_state_of(vision_splice)
+    _dense_text_model = getattr(rt.model, "language_model", rt.model)
+    _dense_model_type = getattr(
+        getattr(_dense_text_model, "args", None), "model_type", None
+    )
+    _dense_admission = _dense_vision_compiled_verify_admission(
+        vision_splice,
+        prompt_ids,
+        dense_model=(
+            _dense_mrope_request is not None
+            or _dense_mrope_capable(rt)
+            or _dense_model_type in {"qwen3_5", "qwen3_5_text", "prism_hadamard_qwen35"}
+        ),
+    )
+    _dense_admitted = _dense_admission["refusal"] is None
+    if _dense_mrope_request is not None and draft_core != "stock" and not _dense_admitted:
+        # A refused request keeps today's routes end to end: the eager
+        # verifier and the stock draft core, each counted once.
+        _note_demotion("vision_request_eager_draft", _DENSE_MROPE_DRAFT_REFUSED_REASON)
+        _dense_admission["draft_core_forced"] = _DENSE_MROPE_DRAFT_REFUSED_REASON
+        draft_core = "stock"
     if not 0.0 <= adapter_ensemble_epsilon <= 1.0:
         raise ValueError("adapter_ensemble_epsilon must be in [0, 1]")
     if adapter_ensemble_min_depth < 1:
@@ -7565,6 +10738,7 @@ def generate_mtpk(
         else:
             _validate_target_prefix_sampler_request(sampler)
     counter_start = _runtime_counter_snapshot(rt)
+    first_logprobs: FirstTokenLogprobs | None = None
     verify_core_backend = resolve_gdn_capture_backend(verify_core)
     online_hidden_enabled = online_hidden_corrector_alpha > 0.0
     online_hidden_max_feed_depth = (
@@ -7590,8 +10764,30 @@ def generate_mtpk(
             need_distribution=need_distribution,
         )
 
+    def _relaxed_tie_cycle_draft_reader(
+        draft_logits: mx.array,
+        *,
+        depth_index: int,
+        need_distribution: bool,
+        decision_margins: list[float],
+    ) -> tuple[int, np.ndarray | SparseDistribution | None, bool]:
+        del depth_index, need_distribution, decision_margins
+        distribution = sparse_distribution_from_mlx_logits_relaxed_ties(
+            draft_logits[:, -1, :][0], draft_sampler
+        )
+        if distribution is None:
+            raise RuntimeError("relaxed-tie draft sampler requires temperature and top-k")
+        return sample_from_distribution(distribution, rng), distribution, False
+
     if adaptive_width_policy is None:
-        adaptive_width_cycle_readers = (_default_cycle_draft_reader,) * max(
+        installed_cycle_draft_reader = (
+            _relaxed_tie_cycle_draft_reader
+            if bool(getattr(rt, "qwen4_relaxed_draft_ties", False))
+            and draft_sampler.temperature > 0
+            and int(draft_sampler.top_k) > 0
+            else _default_cycle_draft_reader
+        )
+        adaptive_width_cycle_readers = (installed_cycle_draft_reader,) * max(
             1, int(speculative_depth)
         )
         capture_forward_routes = (rt.forward_ar_capture,) * max(
@@ -7702,12 +10898,15 @@ def generate_mtpk(
         _default_stop_tokens(rt.tokenizer) if stop_token_ids is None else stop_token_ids
     )
     started_all = time.perf_counter()
+    _demotions_at_start = _demotion_mark()
     if constraint is not None:
         # The repetition trimmer retracts committed tokens, which would
         # desync the grammar matcher; constrained output is schema-shaped.
         repetition_stop = False
     repetition_config = _repetition_stop_config(bool(repetition_stop))
+    repetition_long_cycle = _long_cycle_stop(repetition_config)
     repetition_result: RepetitionStopResult | None = None
+    memory_stop: dict[str, Any] | None = None
     # F35 → 2.8.3: armed uncapped streams hold a detector-window tail off
     # the wire ONLY while the tail shows a forming loop (candidate-gated —
     # see _RepetitionStreamGate; the 2.8.0-2.8.2 unconditional holdback
@@ -7746,28 +10945,36 @@ def generate_mtpk(
     except (TypeError, ValueError):
         _stable_prefix_len = None
     _prompt_state_started = time.perf_counter()
-    prompt_state = restore_or_prefill_prompt_state(
-        rt,
-        prompt_ids,
-        vision_splice=vision_splice,
-        base_hidden_variant=base_hidden_variant,
-        mtp_hidden_variant=mtp_hidden_variant,
-        mtp_history_policy=mtp_history_policy,
-        session_bank=session_bank,
-        restore_mode=session_restore_mode,
-        session_id=session_id,
-        template_hash=session_template_hash,
-        draft_head_identity=session_draft_head_identity,
-        policy_fingerprint=session_policy_fingerprint,
-        prefill_callback=prefill_callback,
-        # kvcache-v2: client disconnect aborts the prefill through the same
-        # chunk-granular check the postcommit path uses — an abandoned agent
-        # request must not pin the GPU for a full long-context prefill
-        # (measured: an orphaned ~200k prefill blocked all sessions for
-        # 10+ minutes, 2026-07-03).
-        abort_check=abort_check,
-        stable_prefix_len=_stable_prefix_len,
+    # One capacity plan per request, shared by the prefill (which sizes the
+    # QSA buffers to the bank's rows), the fixed-M4 admission and the bank.
+    fixed_m4_capacity_plan = FixedM4CapacityPlan.for_request(max_tokens, runtime=rt)
+    one_copy_rows_target = prefill_rows_target(
+        rt, len(prompt_ids), fixed_m4_capacity_plan
     )
+    with prefill_rows_scope(one_copy_rows_target):
+        prompt_state = restore_or_prefill_prompt_state(
+            rt,
+            prompt_ids,
+            vision_splice=vision_splice,
+            base_hidden_variant=base_hidden_variant,
+            mtp_hidden_variant=mtp_hidden_variant,
+            mtp_history_policy=mtp_history_policy,
+            session_bank=session_bank,
+            restore_mode=session_restore_mode,
+            session_id=session_id,
+            template_hash=session_template_hash,
+            draft_head_identity=session_draft_head_identity,
+            policy_fingerprint=session_policy_fingerprint,
+            prefill_callback=prefill_callback,
+            # kvcache-v2: client disconnect aborts the prefill through the same
+            # chunk-granular check the postcommit path uses — an abandoned agent
+            # request must not pin the GPU for a full long-context prefill
+            # (measured: an orphaned ~200k prefill blocked all sessions for
+            # 10+ minutes, 2026-07-03).
+            abort_check=abort_check,
+            stable_prefix_len=_stable_prefix_len,
+            store_prefix_snapshot=store_prefix_snapshot,
+        )
     prompt_state_total_time_s = time.perf_counter() - _prompt_state_started
     pre_first_token_setup_started = time.perf_counter()
     pre_first_token_setup_s = 0.0
@@ -7784,16 +10991,62 @@ def generate_mtpk(
         and session_bank is not None
         and session_id is not None
         and prompt_ids
-        and int(prompt_state.suffix_tokens) > 0
+        and (
+            int(prompt_state.suffix_tokens) > 0
+            # An identical prompt took its conversation's only copy as a
+            # lease: banked again before the answer decodes into it, so a
+            # cancelled answer leaves the conversation where it was.
+            or (
+                one_copy_runtime(rt)
+                and str(prompt_state.restore_mode) == "reference_lease"
+            )
+        )
     ):
         commit_started = time.perf_counter()
         commit_snapshot_done = commit_started
         try:
-            mtp_snapshot = (
-                snapshot_cache(prompt_state.committed_mtp_cache)
-                if prompt_state.committed_mtp_cache is not None
-                else None
+            # Issue #121 root cause (measured 2026-07-16): this commit is
+            # the PRIMARY store for tool-session turns and it dropped the
+            # recurrent boundaries the prefill captured/inherited. Every
+            # descendant entry was boundary-less, so hybrid-model
+            # near-prefix restores fail-closed (no_snapshot_coverage) and
+            # agent turns pinned on the oldest clean-prefix entry while
+            # skip% decayed (78%->52% over 12 turns in the replay).
+            prompt_boundaries = list(
+                getattr(prompt_state, "gdn_boundaries", None) or []
             )
+            if one_copy_runtime(rt):
+                # One-copy store: a lease on the live cache plus a recurrent
+                # anchor at the prompt's end. Decode keeps writing into the
+                # leased buffers; a restore of this entry trims the attention
+                # layers and takes the anchor for the recurrent ones
+                # (session_bank._lease_advance), so the post-decode cache can
+                # never serve under the pre-decode prefix.
+                prompt_bank_fields = prompt_lease_fields(
+                    prompt_state.trunk_cache,
+                    committed_mtp_cache=prompt_state.committed_mtp_cache,
+                    hidden=prompt_state.hidden,
+                    prompt_len=len(prompt_ids),
+                    boundaries=prompt_boundaries,
+                    runtime=rt,
+                )
+            else:
+                # This prompt cache is committed before decode continues and
+                # mutates the same KV/MTP objects. A live reference lease
+                # here can restore a post-decode cache under a pre-decode
+                # token prefix on the next OpenCode turn. Store a real
+                # snapshot or skip; generation-final/postcommit snapshots are
+                # the safe places for live leases.
+                prompt_bank_fields = {
+                    "keep_live_ref": False,
+                    "mtp_history_snapshot": (
+                        snapshot_cache(prompt_state.committed_mtp_cache)
+                        if prompt_state.committed_mtp_cache is not None
+                        else None
+                    ),
+                    "mtp_history_cache_ref": None,
+                    "gdn_boundaries": prompt_boundaries,
+                }
             commit_snapshot_done = time.perf_counter()
             commit_put_timing: dict[str, object] = {}
             entry = session_bank.put(
@@ -7803,36 +11056,17 @@ def generate_mtpk(
                 logits=prompt_state.logits,
                 hidden=prompt_state.hidden,
                 hidden_variant=base_hidden_variant,
-                # This prompt cache is committed before decode continues and
-                # mutates the same KV/MTP objects. A live reference lease here
-                # can restore a post-decode cache under a pre-decode token
-                # prefix on the next OpenCode turn. Store a real snapshot or
-                # skip; generation-final/postcommit snapshots are the safe
-                # places for live leases.
-                keep_live_ref=False,
                 session_id=session_id,
                 template_hash=session_template_hash,
                 mtp_history_policy=prompt_state.mtp_history_policy,
                 draft_head_identity=session_draft_head_identity,
                 policy_fingerprint=session_policy_fingerprint,
-                mtp_history_snapshot=mtp_snapshot,
-                mtp_history_cache_ref=None,
                 snapshot_epoch=len(prompt_ids),
                 mtp_snapshot_epoch=len(prompt_ids)
-                if mtp_snapshot is not None
-                or prompt_state.committed_mtp_cache is not None
+                if prompt_state.committed_mtp_cache is not None
                 else None,
-                # Issue #121 root cause (measured 2026-07-16): this commit is
-                # the PRIMARY store for tool-session turns and it dropped the
-                # recurrent boundaries the prefill captured/inherited. Every
-                # descendant entry was boundary-less, so hybrid-model
-                # near-prefix restores fail-closed (no_snapshot_coverage) and
-                # agent turns pinned on the oldest clean-prefix entry while
-                # skip% decayed (78%->52% over 12 turns in the replay).
-                gdn_boundaries=list(
-                    getattr(prompt_state, "gdn_boundaries", None) or []
-                ),
                 timing_out=commit_put_timing,
+                **prompt_bank_fields,
             )
             put_done = time.perf_counter()
             prompt_prefix_bank_commit = {
@@ -7879,9 +11113,28 @@ def generate_mtpk(
     # only. draft_time_s stays a decode-window bucket, matching generate_mtp1
     # and generate_mtpa (folding it here made exported stats show
     # draft > decode-elapsed at long context).
+    # An image request that ropes through the request context (Flash-Next with
+    # a position table) may only meet a fixed-capacity QSA bank through the
+    # fixed-M4 admission below, which hands the bank the request's rotary
+    # delta. Every other compiled route promotes caches without one, so it
+    # stays off such a request.
+    _context_roped_request = _vision_rope_request(vision_splice)
+    # A dense-path image request that the admission above let through: every
+    # cache the compiled routes promote owns this delta (rope_origin), so
+    # the graph bank and the verify bank below rotate where the eager route
+    # does. None for text requests, sequential image requests and refusals.
+    _dense_rope_delta = (
+        int(_dense_mrope_request.delta)
+        if _dense_mrope_request is not None and _dense_admitted
+        else None
+    )
     graphbank = (
-        SpecDecodeGraphBank(rt, capture_backend=verify_core_backend)
+        SpecDecodeGraphBank(
+            rt, capture_backend=verify_core_backend, rope_delta=_dense_rope_delta
+        )
         if verify_strategy in {"graphbank", "graphbank_capture_commit"}
+        and _dense_admitted
+        and not _context_roped_request
         else None
     )
     _compiled_verify_mode = compiled_verify_mode()
@@ -7890,10 +11143,64 @@ def generate_mtpk(
         and not exact_a3b_target_prefix
         and _env_truthy("MTPLX_COMPILED_TARGET_PREFIX")
     )
+    # Image requests take the compiled verifier too: the verify bank owns the
+    # request's rotary delta next to its logical offset, so no position table
+    # is ever sliced by a tensor offset (_qwen4_vision_compiled_verify_admission
+    # names the shapes and settings that stay eager).
+    fixed_m4_admission: dict[str, object] = {}
+    qwen4_fixed_m4_compiled_verify, fixed_m4_rope_delta = _qwen4_fixed_m4_admission(
+        rt,
+        vision_splice=vision_splice,
+        prompt_ids=prompt_ids,
+        bank_key_ids=bank_commit_ids,
+        verify_strategy=verify_strategy,
+        compiled_mode=_compiled_verify_mode,
+        max_tokens=max_tokens,
+        cached_tokens=int(getattr(prompt_state, "cached_tokens", 0) or 0),
+        speculative_depth=speculative_depth,
+        session_bank=session_bank,
+        receipt=fixed_m4_admission,
+        capacity_plan=fixed_m4_capacity_plan,
+        held_cache=prompt_state.trunk_cache if one_copy_runtime(rt) else None,
+    )
+    if qwen4_fixed_m4_compiled_verify:
+        if one_copy_runtime(rt):
+            fixed_m4_capacity_plan.admit_growth = lambda need: _qwen4_fixed_m4_layer_fits(
+                rt, need, session_bank=session_bank, protect_ids=bank_commit_ids,
+            )
+            # Buffers the prefill left at other rows than the bank's become
+            # the bank's own, one layer at a time, before it adopts them.
+            qwen4_fixed_m4_compiled_verify = _qwen4_fixed_m4_resize_held(
+                rt, cache, fixed_m4_capacity_plan, fixed_m4_admission,
+                session_bank=session_bank, protect_ids=bank_commit_ids,
+            )
+        else:
+            fixed_m4_capacity_plan.admit_growth = lambda need: _qwen4_fixed_m4_layer_fits(
+                rt, need,
+            )
+    _generic_compiled_verify = (
+        verify_strategy in {"capture_commit", "graphbank_capture_commit"}
+        or generic_compiled_target_prefix
+    )
+    if (
+        _context_roped_request
+        and (
+            (_compiled_verify_mode != "off" and _generic_compiled_verify)
+            or verify_strategy in {"graphbank", "graphbank_capture_commit"}
+        )
+        # One count per request: a refusal of the fixed-M4 lane above has
+        # already said why this image request verifies eager.
+        and fixed_m4_admission.get("reason") not in _VISION_COMPILED_VERIFY_REFUSALS
+    ):
+        _note_demotion(
+            "vision_request_eager_verify", _VISION_GENERIC_BANK_EAGER_REASON
+        )
     compiled_verify_bank = (
         CompiledVerifyBank(
             rt,
+            max_verify_len=4 if qwen4_fixed_m4_compiled_verify else None,
             request_max_tokens=max_tokens,
+            capacity_plan=fixed_m4_capacity_plan if qwen4_fixed_m4_compiled_verify else None,
             capture_backend=verify_core_backend,
             parity=_compiled_verify_mode == "parity",
             parity2=_compiled_verify_mode == "parity2",
@@ -7902,14 +11209,95 @@ def generate_mtpk(
             # promotion copy lands after TTFT, not inside it. cached_tokens
             # is 0 on cold prompts and the restored prefix length on hits.
             restored_tokens=int(getattr(prompt_state, "cached_tokens", 0) or 0),
+            # A dense-path image request: every container this bank promotes
+            # rotates at offset + delta and its verify step takes the delta
+            # as a graph input (the text trace is untouched).
+            rope_delta=_dense_rope_delta,
         )
         if _compiled_verify_mode != "off"
+        and _dense_admitted
         and (
-            verify_strategy in {"capture_commit", "graphbank_capture_commit"}
-            or generic_compiled_target_prefix
+            (_generic_compiled_verify and not _context_roped_request)
+            or qwen4_fixed_m4_compiled_verify
         )
         else None
     )
+    if (
+        token_callback is not None
+        and compiled_verify_bank is not None
+        and one_copy_runtime(rt)
+    ):
+        # A cancelled answer raises out of the callback; the prompt's lease
+        # must not keep the verifier's adapters (one_copy.hand_back_on_raise).
+        token_callback = hand_back_on_raise(
+            token_callback, compiled_verify_bank, lambda: cache
+        )
+    _dense_would_compile = (
+        _compiled_verify_mode != "off" and _generic_compiled_verify
+    ) or verify_strategy in {"graphbank", "graphbank_capture_commit"}
+    if _dense_mrope_request is not None:
+        if not _dense_admitted and _dense_would_compile:
+            # This request would have had the compiled verifier or the graph
+            # bank; it runs the eager verifier instead, and says why.
+            _note_demotion(
+                "vision_request_eager_verify",
+                _VISION_COMPILED_VERIFY_REFUSALS[_dense_admission["refusal"]],
+            )
+        if mtp_history_cache is not None and _mtp_cache_offset(
+            mtp_history_cache
+        ) != len(prompt_ids) - 1:
+            # Fully cached prompt: no suffix prefill ran to look at the
+            # restored draft history, so look here (same rule as there).
+            _dense_mrope_release_draft_head(
+                _dense_mrope_request, _DRAFT_HEAD_MISALIGNED_RESTORE_REASON
+            )
+    # The request record's answer for the dense family (the sibling of
+    # fixed_m4_admission): which route ran, and why. Filled on every request
+    # of a model that carries the dense image position adapter, so a text
+    # control and an image request read the same way.
+    compiled_verify_admission: dict[str, object] = {}
+    if _dense_mrope_capable(rt) or _dense_mrope_request is not None:
+        _dense_engaged = compiled_verify_bank is not None or graphbank is not None
+        compiled_verify_admission = {
+            "family": "dense",
+            "positions": _dense_admission["positions"],
+            "rope_delta": _dense_admission["rope_delta"],
+            "images": _dense_admission["images"],
+            "engaged": _dense_engaged,
+            "reason": (
+                _dense_admission["refusal"]
+                if not _dense_admitted
+                else "admitted"
+                if _dense_engaged
+                else "compiled_verify_off"
+                if _compiled_verify_mode == "off"
+                else "verify_strategy_not_compiled"
+            ),
+            **(
+                {"draft_core_forced": _dense_admission["draft_core_forced"]}
+                if "draft_core_forced" in _dense_admission
+                else {}
+            ),
+        }
+    if (
+        qwen4_fixed_m4_compiled_verify
+        and compiled_verify_bank is not None
+        # "on", or "parity2": the installed lane's own instrument, every round
+        # compared against the eager verifier. The admission refuses "parity".
+        and _compiled_verify_mode in ("on", "parity2")
+    ):
+        # The install keys and binds the shared verify trace, so it must see
+        # the same kernel route the request's verify forwards run under
+        # (main keys shared traces on exact_verify for the greedy contract).
+        with exact_verify(sampler.temperature <= 0):
+            compiled_verify_bank.install_fixed_m4(
+                cache,
+                prompt_ids=prompt_ids,
+                hidden_variant=base_hidden_variant,
+                # An image request: every QSA bank rotates at offset + delta
+                # and the replayed trace takes the delta as an input.
+                rope_delta=fixed_m4_rope_delta,
+            )
     a3b_target_prefix_route = None
     a3b_rebase_state = None  # stashed post-primary state for a deferred correction
     snapshot_time = accept_time = rollback_time = repair_time = 0.0
@@ -7969,6 +11357,7 @@ def generate_mtpk(
     append_event = events.append if record_events else (lambda _event: None)
     accepted = rejected = drafted = 0
     bonus_tokens = correction_tokens = verify_calls = 0
+    stop_origin: str | None = None
     accepted_by_depth = [0 for _ in range(speculative_depth)]
     drafted_by_depth = [0 for _ in range(speculative_depth)]
     accept_probability_sum_by_depth = [0.0 for _ in range(speculative_depth)]
@@ -8108,6 +11497,8 @@ def generate_mtpk(
 
     mtp_history_tokens_since_materialize = 0
     mtp_history_materialize_events = 0
+    mtp_history_append_settle_time_s = 0.0
+    mtp_history_final_settle_time_s = 0.0
     # Live history-cache bound (2026-08-28): in the committed-cache policies
     # the draft head's history cache (qwen4_exp: one QSA layer's KV + indexer
     # streams) grows one row per committed token during decode and nothing
@@ -8341,6 +11732,177 @@ def generate_mtpk(
     )
     trace_current_mtp_cache = mtp_history_cache
 
+    # Route Tape (Pulse X-Ray): per-round route census. Off means off — when
+    # disabled the only cost is one `route_tape.enabled` check per round. The
+    # tape never routes through append_event (MTPLX_DROP_EVENTS nulls it in
+    # production); it emits through the Flight Recorder sink or its own JSONL.
+    # Never use trace_label here: the server's decode trace intentionally puts
+    # a prompt preview in that label. The server sink replaces this standalone
+    # opaque id with its canonical request id.
+    route_tape = RouteTape(session_id or f"rt-{os.urandom(8).hex()}")
+
+    def _route_counter_snapshot() -> dict[str, dict[str, int]]:
+        from .attention_split import gqa_packed_route_bail_counts
+        from .gdn_capture import gdn_capture_fallback_counts
+        from .nax_verify import nax_qlinear_fallback_counts
+
+        snap: dict[str, dict[str, int]] = {
+            "nax_qlinear_fallback": dict(nax_qlinear_fallback_counts),
+            "gdn_capture_fallback": dict(gdn_capture_fallback_counts),
+            "gqa_packed_bail": dict(gqa_packed_route_bail_counts),
+        }
+        if compiled_verify_bank is not None:
+            fb = getattr(compiled_verify_bank, "stats", {}).get("fallback_reasons")
+            if fb:
+                snap["bank_fallback"] = {str(k): int(v) for k, v in fb.items()}
+        return snap
+
+    _rt_prev = _route_counter_snapshot() if route_tape.enabled else {}
+    # The installed fixed-M4 bank's capacity and the verify traces the bank
+    # has paid, as the tape last reported them: a round carries a capacity
+    # transition (a bucket edge crossed) and its own traces only when these
+    # move. Read only when the tape is on.
+    _rt_fixed_m4 = (
+        compiled_verify_bank.fixed_m4_capacity_receipt()
+        if route_tape.enabled and compiled_verify_bank is not None
+        else None
+    )
+    _rt_traces = (
+        int(compiled_verify_bank.stats.get("traces", 0))
+        if route_tape.enabled and compiled_verify_bank is not None
+        else 0
+    )
+
+    if route_tape.enabled:
+        from .kernel_selfcheck import _DISABLED_LANES
+        from .nax_verify import nax_available
+
+        route_tape.emit(
+            "route",
+            "header",
+            None,
+            {
+                "verify_strategy": verify_strategy,
+                "verify_core": verify_core_backend,
+                "draft_core": draft_core,
+                "speculative_depth": int(speculative_depth),
+                "sampler": {
+                    "temperature": float(sampler.temperature),
+                    "top_p": float(sampler.top_p),
+                    "top_k": int(sampler.top_k),
+                },
+                "mtp_history_policy": mtp_history_policy,
+                "mtp_cache_policy": mtp_cache_policy,
+                "cache_class": type(cache[0]).__name__ if cache else None,
+                "cache_physical_capacity": getattr(cache[0], "capacity", None) if cache else None,
+                "disabled_lanes": sorted(_DISABLED_LANES),
+                "nax_available": bool(nax_available()),
+                "prompt_tokens": len(prompt_ids),
+                "max_tokens": int(max_tokens),
+                # capacity, capacity_bucket, rows_gather, base_offset of the
+                # installed fixed-M4 bank; None off that lane.
+                "fixed_m4": _rt_fixed_m4,
+            },
+        )
+
+    def emit_round(event: dict) -> None:
+        """Single choke point for round completion: preserves append_event
+        semantics and emits the per-round route census when the tape is on."""
+        append_event(event)
+        if not route_tape.enabled:
+            return
+        nonlocal _rt_prev, _rt_fixed_m4, _rt_traces
+        cur = _route_counter_snapshot()
+        deltas = {
+            name: counter_deltas(_rt_prev.get(name, {}), counts)
+            for name, counts in cur.items()
+        }
+        _rt_prev = cur
+        capacity_transition = None
+        verify_traces = 0
+        if compiled_verify_bank is not None:
+            fixed_m4 = compiled_verify_bank.fixed_m4_capacity_receipt()
+            if (
+                fixed_m4 is not None
+                and _rt_fixed_m4 is not None
+                and fixed_m4["capacity"] != _rt_fixed_m4["capacity"]
+            ):
+                capacity_transition = {
+                    "from": _rt_fixed_m4["capacity"],
+                    "to": fixed_m4["capacity"],
+                    "bucket": fixed_m4["capacity_bucket"],
+                    "rows_gather": fixed_m4["rows_gather"],
+                }
+            _rt_fixed_m4 = fixed_m4
+            traces = int(compiled_verify_bank.stats.get("traces", 0))
+            verify_traces = traces - _rt_traces
+            _rt_traces = traces
+        verify_route = event.get("verify_route") or "not_run"
+        verify_width = event.get("verify_width")
+        if verify_width is None:
+            verify_width = 0 if verify_route == "not_run" else None
+        commit_route = event.get("commit_route")
+        if not commit_route:
+            context_copy = event.get("context_copy") or {}
+            if event.get("capture_repair") == "route_pending_correction":
+                commit_route = "rebase_deferred"
+            elif context_copy.get("disabled"):
+                commit_route = "rollback_reforward"
+            elif context_copy.get("block"):
+                commit_route = (
+                    "capture_commit"
+                    if int(context_copy.get("accepted") or 0)
+                    < int(context_copy["block"])
+                    else "verify_retained"
+                )
+            elif verify_route != "not_run":
+                commit_route = "verify_retained"
+            else:
+                commit_route = "primary_only"
+        required = {
+            "verify_route": verify_route,
+            "commit_route": commit_route,
+            "verify_width": verify_width,
+            "accepted_depths": event.get("accepted_depths"),
+        }
+        incomplete = [key for key, value in required.items() if value is None]
+        route_tape.emit(
+            "route",
+            "round",
+            event.get("step"),
+            {
+                "depth": event.get("depth"),
+                "requested_depth": event.get("requested_depth"),
+                "verify_strategy": event.get("verify_strategy"),
+                "verify_core": event.get("verify_core"),
+                "draft_core": event.get("draft_core"),
+                **required,
+                "complete": not incomplete,
+                "incomplete_fields": incomplete,
+                "rejected_at_depth": event.get("rejected_at_depth"),
+                "bonus_token": event.get("bonus_token") is not None,
+                "drafts": [
+                    {
+                        "depth": d.get("depth"),
+                        "accepted": d.get("accepted"),
+                        "accept_probability": d.get("accept_probability"),
+                    }
+                    for d in (event.get("drafts") or [])
+                    if isinstance(d, dict)
+                ],
+                "timing_s": event.get("timing_s"),
+                "cache_offset": _cache_offset(cache),
+                "fallback_deltas": {k: v for k, v in deltas.items() if v},
+                # Compiled verify traces this round paid (MLX traces a new
+                # input-shape signature once per process), and the fixed-M4
+                # capacity change that caused one, when the bank grew.
+                "verify_traces": verify_traces,
+                "fixed_m4_capacity": capacity_transition,
+                "draft_core_error": event.get("draft_core_error"),
+                "context_copy": event.get("context_copy"),
+            },
+        )
+
     def own_live_output_leaf(value: Any) -> Any:
         nonlocal live_output_detach_events
         nonlocal live_output_detach_time_s
@@ -8363,16 +11925,71 @@ def generate_mtpk(
     if live_output_detach_enabled:
         logits, hidden = own_live_logits_hidden(logits, hidden)
 
+    def settle_mtp_history(mtp_cache) -> float:
+        """Schedule whatever the draft history cache still holds unevaluated.
+
+        The history is written in two places: a draft forward stages its
+        primary row in the committed history, and each round's commit
+        appends the verified rows (``MTPLX_LAZY_MTP_HISTORY_APPEND`` leaves
+        that append for the next draft, which reads the history and
+        evaluates it together with itself). Nothing guarantees such a
+        reader: a proposal served from the correction cache never reads the
+        draft that staged a row; a rejection under the capture commit leaves
+        the correction's row to the next round's draft, so its commit
+        appends nothing; and a context-copy round, a substituted draft and a
+        fresh draft cache append without evaluating the committed history. A
+        state rebase installs a cache whose prefill append is still lazy. Unread writes stack into one graph that keeps every
+        round's rows alive, and on a QSA draft head the Metal shared event of
+        each round that computed them; the session bank snapshots that graph
+        with the final state (#544).
+
+        Every history commit therefore starts here, whether or not it
+        appends anything, and the generation ends here: at most one round's
+        writes are pending at any time, and none leaves the generation
+        unscheduled. ``mx.async_eval`` returns once the work is handed to
+        the GPU, without an explicit wait (MLX itself may wait when its task
+        queue is full or memory is short); when a draft has already evaluated
+        the history nothing is left to schedule.
+        """
+
+        started_settle = time.perf_counter()
+        leaves = _history_state_arrays(mtp_cache)
+        if leaves:
+            mx.async_eval(*leaves)
+        return time.perf_counter() - started_settle
+
+    def settle_before_history_commit(mtp_cache, *, after_decode: bool) -> float:
+        """``settle_mtp_history`` for a commit, in the matching counter."""
+
+        nonlocal mtp_history_append_settle_time_s, mtp_history_final_settle_time_s
+        settled = settle_mtp_history(mtp_cache)
+        if after_decode:
+            mtp_history_final_settle_time_s += settled
+        else:
+            mtp_history_append_settle_time_s += settled
+        return settled
+
     def append_mtp_history(
         mtp_cache,
         hidden_states: mx.array,
         token_ids: list[int],
+        *,
+        after_decode: bool = False,
     ) -> float:
+        """Commit ``token_ids`` to the draft history, which may be none.
+
+        A commit with nothing to append still ends a round whose draft may
+        have staged a row nothing read, so it schedules the history too.
+        ``after_decode`` marks the final pending-token commit, which runs
+        after the measured decode window.
+        """
+
         nonlocal mtp_history_tokens_since_materialize, mtp_history_materialize_events
         nonlocal trace_mtp_history_append_nbytes, trace_accounting_time_s
         nonlocal mtp_history_live_appended
+        settled = settle_before_history_commit(mtp_cache, after_decode=after_decode)
         if not token_ids:
-            return 0.0
+            return settled
         if mtp_cache is mtp_history_cache:
             mtp_history_live_appended += len(token_ids)
         if trace.enabled:
@@ -8400,7 +12017,7 @@ def generate_mtpk(
         if force_eval:
             mtp_history_materialize_events += 1
             mtp_history_tokens_since_materialize = 0
-        return elapsed
+        return settled + elapsed
 
     def reconcile_mtp_indexer_history(
         mtp_cache,
@@ -8431,7 +12048,9 @@ def generate_mtpk(
         history_tokens = list(plan.reappend_tokens(committed_tokens))
         rows_needed = plan.authoritative_hidden_rows(len(committed_tokens))
         if not history_tokens:
-            return 0.0
+            # The draft staged every committed row; nothing is reappended,
+            # and the staged rows may be unread.
+            return append_mtp_history(mtp_cache, primary_hidden, [])
         if plan.primary_staged:
             history_hidden = authoritative_after_primary[:, :rows_needed, :]
         else:
@@ -8743,6 +12362,12 @@ def generate_mtpk(
             "trace_accounting_time_s": trace_accounting_time_s,
             "accepted_by_depth": list(accepted_by_depth),
             "drafted_by_depth": list(drafted_by_depth),
+            "verify_route": (compiled_verify_bank.last_dispatch_route()
+                             if compiled_verify_bank is not None else None),
+            "compiled_verify_calls": (compiled_verify_bank.stats["compiled_calls"]
+                                      if compiled_verify_bank is not None else None),
+            "eager_verify_calls": (compiled_verify_bank.stats["fallback_calls"]
+                                   if compiled_verify_bank is not None else None),
             "accept_probability_sum_by_depth": list(accept_probability_sum_by_depth),
             "draft_confidence_width_stops": draft_confidence_width_stops,
             "draft_confidence_sum_by_depth": list(draft_confidence_sum_by_depth),
@@ -8839,12 +12464,14 @@ def generate_mtpk(
     # ---- context-copy (prompt-lookup) drafting: always on (kill switch
     # MTPLX_CONTEXT_COPY=0); any temperature, no repetition penalties, on
     # capture-commit verify strategies ----
-    from .context_copy import (NgramIndex, block_for_ext,
+    from .context_copy import (JoinedTokens as _JoinedTokens, NgramIndex,
+                               block_for_ext,
                                context_copy_batched_enabled,
                                context_copy_block_k,
                                context_copy_enabled, context_copy_min_ext,
                                context_copy_ng_max, context_copy_ng_min,
                                context_copy_probation_k,
+                               ladder_widths as _ccopy_ladder_widths,
                                context_copy_target_prefix_enabled)
     # Temperature is supported through the same probability-ratio acceptance
     # as the MTP path: the copy block is a point-mass proposal, so a copied
@@ -8887,6 +12514,7 @@ def generate_mtpk(
     )
     ccopy_rounds = ccopy_drafted = ccopy_accepted = 0
     ccopy_probes = ccopy_blocks_accepted = ccopy_suspensions = 0
+    ccopy_capacity_growths = 0
     ccopy_disabled_reason = None
     if _ccopy_whole_moe_conflict:
         # Requested the target_prefix takeover but whole-MoE is installed:
@@ -8953,6 +12581,11 @@ def generate_mtpk(
     # (first observe gets the span since loop entry, later ones the span
     # since the previous observe) — real cycle cost, not inter-request gaps.
     _policy_cycle_started = time.perf_counter()
+    if isinstance(adaptive_policy, ExpectedValueDepthPolicy):
+        adaptive_policy.accepts_verify_cost = bool(
+            qwen4_fixed_m4_compiled_verify
+            and os.environ.get("MTPLX_ADAPTIVE_VERIFY_COST_FEEDBACK", "1") != "0"
+        )
     # Long-context fence for the trio defaults (#313/#315c1/#318): decided
     # once per request from the prompt length, stamped through to graphbank
     # for the paged-offsets read. Receipts in _trio_max_context's docstring.
@@ -9035,10 +12668,132 @@ def generate_mtpk(
         and callable(getattr(rt.model, "commit_verified_window", None))
         and callable(getattr(rt.model, "verify_capture_scope", None))
     )
+    # Compiled copy windows (MTPLX_FIXED_M4_COPY_WINDOWS=1, opt-in): the batched
+    # lane's full-length copy widths, replayed on the installed fixed-M4 bank
+    # instead of the eager forward (graphbank.replay_fixed_m4_copy_window).
+    # A partial accept must commit through the family capture-commit, which
+    # reads the captures the replay installs. Empty otherwise, and then every
+    # copy round runs the eager forward exactly as before.
+    _cb_compiled_widths = (
+        _ccopy_ladder_widths((ccopy_k, ccopy_probation_k))
+        if (
+            ccopy_active
+            and _ccopy_batched_lane
+            and family_capture_commit_active
+            and qwen4_fixed_m4_compiled_verify
+            and compiled_verify_bank is not None
+            and fixed_m4_copy_windows_enabled()
+        )
+        else frozenset()
+    )
     # Phase-3 QSA/MTP staging stays explicitly dark until the fused selector
     # and compiled indexer pass their deferred model/MTP gates.  The disabled
     # branch below preserves v2.10's original rollback/reappend behavior.
     qsa_mtp_precompute_active = qsa_mtp_precompute_enabled()
+    # MTPLX_QWEN4_DRAFT_K20_PRESCATTER (default off).  Claimed ONCE, here,
+    # after every request-invariant term it refuses on already exists.  The
+    # claim arms the FR-Spec head's compact-row stash and raises on an
+    # unsupported request instead of falling back, so the receipt below can
+    # only say `installed: True` when the pre-scatter selector really ran.
+    # The PR's float32 d3 and device K20 routes do not exist on this tree, so
+    # both are passed as absent.
+    _draft_k20_prescatter_plan = None
+    _draft_k20_prescatter_receipt: dict[str, object] = {"installed": False}
+    if _QWEN4_DRAFT_K20_PRESCATTER:
+        _draft_k20_prescatter_plan = _qwen4_draft_k20_prescatter_claim(
+            rt,
+            greedy_chain_enabled=_greedy_chain_eligible,
+            receipt=_draft_k20_prescatter_receipt,
+            draft_sampler=draft_sampler,
+            draft_core=draft_core,
+            target_prefix_verify=target_prefix_verify,
+            a3b_target_prefix_route=a3b_target_prefix_route,
+            pr391_route=None,
+            device_k20_route=None,
+            frspec_legacy_ids=_frspec_legacy_ids,
+            adaptive_width_policy=adaptive_width_policy,
+            combine_greedy_draft_read=combine_greedy_draft_read,
+            draft_confidence_needed=_draft_conf_needed,
+            draft_margin_threshold=draft_margin_threshold,
+            wants_policy_metrics=wants_policy_metrics,
+            correction_cache_enabled=bool(
+                online_correction_cache or prompt_correction_cache
+            ),
+            adapter_ensemble_q=adapter_ensemble_q,
+            mtp_topk_reranker=mtp_topk_reranker,
+            # The relaxed-tie draft reader is installed only for sampled
+            # drafts (temperature > 0 with a top-k), the same condition the
+            # cycle reader above resolves on; a greedy request under the
+            # family default MTPLX_QWEN4_RELAXED_DRAFT_TIES=1 runs the stock
+            # reader and can take the compact-row read (2026-09-03 W1: the
+            # runtime flag alone declined every request).
+            relaxed_draft_ties=bool(
+                getattr(rt, "qwen4_relaxed_draft_ties", False)
+            )
+            and draft_sampler.temperature > 0
+            and int(draft_sampler.top_k) > 0,
+            penalties_active=_penalties_active,
+            steer_active=bool(loop_guard) or thinking_guard is not None,
+        )
+        if _draft_k20_prescatter_plan is not None:
+            _draft_k20_prescatter_receipt = _draft_k20_prescatter_plan.to_dict()
+    # MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN: claimed once, from request-invariant
+    # terms only (the per-cycle ones stay in the loop, as for the greedy
+    # chain).  Every blocker is a routing answer: the stock serial reader runs.
+    _sampled_chain_plan = None
+    _sampled_chain_status = "off"
+    _sampled_chain_rounds = 0
+    _sampled_chain_cuts = 0
+    if _qwen4_sampled_chain.is_enabled():
+        _sampled_chain_blockers = [
+            _sc_name
+            for _sc_name, _sc_blocked in (
+                ("greedy_draft", draft_sampler.temperature <= 0),
+                ("greedy_target", sampler.temperature <= 0),
+                ("draft_core", draft_core != "stock"),
+                (
+                    "target_prefix_verify",
+                    a3b_target_prefix_route is not None or target_prefix_verify,
+                ),
+                ("constraint", constraint is not None),
+                ("draft_margin_threshold", draft_margin_threshold is not None),
+                (
+                    "draft_confidence",
+                    _draft_conf_needed or _draft_conf_width_threshold is not None,
+                ),
+                ("policy_metrics", bool(wants_policy_metrics)),
+                ("adaptive_policy", adaptive_policy is not None),
+                ("adaptive_width_policy", adaptive_width_policy is not None),
+                ("adaptive_dtemp", _dtemp_controller is not None),
+                ("mtp_corrector", mtp_corrector is not None),
+                ("topk_reranker", mtp_topk_reranker is not None),
+                ("adapter_ensemble", bool(adapter_ensemble_q)),
+                ("online_hidden", bool(online_hidden_enabled)),
+                (
+                    "correction_cache",
+                    bool(online_correction_cache or prompt_correction_cache),
+                ),
+                ("penalties", bool(_penalties_active)),
+                ("frspec_legacy", _frspec_legacy_ids is not None),
+                ("combined_greedy_read", bool(combine_greedy_draft_read)),
+                ("mtp_cache_policy", mtp_cache_policy != "persistent"),
+                (
+                    "mtp_history_policy",
+                    not _mtp_history_uses_committed_cache(mtp_history_policy),
+                ),
+                ("k20_prescatter_owns_read", _draft_k20_prescatter_plan is not None),
+            )
+            if _sc_blocked
+        ]
+        if _sampled_chain_blockers:
+            _sampled_chain_status = "declined:" + ",".join(_sampled_chain_blockers)
+        else:
+            _sampled_chain_plan, _sc_reason = _qwen4_sampled_chain.claim(
+                rt, draft_sampler
+            )
+            _sampled_chain_status = (
+                "installed" if _sampled_chain_plan is not None else f"declined:{_sc_reason}"
+            )
     while len(tokens) < max_tokens:
         if first_round_snapshot is None and step >= 1:
             # Top of iteration 2: the cumulative timers now hold exactly
@@ -9052,13 +12807,20 @@ def generate_mtpk(
                 "verify_calls": int(verify_calls),
                 "committed_tokens": len(tokens),
             }
-        repetition_result = _trim_repeated_suffix(tokens, repetition_config)
+        _policy_draft_before, _policy_verify_before = draft_time, verify_time
+        _policy_traces_before = (
+            compiled_verify_bank.stats["traces"]
+            if compiled_verify_bank is not None else 0
+        )
+        repetition_result = _trim_repeated_suffix(
+            tokens, repetition_config, repetition_long_cycle
+        )
         if repetition_result is not None:
             events.append(
                 {
                     "step": step,
                     "repetition_stop": {
-                        "reason": "exact_repeated_token_suffix",
+                        "reason": repetition_result.reason,
                         "block_tokens": repetition_result.block_tokens,
                         "repeats": repetition_result.repeats,
                         "trimmed_tokens": repetition_result.repeated_tokens,
@@ -9111,14 +12873,28 @@ def generate_mtpk(
             ):
                 append_event({"step": len(tokens), "constraint_stop": True})
                 break
+        if compiled_verify_bank is not None:
+            # Grow the fast path's bank for this round before anything of it
+            # runs. When the memory is not there even after the session bank
+            # gave way, the answer ends here with every committed token whole
+            # (finish_reason "length"), instead of failing mid-stream.
+            try:
+                compiled_verify_bank.reserve_fixed_m4_round(
+                    cache,
+                    committed_count=len(tokens) - (1 if pending_primary is not None else 0),
+                    copy_window=(1 + max(4, int(ccopy_k))) if ccopy_active else 0,
+                )
+            except FixedM4GrowthRefused as exc:
+                memory_stop = {**exc.receipt, "completion_tokens": len(tokens)}
+                append_event({"step": step, "memory_stop": memory_stop})
+                break
         primary_already_emitted = pending_primary is not None
         if pending_primary is None:
             primary_row = logits[0]
             if constraint is not None:
-                # The one guaranteed-progress mask site: every cycle's fresh
-                # position samples from the constrained target distribution.
-                # Speculative windows are handled by the legality clamp below
-                # instead of per-row masks (see #186 phase 3).
+                # Every cycle's fresh position samples from the constrained
+                # target distribution; the verify window below masks each of
+                # its rows the same way (mask_window_logits).
                 primary_row = constraint.mask_logits_row(primary_row)
             primary, _ = _sample_from_logits(
                 primary_row,
@@ -9134,6 +12910,12 @@ def generate_mtpk(
                 # touching the seed logits has just been paid. Passive read.
                 first_primary_sample_time_s = (
                     time.perf_counter() - decode_loop_entered_s
+                )
+            if first_token_logprobs_top_k is not None and not tokens:
+                # logits[0], not primary_row: the raw target distribution,
+                # before the grammar mask and sampler shaping.
+                first_logprobs = first_token_logprobs(
+                    logits[0], token_id=primary, top_k=first_token_logprobs_top_k
                 )
             tokens.append(primary)
             emit_new_tokens()
@@ -9216,7 +12998,23 @@ def generate_mtpk(
             event["mtp_topk_reranker"] = mtp_topk_reranker.to_dict()
         step += 1
         if len(tokens) >= max_tokens or _is_stop(primary, stop_token_ids):
-            append_event(event)
+            if stop_origin is None and _is_stop(primary, stop_token_ids):
+                stop_origin = "primary"
+            # The primary that ends the response here -- freshly sampled from
+            # the last row, or a deferred correction / bonus folded into this
+            # cycle -- has been COMMITTED but never FORWARDED: the verify that
+            # would have consumed it never runs. Re-arm it as the pending
+            # primary so the final-pending commit below extends the trunk
+            # cache (and the committed MTP history) by exactly this token.
+            # Without it the banked generation-final state is one token short
+            # of the prompt+tokens key the server files it under, and the
+            # next warm turn decodes as if this turn's terminator never
+            # existed; positions stay contiguous so nothing downstream can
+            # tell (three audits, 2026-09-07/08; the greedy deferred
+            # correction was the common trigger, temperature-0 agent clients
+            # such as Cline hit it every turn).
+            pending_primary = int(primary)
+            emit_round(event)
             emit_trace()
             break
 
@@ -9246,6 +13044,10 @@ def generate_mtpk(
                 mtp_history_cache = rt.make_mtp_cache()
                 mtp_history_live_resets += 1
                 mtp_history_live_appended = 0
+                # Dense-path image request: the fresh cache restarts at row
+                # 0 and will only ever hold rows past the prompt, where the
+                # stock rope is exactly the image-request rope. Not counted.
+                _dense_mrope_release_draft_head(_dense_mrope_request, None)
             mtp_cache = mtp_history_cache
             cycle_mtp_offset = _mtp_cache_offset(mtp_cache)
         else:
@@ -9321,7 +13123,7 @@ def generate_mtpk(
             if _cc_src_idx is None and len(tokens) >= ccopy_suspend_until:
                 ccopy_probes += 1
                 _cc_pos, _cc_ext = ccopy_index.find(
-                    prompt_ids + tokens, max_pos=len(prompt_ids)
+                    _JoinedTokens(prompt_ids, tokens), max_pos=len(prompt_ids)
                 )
                 if (
                     _cc_pos is not None
@@ -9343,7 +13145,7 @@ def generate_mtpk(
                     }
         # ---- context-copy round: verbatim block from context, no MTP compute this cycle ----
         if ccopy_active and _ccopy_capture_lane and cycle_depth >= 1 and len(tokens) >= ccopy_suspend_until:
-            _cc_hist = prompt_ids + tokens
+            _cc_hist = _JoinedTokens(prompt_ids, tokens)
             ccopy_probes += 1
             # Prompt-only contract: candidates whose continuation starts at the
             # prompt edge are dropped inside find() (the best VALID match wins),
@@ -9433,10 +13235,10 @@ def generate_mtpk(
                     _cc_stats_before = (
                         int(compiled_verify_bank.stats["traces"]),
                         int(compiled_verify_bank.stats["fallback_calls"]),
-                        dict(compiled_verify_bank.stats["fallback_reasons"]),
                     )
                 started_forward = time.perf_counter()
-                with attention_phase("decode_verify"):
+                with _decode_trunk_scope(vision_splice):
+                    event["verify_width"] = 1 + len(_cc_block)
                     if _cc_bank_route:
                         # Native-length dispatch; the bank's extended window
                         # accepts T up to MTPLX_CCOPY_BANK_MAX_LEN and falls
@@ -9450,9 +13252,29 @@ def generate_mtpk(
                                 return_hidden=True,
                                 hidden_variant=base_hidden_variant,
                                 extended_window=True,
+                                committed_count=len(tokens) - 1,
                             )
                         )
+                        event["verify_route"] = (
+                            compiled_verify_bank.last_dispatch_route("ccopy_bank")
+                        )
                     else:
+                        event["verify_route"] = "ccopy_block"
+                        if compiled_verify_bank is not None:
+                            compiled_verify_bank.reserve_fixed_m4_window(
+                                cache,
+                                committed_count=len(tokens) - 1,
+                                window_tokens=_cc_T,
+                            )
+                        # Generic (non fixed-M4) banks reserve nothing for a
+                        # copy window; grow their fixed buffers before the
+                        # forward builds its mask. Without this a block that
+                        # straddled the growth edge lost its rows past the
+                        # end (functional clamp) or failed the write.
+                        _cc_grown = ensure_eager_window_capacity(cache, _cc_T)
+                        if _cc_grown:
+                            ccopy_capacity_growths += 1
+                            event["ccopy_capacity_growth"] = int(_cc_grown)
                         _cc_logits, _cc_hidden, _cc_captures = rt.forward_ar_capture(
                             mx.array([[primary] + _cc_block]),
                             cache=cache,
@@ -9460,11 +13282,19 @@ def generate_mtpk(
                             hidden_variant=base_hidden_variant,
                             capture_backend=verify_core_backend,
                         )
+                # Masked copy for acceptance only; the raw rows stay in
+                # _cc_logits for the row kept below (see accept_logits in the
+                # MTP verify window).
+                _cc_accept = (
+                    constraint.mask_window_logits(_cc_logits, _cc_block)
+                    if constraint is not None
+                    else _cc_logits
+                )
                 _cc_t_build = time.perf_counter()
                 if sampler.temperature <= 0:
-                    _cc_g = [int(x) for x in mx.argmax(_cc_logits[0], axis=-1).tolist()]
+                    _cc_g = [int(x) for x in mx.argmax(_cc_accept[0], axis=-1).tolist()]
                 else:
-                    mx.eval(_cc_logits)
+                    mx.eval(_cc_accept)
                 _cc_t_eval = time.perf_counter()
                 elapsed_verify = time.perf_counter() - started_forward
                 verify_forward_time += elapsed_verify
@@ -9487,32 +13317,9 @@ def generate_mtpk(
                     # renormalized). Identical probability-ratio contract to
                     # the MTP verify path: the emitted stream follows the
                     # target sampling distribution exactly at any temperature.
-                    _cc_nacc = 0
-                    _cc_vocab = int(_cc_logits.shape[-1])
-                    for _cc_i, _cc_d in enumerate(_cc_block):
-                        _cc_target_p = _distribution_from_mlx_logits(
-                            _cc_logits[0, _cc_i],
-                            sampler,
-                            token_counts=None,
-                        )
-                        _cc_draft_q = SparseDistribution(
-                            np.array([int(_cc_d)], dtype=np.int64),
-                            np.array([1.0], dtype=np.float64),
-                            _cc_vocab,
-                        )
-                        _cc_accept_prob = compute_acceptance_probability(
-                            _cc_target_p, _cc_draft_q, int(_cc_d)
-                        )
-                        if float(rng.random()) <= _cc_accept_prob:
-                            _cc_nacc += 1
-                            continue
-                        _cc_correction = int(
-                            sample_from_distribution(
-                                residual_distribution(_cc_target_p, _cc_draft_q),
-                                rng,
-                            )
-                        )
-                        break
+                    _cc_nacc, _cc_correction = _point_mass_block_accept(
+                        _cc_accept[0], _cc_block, sampler, rng
+                    )
                 # An accepted stop token ends the response: never accept, commit,
                 # or select state past it (mirrors the MTP acceptance loop's stop
                 # break). Every downstream boundary — capture-commit trim, the
@@ -9551,16 +13358,9 @@ def generate_mtpk(
                         ) > 0
                         _cc_fb_reason = "-"
                         if _cc_fell_back:
-                            _cc_after = compiled_verify_bank.stats[
-                                "fallback_reasons"
-                            ]
-                            _cc_fb_reason = ",".join(
-                                sorted(
-                                    reason
-                                    for reason, count in _cc_after.items()
-                                    if count > _cc_stats_before[2].get(reason, 0)
-                                )
-                            ) or "-"
+                            _cc_fb_reason = (
+                                compiled_verify_bank.last_fallback_reason or "-"
+                            )
                         _cc_route = (
                             f"bank_eager:{_cc_fb_reason}"
                             if _cc_fell_back
@@ -9590,7 +13390,7 @@ def generate_mtpk(
                     rollback_after_verify(cache, _cc_before, verified_tokens=_cc_T)
                     rollback_time += time.perf_counter() - started_rollback
                     started = time.perf_counter()
-                    with attention_phase("decode_verify"):
+                    with _decode_trunk_scope(vision_splice):
                         _cc_l2, _cc_h2 = rt.forward_ar(
                             mx.array([[primary]]),
                             cache=cache,
@@ -9604,7 +13404,7 @@ def generate_mtpk(
                     ccopy_active = False
                     ccopy_disabled_reason = "no_per_position_commit"
                     event["context_copy"] = {"disabled": "no_per_position_commit"}
-                    append_event(event)
+                    emit_round(event)
                     continue
                 _cc_round_pos = len(tokens)
                 _cc_acc = _cc_block[:_cc_nacc]
@@ -9614,13 +13414,15 @@ def generate_mtpk(
                     _cc_acc = _cc_acc[:_cc_stop_idx + 1]
                 tokens.extend(_cc_acc)
                 _cc_finished = _cc_stop_idx is not None
+                if _cc_finished:
+                    stop_origin = "context_copy"
                 if constraint is not None and _cc_correction is not None and (
                     constraint.validate_prefix([*_cc_acc, int(_cc_correction)])
                     != len(_cc_acc) + 1
                 ):
-                    # Grammar-illegal residual: drop it; the next cycle's
-                    # masked primary resamples the position, which preserves
-                    # the masked target law exactly.
+                    # Backstop (the copy rows are masked, so the residual is
+                    # legal): drop an illegal one; the next cycle's masked
+                    # primary resamples the position.
                     _cc_correction = None
                 if _cc_correction is not None and not _cc_finished:
                     # Exactness requires the rejected position's token to be
@@ -9633,6 +13435,7 @@ def generate_mtpk(
                     pending_primary = int(_cc_correction)
                     if _is_stop(int(_cc_correction), stop_token_ids):
                         _cc_finished = True
+                        stop_origin = "residual_correction"
                 ccopy_rounds += 1
                 ccopy_drafted += len(_cc_block)
                 ccopy_accepted += _cc_nacc
@@ -9650,6 +13453,7 @@ def generate_mtpk(
                     ccopy_backoff = min(ccopy_backoff * 2, 4096)
                     ccopy_ema, ccopy_seen = 0.5, 0
                     ccopy_suspensions += 1
+                event["accepted_depths"] = int(_cc_nacc)
                 event["context_copy"] = {
                     "block": len(_cc_block),
                     "accepted": _cc_nacc,
@@ -9678,7 +13482,7 @@ def generate_mtpk(
                     )
                 logits = _cc_logits[:, _cc_m - 1, :]
                 hidden = _cc_hidden[:, _cc_m - 1:_cc_m, :]
-                append_event(event)
+                emit_round(event)
                 emit_new_tokens()
                 if _cc_finished:
                     break
@@ -9699,7 +13503,7 @@ def generate_mtpk(
             and cycle_depth >= 1
             and len(tokens) >= ccopy_suspend_until
         ):
-            _cb_hist = prompt_ids + tokens
+            _cb_hist = _JoinedTokens(prompt_ids, tokens)
             ccopy_probes += 1
             _cb_pos, _cb_ext = ccopy_index.find(_cb_hist, max_pos=len(prompt_ids))
             _cb_block: list[int] = []
@@ -9719,6 +13523,23 @@ def generate_mtpk(
                     _cb_block = _cb_block[: constraint.validate_prefix(_cb_block)]
             if _cb_block:
                 _cb_T = 1 + len(_cb_block)
+                if compiled_verify_bank is not None:
+                    try:
+                        compiled_verify_bank.reserve_fixed_m4_window(
+                            cache,
+                            committed_count=len(tokens) - 1,
+                            window_tokens=_cb_T,
+                        )
+                    except FixedM4GrowthRefused as exc:
+                        # The primary was emitted, but no row of this copy
+                        # window has run. The round's existing grant holds
+                        # this one token: let final capture commit it before
+                        # handing the conversation back to the session bank.
+                        pending_primary = int(primary)
+                        memory_stop = {**exc.receipt, "completion_tokens": len(tokens)}
+                        event["memory_stop"] = memory_stop
+                        emit_round(event)
+                        break
                 if qsa_mtp_precompute_active:
                     started_indexer_stage = time.perf_counter()
                     target_indexer_plans = precompute_and_stage_qsa_replay_caches(
@@ -9746,23 +13567,67 @@ def generate_mtpk(
                     if family_capture_commit_active
                     else contextlib.nullcontext()
                 )
+                # The QSA window was reserved before staging the copy. Grow
+                # any remaining dense buffers before the forward too: a
+                # restored entry may carry only its step rounding as slack.
+                _cb_grown = ensure_eager_window_capacity(cache, _cb_T)
+                if _cb_grown:
+                    ccopy_capacity_growths += 1
+                    event["ccopy_capacity_growth"] = int(_cb_grown)
                 started_forward = time.perf_counter()
+                _cb_ids = mx.array([[int(primary), *_cb_block]])
                 with (
-                    attention_phase("decode_verify"),
+                    _decode_trunk_scope(vision_splice),
                     model_forward_kind("target_verify"),
                     _cb_scope,
                 ):
-                    _cb_logits, _cb_hidden = rt.forward_ar(
-                        mx.array([[int(primary), *_cb_block]]),
-                        cache=cache,
-                        return_hidden=True,
-                        hidden_variant=base_hidden_variant,
+                    # A full-length block replays on the fixed-M4 bank when
+                    # compiled copy windows are on; None is the eager forward.
+                    _cb_compiled = (
+                        compiled_verify_bank.replay_fixed_m4_copy_window(
+                            _cb_ids,
+                            widths=_cb_compiled_widths,
+                            host_input_ids=[int(primary), *_cb_block],
+                            completion_tokens=tokens,
+                            committed_count=len(tokens) - 1,
+                            cache=cache,
+                        )
+                        if _cb_compiled_widths
+                        else None
                     )
+                    if _cb_compiled is not None:
+                        _cb_logits, _cb_hidden = _cb_compiled
+                    else:
+                        _cb_logits, _cb_hidden = rt.forward_ar(
+                            _cb_ids,
+                            cache=cache,
+                            return_hidden=True,
+                            hidden_variant=base_hidden_variant,
+                        )
+                        _note_demotion("copy_round_eager", _COPY_ROUND_EAGER_REASON)
+                # Masked copy for acceptance only; the raw rows stay in
+                # _cb_logits for the row kept below (see accept_logits in the
+                # MTP verify window).
+                _cb_accept = (
+                    constraint.mask_window_logits(_cb_logits, _cb_block)
+                    if constraint is not None
+                    else _cb_logits
+                )
                 if sampler.temperature <= 0:
-                    _cb_g = [int(x) for x in mx.argmax(_cb_logits[0], axis=-1).tolist()]
+                    _cb_g = [int(x) for x in mx.argmax(_cb_accept[0], axis=-1).tolist()]
                 else:
-                    mx.eval(_cb_logits)
+                    mx.eval(_cb_accept)
                 elapsed_verify = time.perf_counter() - started_forward
+                # Route Tape: the batched-lane copy block is a verify round like any other;
+                # it carries the block width so the census reads the copy lane's rounds.
+                # A compiled copy window reports the bank's compiled block route.
+                event["verify_route"] = (
+                    compiled_verify_bank.last_dispatch_route("ccopy_bank")
+                    if _cb_compiled is not None
+                    else "ccopy_block"
+                )
+                event["verify_width"] = int(_cb_T)
+                _add_timing(event, "verify_forward", elapsed_verify)
                 verify_forward_time += elapsed_verify
                 verify_time += elapsed_verify
                 target_time += elapsed_verify
@@ -9776,32 +13641,9 @@ def generate_mtpk(
                         else:
                             break
                 else:
-                    _cb_nacc = 0
-                    _cb_vocab = int(_cb_logits.shape[-1])
-                    for _cb_i, _cb_d in enumerate(_cb_block):
-                        _cb_target_p = _distribution_from_mlx_logits(
-                            _cb_logits[0, _cb_i],
-                            sampler,
-                            token_counts=None,
-                        )
-                        _cb_draft_q = SparseDistribution(
-                            np.array([int(_cb_d)], dtype=np.int64),
-                            np.array([1.0], dtype=np.float64),
-                            _cb_vocab,
-                        )
-                        _cb_accept_prob = compute_acceptance_probability(
-                            _cb_target_p, _cb_draft_q, int(_cb_d)
-                        )
-                        if float(rng.random()) <= _cb_accept_prob:
-                            _cb_nacc += 1
-                            continue
-                        _cb_correction = int(
-                            sample_from_distribution(
-                                residual_distribution(_cb_target_p, _cb_draft_q),
-                                rng,
-                            )
-                        )
-                        break
+                    _cb_nacc, _cb_correction = _point_mass_block_accept(
+                        _cb_accept[0], _cb_block, sampler, rng
+                    )
                 for _cb_i in range(_cb_nacc):
                     if _is_stop(int(_cb_block[_cb_i]), stop_token_ids):
                         _cb_nacc = _cb_i + 1
@@ -9839,7 +13681,7 @@ def generate_mtpk(
                     rollback_after_verify(cache, _cb_before, verified_tokens=_cb_T)
                     rollback_time += time.perf_counter() - started_rollback
                     started = time.perf_counter()
-                    with attention_phase("decode_verify"):
+                    with _decode_trunk_scope(vision_splice):
                         _cb_l2, _cb_h2 = rt.forward_ar(
                             mx.array([[primary]]),
                             cache=cache,
@@ -9853,10 +13695,11 @@ def generate_mtpk(
                     ccopy_active = False
                     ccopy_disabled_reason = "no_per_position_commit"
                     event["context_copy"] = {"disabled": "no_per_position_commit"}
-                    append_event(event)
+                    emit_round(event)
                     continue
                 _cb_round_pos = len(tokens)
                 _cb_acc = _cb_block[:_cb_nacc]
+                event["accepted_depths"] = int(_cb_nacc)
                 _cb_stop_idx = next(
                     (
                         i
@@ -9869,6 +13712,8 @@ def generate_mtpk(
                     _cb_acc = _cb_acc[: _cb_stop_idx + 1]
                 tokens.extend(_cb_acc)
                 _cb_finished = _cb_stop_idx is not None
+                if _cb_finished:
+                    stop_origin = "context_copy"
                 if constraint is not None and _cb_correction is not None and (
                     constraint.validate_prefix([*_cb_acc, int(_cb_correction)])
                     != len(_cb_acc) + 1
@@ -9880,6 +13725,7 @@ def generate_mtpk(
                     pending_primary = int(_cb_correction)
                     if _is_stop(int(_cb_correction), stop_token_ids):
                         _cb_finished = True
+                        stop_origin = "residual_correction"
                 ccopy_rounds += 1
                 ccopy_drafted += len(_cb_block)
                 ccopy_accepted += _cb_nacc
@@ -9915,7 +13761,7 @@ def generate_mtpk(
                     )
                 logits = _cb_logits[:, _cb_m - 1, :]
                 hidden = _cb_hidden[:, _cb_m - 1 : _cb_m, :]
-                append_event(event)
+                emit_round(event)
                 emit_new_tokens()
                 if _cb_finished:
                     break
@@ -9963,6 +13809,7 @@ def generate_mtpk(
                         draft_hidden,
                         mx.array([[primary]]),
                         mtp_hidden_variant=mtp_hidden_variant,
+                        rope_delta=_dense_draft_rope_delta(_dense_mrope_request),
                     )
                     elapsed_compile = time.perf_counter() - compile_started
                     device_d2_compile_time += elapsed_compile
@@ -10042,6 +13889,7 @@ def generate_mtpk(
                     draft_hidden,
                     mx.array([[primary]]),
                     mtp_hidden_variant=mtp_hidden_variant,
+                    rope_delta=_dense_draft_rope_delta(_dense_mrope_request),
                 )
             _k2_drafts = _run_device_d2_draft_core(
                 compiled_k2_d2_core, draft_hidden, int(primary)
@@ -10138,6 +13986,7 @@ def generate_mtpk(
                             mtp_cache=mtp_cache,
                             draft_sampler=draft_sampler,
                             seed=int(rng.integers(0, 2**31 - 1)),
+                            rope_delta=_dense_draft_rope_delta(_dense_mrope_request),
                         )
                         elapsed_compile = time.perf_counter() - compile_started
                         device_core_compile_time += elapsed_compile
@@ -10206,6 +14055,203 @@ def generate_mtpk(
         # knob may default on. Duplicates ~40 lines of the stock loop below —
         # keep the two in sync (and see the stock loop's own comment).
         _greedy_chain_used = False
+        # Sampled on-device draft chain (MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN): the
+        # device predicts each depth's host draw so the next depth chains
+        # without a sync; one eval per round, then the host re-derives every
+        # distribution and pick with the serial reader's own arithmetic and
+        # the uniforms it drew before the round.  A prediction the host does
+        # not confirm cuts the chain at that depth (MTP cache rolled back to
+        # the recorded offset) and the rest of the round runs serially on the
+        # already drawn uniforms, so tokens, proposals and the generator
+        # stream are those of the serial compact-row reader for every seed.
+        # See mtplx/qwen4_draft_device_chain.py.
+        _sampled_chain_next_depth = 0
+        if (
+            _sampled_chain_plan is not None
+            and not used_device_core
+            and cycle_depth > 0
+            and _cc_draft_source_token is None
+            and not _steer_active
+            and mtp_cache is not None
+        ):
+            _sc_started = time.perf_counter()
+            _sc_pipeline = _qwen4_sampled_chain.pipeline_enabled()
+            # Only the fixed-M4 replay opens with a host row gather to warm.
+            _sc_prefetch = (
+                getattr(compiled_verify_bank, "prefetch_fixed_m4_aux", None)
+                if _sc_pipeline and qwen4_fixed_m4_compiled_verify
+                else None
+            )
+            _sc_uniforms = [float(rng.random()) for _ in range(cycle_depth)]
+            _sc_tok = mx.array([[int(next_token)]])
+            _sc_hidden = draft_hidden
+            _sc_supports: list[tuple[mx.array, mx.array, mx.array]] = []
+            _sc_predicted: list[mx.array] = []
+            _sc_hiddens: list[mx.array] = []
+            _sc_offsets: list[int | None] = []
+            _sc_cache_offsets: list[int] = []
+            for _sc_depth in range(cycle_depth):
+                _sc_cache_offsets.append(_mtp_cache_offset(mtp_cache))
+                _sc_offset = mtp_position_offset_for_cache(mtp_cache)
+                _sc_offsets.append(_sc_offset)
+                _sc_logits, _sc_hidden_next = rt.draft_mtp(
+                    _sc_hidden,
+                    _sc_tok,
+                    mtp_cache=mtp_cache,
+                    return_hidden=True,
+                    mtp_hidden_variant=mtp_hidden_variant,
+                    mtp_depth=_sc_depth + 1,
+                    position_offset=_sc_offset,
+                )
+                _sc_support = _qwen4_sampled_chain.device_support(
+                    _sampled_chain_plan, _sc_logits
+                )
+                _sc_token = _qwen4_sampled_chain.device_predict(
+                    _sampled_chain_plan,
+                    *_sc_support,
+                    mx.array(_sc_uniforms[_sc_depth], dtype=mx.float32),
+                )
+                _sc_supports.append(_sc_support)
+                _sc_predicted.append(_sc_token)
+                _sc_tok = _sc_token.reshape(1, 1).astype(mx.int32)
+                _sc_hidden = _sc_hidden_next[:, -1:, :]
+                _sc_hiddens.append(_sc_hidden)
+                if _sc_pipeline:
+                    # Hand this depth to the GPU now; the next depth is built
+                    # while it runs.
+                    mx.async_eval(*_sc_support, _sc_token, _sc_hidden)
+            _sc_window = [int(next_token)]
+            if _sc_pipeline:
+                # The verify window opens with the primary, known already:
+                # warm its n-gram rows under the GPU's draft steps.
+                if _sc_prefetch is not None:
+                    _sc_prefetch(
+                        _sc_window,
+                        completion_tokens=tokens,
+                        committed_count=len(tokens) - 1,
+                    )
+            else:
+                _eval(
+                    *[_sc_array for _sc_s in _sc_supports for _sc_array in _sc_s],
+                    *_sc_predicted,
+                    _sc_hidden,
+                )
+            _sc_source = int(next_token)
+            _sc_cut = False
+            for _sc_depth in range(cycle_depth):
+                if _sc_pipeline:
+                    # Wait for this depth only; later depths keep running.
+                    _eval(*_sc_supports[_sc_depth], _sc_predicted[_sc_depth])
+                _sc_local, _sc_vals, _sc_probs = _sc_supports[_sc_depth]
+                _sc_q = _qwen4_sampled_chain.host_distribution(
+                    _sampled_chain_plan,
+                    np.asarray(_sc_local),
+                    np.asarray(_sc_vals),
+                    np.asarray(_sc_probs),
+                )
+                if _sc_q is None:
+                    # No finite positive mass: the same hard failure the
+                    # serial reader raises, never a guessed token.
+                    raise non_finite_logits_error(
+                        np.asarray(_sc_probs), "sampled draft chain"
+                    )
+                _sc_host_token = _qwen4_sampled_chain.host_pick(
+                    _sc_q, _sc_uniforms[_sc_depth]
+                )
+                draft_tokens.append(_sc_host_token)
+                draft_probs.append(_sc_q)
+                draft_hidden_for_update.append(_sc_hiddens[_sc_depth])
+                draft_hidden_update_keys.append(
+                    (_sc_depth + 1, _sc_source)
+                    if online_hidden_corrector_key == "token"
+                    else _sc_depth + 1
+                )
+                drafted += 1
+                drafted_by_depth[_sc_depth] += 1
+                _sc_event = {
+                    "depth": _sc_depth + 1,
+                    "token": int(_sc_host_token),
+                    "timing_s": {"draft": 0.0},
+                    "mtp_corrector": None,
+                    "draft_core": "sampled-chain",
+                }
+                if _sc_offsets[_sc_depth] is not None:
+                    _sc_event["position_offset"] = int(_sc_offsets[_sc_depth])
+                event["drafts"].append(_sc_event)
+                draft_hidden = _sc_hiddens[_sc_depth]
+                next_token = _sc_host_token
+                _sc_source = int(_sc_host_token)
+                _sampled_chain_next_depth = _sc_depth + 1
+                if _sc_pipeline and _sc_prefetch is not None:
+                    _sc_window.append(int(_sc_host_token))
+                    _sc_prefetch(
+                        _sc_window,
+                        completion_tokens=tokens,
+                        committed_count=len(tokens) - 1,
+                    )
+                if _sc_host_token != int(_sc_predicted[_sc_depth].item()):
+                    # Every later forward consumed the device's token, not
+                    # this one: drop their MTP-cache rows and finish serially.
+                    if _sc_depth + 1 < cycle_depth:
+                        _rollback_mtp_cache(
+                            mtp_cache, _sc_cache_offsets[_sc_depth + 1]
+                        )
+                    _sc_cut = True
+                    break
+            if _sc_pipeline and not _sc_cut:
+                _eval(_sc_hidden)
+            if _sc_cut:
+                _sampled_chain_cuts += 1
+                event["sampled_chain_cut_depth"] = _sampled_chain_next_depth + 1
+                while _sampled_chain_next_depth < cycle_depth:
+                    _sc_depth = _sampled_chain_next_depth
+                    _sc_offset = mtp_position_offset_for_cache(mtp_cache)
+                    _sc_logits, _sc_hidden_next = rt.draft_mtp(
+                        draft_hidden,
+                        mx.array([[int(next_token)]]),
+                        mtp_cache=mtp_cache,
+                        return_hidden=True,
+                        mtp_hidden_variant=mtp_hidden_variant,
+                        mtp_depth=_sc_depth + 1,
+                        position_offset=_sc_offset,
+                    )
+                    _sc_host_token, _sc_q = _qwen4_sampled_chain.serial_read(
+                        _sampled_chain_plan, _sc_logits, _sc_uniforms[_sc_depth]
+                    )
+                    if _sc_q is None:
+                        raise non_finite_logits_error(
+                            np.zeros(1), "sampled draft chain (serial tail)"
+                        )
+                    _sc_source = int(next_token)
+                    draft_tokens.append(_sc_host_token)
+                    draft_probs.append(_sc_q)
+                    draft_hidden = _sc_hidden_next[:, -1:, :]
+                    draft_hidden_for_update.append(draft_hidden)
+                    draft_hidden_update_keys.append(
+                        (_sc_depth + 1, _sc_source)
+                        if online_hidden_corrector_key == "token"
+                        else _sc_depth + 1
+                    )
+                    drafted += 1
+                    drafted_by_depth[_sc_depth] += 1
+                    _sc_event = {
+                        "depth": _sc_depth + 1,
+                        "token": int(_sc_host_token),
+                        "timing_s": {"draft": 0.0},
+                        "mtp_corrector": None,
+                        "draft_core": "sampled-chain-serial",
+                    }
+                    if _sc_offset is not None:
+                        _sc_event["position_offset"] = int(_sc_offset)
+                    event["drafts"].append(_sc_event)
+                    next_token = _sc_host_token
+                    _sampled_chain_next_depth = _sc_depth + 1
+            _sc_elapsed = time.perf_counter() - _sc_started
+            draft_time += _sc_elapsed
+            if event["drafts"]:
+                event["drafts"][-1]["timing_s"]["draft"] = _sc_elapsed
+            _sampled_chain_rounds += 1
+            _greedy_chain_used = _sampled_chain_next_depth >= cycle_depth
         if (
             _greedy_chain_eligible
             and not used_device_core
@@ -10232,15 +14278,38 @@ def generate_mtpk(
                     mtp_depth=_chain_depth + 1,
                     position_offset=_chain_offset,
                 )
-                _chain_row = _chain_logits[:, -1, :][0]
-                _chain_arg = mx.argmax(_chain_row, axis=-1)
-                _chain_pending.append(_chain_arg)
-                if _draft_conf_trace:
-                    # Greedy: max(row) IS the drafted token's logit, so this
-                    # is p(drafted) without a gather. Lazy — rides the eval.
-                    _chain_conf_pending.append(
-                        mx.exp(mx.max(_chain_row) - mx.logsumexp(_chain_row))
+                if _draft_k20_prescatter_plan is not None:
+                    # MTPLX_QWEN4_DRAFT_K20_PRESCATTER on the greedy chain:
+                    # the same argmax (and the same traced confidence) taken
+                    # over the FR-Spec head's 65,536-row PRE-scatter output,
+                    # with the winning local row mapped to its real token id
+                    # by one device `mx.take` through the strictly ascending
+                    # ranked table. Same token, same tie-break - the proof is
+                    # in `qwen4_draft_k20_prescatter.greedy_chain_step`. Both
+                    # arrays stay unevaluated, so this still costs the one
+                    # `_eval` below and the 248,320-lane scatter behind
+                    # `_chain_logits` is built and dropped, never run.
+                    _chain_arg, _chain_conf = (
+                        _qwen4_draft_k20_prescatter_greedy_step(
+                            _draft_k20_prescatter_plan,
+                            _chain_logits,
+                            want_confidence=_draft_conf_trace,
+                        )
                     )
+                    _chain_pending.append(_chain_arg)
+                    if _chain_conf is not None:
+                        _chain_conf_pending.append(_chain_conf)
+                else:
+                    _chain_row = _chain_logits[:, -1, :][0]
+                    _chain_arg = mx.argmax(_chain_row, axis=-1)
+                    _chain_pending.append(_chain_arg)
+                    if _draft_conf_trace:
+                        # Greedy: max(row) IS the drafted token's logit, so
+                        # this is p(drafted) without a gather. Lazy - rides
+                        # the eval.
+                        _chain_conf_pending.append(
+                            mx.exp(mx.max(_chain_row) - mx.logsumexp(_chain_row))
+                        )
                 _chain_tok = _chain_arg.reshape(1, 1).astype(mx.int32)
                 _chain_hidden = _chain_hidden_next[:, -1:, :]
                 draft_hidden_for_update.append(_chain_hidden)
@@ -10492,6 +14561,18 @@ def generate_mtpk(
                     if prepared_greedy_draft is not None:
                         draft_token, draft_q = prepared_greedy_draft
                         greedy_confidence_token_reuses += 1
+                    elif _draft_k20_prescatter_plan is not None:
+                        # MTPLX_QWEN4_DRAFT_K20_PRESCATTER: the same read the
+                        # fixed-width reader does, on the FR-Spec head's
+                        # compact row.  `draft_logits` is never evaluated on
+                        # this branch, so the scatter behind it is never run.
+                        draft_token, draft_q = _qwen4_draft_k20_prescatter_read(
+                            _draft_k20_prescatter_plan,
+                            draft_logits,
+                            draft_sampler,
+                            rng,
+                            need_distribution=need_draft_distribution,
+                        )
                     else:
                         draft_token, draft_q, adaptive_width_stop = cycle_draft_reader(
                             draft_logits,
@@ -10675,7 +14756,13 @@ def generate_mtpk(
 
         before_verify = None
         if a3b_target_prefix_route is None:
-            if _skip_verify_snapshot():
+            # The family capture lane commits by replaying the GDN recurrences
+            # from the pre-verify snapshot (commit_verified_window), so it needs
+            # that snapshot regardless of MTPLX_SKIP_VERIFY_SNAPSHOT -- the same
+            # rule the block round applies above. The lazy snapshot is
+            # zero-copy, so honouring the skip here only removes the commit's
+            # input and forces the rollback + re-forward fallback.
+            if _skip_verify_snapshot() and not family_capture_commit_active:
                 event["snapshot"] = "skipped_capture_commit_required"
             else:
                 started = time.perf_counter()
@@ -10742,6 +14829,7 @@ def generate_mtpk(
             )
             verified_token_count = len(verify_input)
             verify_input_array = mx.array([verify_input])
+        event["verify_width"] = int(verified_token_count)
         if lazy_bonus_verify:
             lazy_bonus_verify_calls += 1
         event["lazy_bonus_verify"] = {
@@ -10785,17 +14873,17 @@ def generate_mtpk(
             else contextlib.nullcontext()
         )
         with (
-            attention_phase("decode_verify"),
+            # The verify phase and, for an image request, its positions:
+            # decode-time trunk forwards rope at sequence_index + mrope delta
+            # (equal axes past the prompt table). Every other trunk forward
+            # of this loop enters the same scope.
+            _decode_trunk_scope(vision_splice),
             model_forward_kind("target_verify"),
             # Greedy exactness contract: at t<=0 the verify forward must use
             # stock matmuls so MTP argmax matches AR argmax at near-ties (the
             # vk/nax lanes are ~6e-3 off stock, flip band ~1.6e-2 measured
             # 2026-08-29). Sampled requests keep the fast kernels.
             exact_verify(sampler.temperature <= 0),
-            # Vision requests: decode-time trunk forwards rope at
-            # sequence_index + mrope delta (equal axes past the prompt
-            # table). Nullcontext for text requests.
-            _vision_rope_scope_for(vision_splice),
             family_capture_scope,
         ):
             if verify_strategy in {"capture_commit", "graphbank_capture_commit"}:
@@ -10806,9 +14894,14 @@ def generate_mtpk(
                             cache=cache,
                             return_hidden=True,
                             hidden_variant=base_hidden_variant,
+                            committed_count=len(tokens) - 1,
                         )
                     )
+                    event["verify_route"] = (
+                        compiled_verify_bank.last_dispatch_route("compiled_bank")
+                    )
                 elif graphbank is not None:
+                    event["verify_route"] = "graphbank"
                     verify_logits, verify_hidden, captures = (
                         graphbank.forward_ar_capture(
                             verify_input_array,
@@ -10818,6 +14911,7 @@ def generate_mtpk(
                         )
                     )
                 else:
+                    event["verify_route"] = "eager_capture"
                     capture_forward = capture_forward_routes[len(draft_tokens) - 1]
                     verify_logits, verify_hidden, captures = capture_forward(
                         verify_input_array,
@@ -10831,6 +14925,7 @@ def generate_mtpk(
                 # (post-row-0, post-row-1); the accept loop picks which one the
                 # next cycle rebases from after a d1 or d2 reject.
                 if a3b_rebase_state is not None:
+                    event["verify_route"] = "a3b_m3_rebased"
                     (
                         verify_logits,
                         verify_hidden,
@@ -10841,6 +14936,7 @@ def generate_mtpk(
                     )
                     a3b_rebase_state = None
                 else:
+                    event["verify_route"] = "a3b_m3"
                     (
                         verify_logits,
                         verify_hidden,
@@ -10855,6 +14951,7 @@ def generate_mtpk(
                     # this cycle's primary and the verify runs from the
                     # stashed post-primary state of the cycle that rejected
                     # it -- the repair_m1 forward never happens.
+                    event["verify_route"] = "a3b_m2_rebased"
                     verify_logits, verify_hidden, a3b_primary_state = (
                         a3b_target_prefix_route.verify_m2_rebased(
                             verify_input_array, a3b_rebase_state
@@ -10862,9 +14959,29 @@ def generate_mtpk(
                     )
                     a3b_rebase_state = None
                 else:
+                    event["verify_route"] = "a3b_m2"
                     verify_logits, verify_hidden, a3b_primary_state = (
                         a3b_target_prefix_route.verify_m2(verify_input_array)
                     )
+            elif (
+                qwen4_fixed_m4_compiled_verify
+                and compiled_verify_bank is not None
+                and verified_token_count == 4
+            ):
+                verify_logits, verify_hidden, captures = (
+                    compiled_verify_bank.forward_fixed_m4(
+                        verify_input_array,
+                        host_input_ids=verify_input,
+                        completion_tokens=tokens,
+                        committed_count=len(tokens) - 1,
+                        cache=cache,
+                        return_hidden=True,
+                        hidden_variant=base_hidden_variant,
+                    )
+                )
+                event["verify_route"] = (
+                    compiled_verify_bank.last_dispatch_route("compiled_bank_m4")
+                )
             elif compiled_verify_bank is not None:
                 # Replace only the target forward. target_prefix keeps its
                 # authoritative snapshot/trim, pre-sampling, and correction
@@ -10875,9 +14992,14 @@ def generate_mtpk(
                         cache=cache,
                         return_hidden=True,
                         hidden_variant=base_hidden_variant,
+                        committed_count=len(tokens) - 1,
                     )
                 )
+                event["verify_route"] = (
+                    compiled_verify_bank.last_dispatch_route("compiled_bank_tp")
+                )
             elif graphbank is not None:
+                event["verify_route"] = "graphbank_plain"
                 verify_logits, verify_hidden = graphbank.forward_ar(
                     verify_input_array,
                     cache=cache,
@@ -10885,6 +15007,7 @@ def generate_mtpk(
                     hidden_variant=base_hidden_variant,
                 )
             else:
+                event["verify_route"] = "eager_plain"
                 verify_logits, verify_hidden = rt.forward_ar(
                     verify_input_array,
                     cache=cache,
@@ -10894,6 +15017,26 @@ def generate_mtpk(
         elapsed_verify_forward = time.perf_counter() - started_forward
         verify_forward_time += elapsed_verify_forward
         _add_timing(event, "verify_forward", elapsed_verify_forward)
+        # The rows the window is verified and sampled against. Under a grammar
+        # constraint each is masked at its own grammar position (as the AR lane
+        # masks each step), so acceptance, residual corrections and the
+        # pre-computed bonus distributions draw from the masked target law at
+        # every drafted position. The mask lives only in this copy:
+        # verify_logits stays the model's raw output, because its rows become
+        # the row kept for the next cycle, the repair rows and the final state
+        # the session bank stores, and one request's grammar must never reach
+        # another request that restores that state.
+        accept_logits = verify_logits
+        if constraint is not None:
+            started_window_mask = time.perf_counter()
+            accept_logits = constraint.mask_window_logits(
+                verify_logits, draft_tokens[: max(0, int(verified_token_count) - 1)]
+            )
+            _add_timing(
+                event,
+                "constraint_window_mask",
+                time.perf_counter() - started_window_mask,
+            )
         target_distribution_batch = None
         target_distributions = None
         target_prefix_tokens: list[int] | None = None
@@ -10905,7 +15048,7 @@ def generate_mtpk(
                 int(verify_logits.shape[1]),
                 target_distribution_rows_needed,
             )
-            target_distribution_logits = verify_logits[:, :target_distribution_rows, :]
+            target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
             started_distribution = time.perf_counter()
             if _steer_active:
                 # Steering on the target_prefix lane (Loop Guard + Thinking
@@ -10971,10 +15114,10 @@ def generate_mtpk(
                 }
             elif captures is not None:
                 verify_eval_timings = _eval_verify_outputs(
-                    verify_logits, verify_hidden, captures
+                    accept_logits, verify_hidden, captures
                 )
             else:
-                verify_eval_timings = _eval_verify_outputs(verify_logits, verify_hidden)
+                verify_eval_timings = _eval_verify_outputs(accept_logits, verify_hidden)
         elif (
             defer_verify_hidden_eval
             and sampler.temperature > 0
@@ -10988,7 +15131,7 @@ def generate_mtpk(
                 int(verify_logits.shape[1]),
                 target_distribution_rows_needed,
             )
-            target_distribution_logits = verify_logits[:, :target_distribution_rows, :]
+            target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
             started_distribution = time.perf_counter()
             if _batch_target_arrays_enabled():
                 target_distribution_batch = _batched_distributions_from_mlx_logits(
@@ -11024,10 +15167,10 @@ def generate_mtpk(
             }
         elif captures is not None:
             verify_eval_timings = _eval_verify_outputs(
-                verify_logits, verify_hidden, captures
+                accept_logits, verify_hidden, captures
             )
         else:
-            verify_eval_timings = _eval_verify_outputs(verify_logits, verify_hidden)
+            verify_eval_timings = _eval_verify_outputs(accept_logits, verify_hidden)
         elapsed_verify_eval = time.perf_counter() - started_eval
         eval_attributed = sum(float(value) for value in verify_eval_timings.values())
         elapsed_verify_eval_unattributed = max(
@@ -11090,7 +15233,7 @@ def generate_mtpk(
                 int(verify_logits.shape[1]),
                 target_distribution_rows_needed,
             )
-            target_distribution_logits = verify_logits[:, :target_distribution_rows, :]
+            target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
             if _batch_target_arrays_enabled():
                 target_distribution_batch = _batched_distributions_from_mlx_logits(
                     target_distribution_logits,
@@ -11128,10 +15271,42 @@ def generate_mtpk(
             # pre-sample above already carried the overlay (and its lane has
             # no draft distributions to fall back on).
             target_distribution_batch = None
+        # MTPLX_QWEN4_BLOCK_VERIFY (default off): build the window's block
+        # ladder BEFORE the accept loop. It is a deterministic function of the
+        # rows and the drafted tokens -- it consults no uniform and draws
+        # nothing -- and the M4 verify has already produced every target row,
+        # so the whole ladder is available up front and the loop only reads it.
+        # `build_verifier` returns None (keep the shipped law for this window)
+        # unless all D draft rows and all D target rows are already on the
+        # host, so arming the flag never forces the lazy path to materialise a
+        # row it meant to skip. Greedy and target-prefix windows have no
+        # distributions at all and are excluded here.
+        _host_accept_drafts = draft_tokens
+        _bv = None
+        if (
+            _QWEN4_BLOCK_VERIFY
+            and _host_accept_drafts
+            and sampler.temperature > 0
+            and target_prefix_tokens is None
+        ):
+            _bv = _qwen4_build_block_verifier(
+                draft_tokens=draft_tokens,
+                draft_probs=draft_probs,
+                target_batch=target_distribution_batch,
+                target_list=(
+                    target_distributions
+                    if target_distributions is not None
+                    and not _penalties_active
+                    and not _steer_active
+                    else None
+                ),
+            )
         # Grammar clamp (#186 phase 3): drafts are proposed unmasked, so the
-        # committed window must stop at the grammar's legal prefix. One
-        # stateless validate call per cycle; the matcher itself only advances
-        # through committed tokens at the top-of-cycle sync.
+        # committed window must stop at the grammar's legal prefix. The masked
+        # verify rows already give an illegal draft zero target probability;
+        # the clamp is the backstop. One stateless validate call per cycle;
+        # the matcher itself only advances through committed tokens at the
+        # top-of-cycle sync.
         constraint_legal_prefix = (
             constraint.validate_prefix(list(draft_tokens))
             if constraint is not None
@@ -11142,10 +15317,9 @@ def generate_mtpk(
         # argmax(row).item() host syncs; one 2-D argmax over the draft rows
         # collapses them to a single sync. Guard mirrors the stock branch's
         # own preconditions exactly: penalties and steering fall through to
-        # the per-row path (they mutate the row before the argmax), and the
-        # grammar clamp stays unguarded on purpose — stock's accept argmax
-        # also reads the unmasked row (the clamp applies via
-        # constraint_legal_prefix, not the row). _row_guard_overlay is
+        # the per-row path (they mutate the row before the argmax), and a
+        # grammar constraint needs no guard: accept_logits rows are already
+        # masked, for this argmax and the stock one alike. _row_guard_overlay is
         # provably None here: it is assigned from _steer_overlay only when
         # _steer_active, which this guard excludes. Exactness rests on MLX
         # argmax tie-break identity between the 1-D and 2-D dispatches —
@@ -11163,10 +15337,10 @@ def generate_mtpk(
             and _env_enabled_default_on("MTPLX_BATCHED_GREEDY_ACCEPT")
         ):
             _batched_target_tokens = mx.argmax(
-                verify_logits[0, : len(draft_tokens), :], axis=-1
+                accept_logits[0, : len(draft_tokens), :], axis=-1
             ).tolist()
-        for depth_index, draft_token in enumerate(draft_tokens):
-            target_logits_for_draft = verify_logits[:, depth_index, :]
+        for depth_index, draft_token in enumerate(_host_accept_drafts):
+            target_logits_for_draft = accept_logits[:, depth_index, :]
             if _steer_active:
                 _row_guard_overlay = _steer_overlay(
                     [*tokens, *draft_tokens[:depth_index]]
@@ -11216,6 +15390,11 @@ def generate_mtpk(
                 accept_prob = (
                     1.0 if q <= 0 and p > 0 else (0.0 if q <= 0 else min(1.0, p / q))
                 )
+                if _bv is not None:
+                    # Block verification: the CONDITIONAL accept probability
+                    # a_d = w_d / w_{d-1}, precomputed from the same rows.
+                    # Reduces to min(1, p/q) whenever the ladder is still at 1.
+                    accept_prob = _bv.accept_probability[depth_index]
                 accepted_now = float(rng.random()) <= accept_prob
                 target_p_for_cache = (
                     target_distribution_batch.to_distribution(depth_index)
@@ -11223,10 +15402,16 @@ def generate_mtpk(
                     and depth_index + 1 >= online_correction_cache_min_depth
                     else None
                 )
-                correction = (
-                    draft_token
-                    if accepted_now
-                    else sample_from_distribution(
+                if accepted_now:
+                    correction = draft_token
+                elif _bv is not None:
+                    # The block law's SCALED residual (c_{d-1}*p - q)+, one
+                    # rng.choice exactly as the shipped residual takes.
+                    correction = sample_from_distribution(
+                        _bv.scaled_residual(depth_index), rng
+                    )
+                else:
+                    correction = sample_from_distribution(
                         residual_distribution(
                             target_p_for_cache
                             if target_p_for_cache is not None
@@ -11235,7 +15420,6 @@ def generate_mtpk(
                         ),
                         rng,
                     )
-                )
             else:
                 target_p = (
                     target_distributions[depth_index]
@@ -11272,15 +15456,24 @@ def generate_mtpk(
                 accept_prob = compute_acceptance_probability(
                     target_p, draft_q, draft_token
                 )
+                if _bv is not None:
+                    # Block verification: see the batched branch above. `_bv`
+                    # is only ever built when every target row was already
+                    # materialised, so it is None on the lazy path that just
+                    # built `target_p` here.
+                    accept_prob = _bv.accept_probability[depth_index]
                 accepted_now = float(rng.random()) <= accept_prob
                 target_p_for_cache = target_p
-                correction = (
-                    draft_token
-                    if accepted_now
-                    else sample_from_distribution(
+                if accepted_now:
+                    correction = draft_token
+                elif _bv is not None:
+                    correction = sample_from_distribution(
+                        _bv.scaled_residual(depth_index), rng
+                    )
+                else:
+                    correction = sample_from_distribution(
                         residual_distribution(target_p, draft_q), rng
                     )
-                )
                 if not accepted_now and _env_truthy("MTPLX_DELTA_TELEMETRY"):
                     # Tree Stage-0 pricing (2026-08-25): would a sibling branch
                     # have caught this rejection? Record the rank of the
@@ -11309,17 +15502,11 @@ def generate_mtpk(
                 and accepted_now
                 and depth_index >= constraint_legal_prefix
             ):
-                # The model accepted a draft the grammar forbids here; reject
+                # Backstop: the grammar forbids this draft here. Its masked
+                # verify row gives it zero probability, so acceptance cannot
+                # reach this line except through a zero uniform draw; reject
                 # it and let the next cycle's masked primary resample the
-                # position from the constrained distribution. Under pure
-                # temperature sampling the committed law is exactly the
-                # masked target law (Leviathan-Chen telescopes through the
-                # drop-and-resample). Under top-k/top-p the two coincide
-                # except in sub-top-k tail mass: draft-path positions commit
-                # from restrict-then-renormalize of the SHAPED unmasked law,
-                # masked-primary positions from shaping of the MASKED row.
-                # Every committed token is grammar-legal either way; a
-                # verify-row-masked variant would close the tail gap.
+                # position from the constrained distribution.
                 accepted_now = False
                 accept_prob = 0.0
                 event["drafts"][depth_index]["constraint_clamped"] = True
@@ -11327,6 +15514,14 @@ def generate_mtpk(
             event["drafts"][depth_index]["accepted"] = accepted_now
             event["drafts"][depth_index]["accept_probability"] = float(accept_prob)
             event["drafts"][depth_index]["correction"] = int(correction)
+            # Under MTPLX_QWEN4_BLOCK_VERIFY this sum (and the per-draft
+            # `accept_probability` above) carries a_d = w_d / w_{d-1}, the
+            # CONDITIONAL probability that depth's coin accepts given the
+            # window reached it -- the same operational meaning min(1, p/q)
+            # has, and it still equals min(1, p/q) whenever the reach ladder
+            # is at 1. What it stops being is an estimator of the TV overlap
+            # beta_d: E[alpha] = beta is a property of min(1, rho) and does
+            # not survive the water-fill.
             accept_probability_sum_by_depth[depth_index] += float(accept_prob)
             if _draft_conf_trace:
                 # After the constraint clamp: attribute to the COMMITTED
@@ -11395,9 +15590,10 @@ def generate_mtpk(
                 )
                 == depth_index + 1
             ):
-                # A grammar-illegal residual correction is dropped, not
-                # committed; the masked primary resamples the position.
-                # Greedy normally defers the correction to the next cycle's
+                # A residual drawn from a masked row is grammar-legal; the
+                # legality check is the backstop (an illegal one is dropped,
+                # not committed, and the masked primary resamples the
+                # position). Greedy normally defers the correction to the next cycle's
                 # argmax over the retained rejection row, but the compiled
                 # K1 route's fixed cycle geometry commits + repair-forwards
                 # the correction in-cycle, so it must be recorded at any
@@ -11452,6 +15648,17 @@ def generate_mtpk(
         if adaptive_policy is not None:
             _policy_now = time.perf_counter()
             _policy_kwargs: dict[str, float] = {}
+            if (
+                getattr(adaptive_policy, "accepts_verify_cost", False)
+                and compiled_verify_bank is not None
+                and compiled_verify_bank.stats["traces"] == _policy_traces_before
+            ):
+                # Compilation is paid once per shape; it remains in wall time
+                # but must not masquerade as the recurring cost of this depth.
+                _policy_kwargs.update(
+                    verify_time_s=verify_time - _policy_verify_before,
+                    draft_time_s=draft_time - _policy_draft_before,
+                )
             if getattr(adaptive_policy, "accepts_cycle_ms", False):
                 _policy_kwargs["cycle_ms"] = (
                     _policy_now - _policy_cycle_started
@@ -11568,7 +15775,7 @@ def generate_mtpk(
                     )
             if lazy_bonus_verify:
                 started_bonus_commit_forward = time.perf_counter()
-                with attention_phase("decode_verify"):
+                with _decode_trunk_scope(vision_splice):
                     bonus_commit_logits, bonus_commit_hidden = rt.forward_ar(
                         mx.array([[int(draft_tokens[-1])]]),
                         cache=cache,
@@ -11619,12 +15826,13 @@ def generate_mtpk(
                     verify_hidden[:, -1:, :],
                 )
             if any(_is_stop(token, stop_token_ids) for token in draft_tokens):
+                stop_origin = "accepted_draft"
                 tokens = _truncate_after_first_stop(tokens, stop_token_ids)
                 detach_capture_committed_state(len(tokens))
                 maybe_detach_dirty_state(len(tokens))
                 maybe_eval_state_roots(event, len(tokens))
                 emit_new_tokens()
-                append_event(event)
+                emit_round(event)
                 break
             detach_capture_committed_state(len(tokens))
             maybe_detach_dirty_state(len(tokens))
@@ -11634,7 +15842,7 @@ def generate_mtpk(
                 if omit_speculative_bonus:
                     event["bonus_token_omitted"] = True
                     maybe_eval_state_roots(event, len(tokens))
-                    append_event(event)
+                    emit_round(event)
                     emit_trace()
                     continue
                 started_bonus = time.perf_counter()
@@ -11659,10 +15867,19 @@ def generate_mtpk(
                     )
                 else:
                     started_bonus_distribution = time.perf_counter()
+                    bonus_row = logits[0]
+                    if constraint is not None:
+                        # The bonus follows every accepted draft. It is masked
+                        # here, at the draw, and never in `logits`: that row is
+                        # kept for the next cycle and the banked final state,
+                        # and a state rebase above may have just replaced it.
+                        bonus_row = constraint.mask_logits_row(
+                            bonus_row, prefix=draft_tokens
+                        )
                     # all-accept bonus: tokens already includes the committed block,
                     # so Counter(tokens) is the correct prefix for this next token.
                     bonus, _ = _sample_from_logits(
-                        logits[0],
+                        bonus_row,
                         sampler,
                         rng,
                         token_counts=Counter(tokens) if _penalties_active else None,
@@ -11717,14 +15934,15 @@ def generate_mtpk(
                     constraint.validate_prefix([*draft_tokens, int(bonus)])
                     != len(draft_tokens) + 1
                 ):
-                    # Grammar-illegal bonus: skip it (same control path as
+                    # Backstop (the bonus row is masked, so its sample is
+                    # legal): skip an illegal bonus (same control path as
                     # omit_speculative_bonus). `logits` already holds the
                     # bonus-position row, so the next cycle's masked primary
                     # resamples this exact position from the constrained
                     # distribution.
                     event["bonus_token_constraint_skipped"] = True
                     maybe_eval_state_roots(event, len(tokens))
-                    append_event(event)
+                    emit_round(event)
                     emit_trace()
                     continue
                 tokens.append(bonus)
@@ -11733,12 +15951,13 @@ def generate_mtpk(
                 event["bonus_token"] = int(bonus)
                 emit_new_tokens()
                 if _is_stop(bonus, stop_token_ids):
+                    stop_origin = "bonus"
                     maybe_eval_state_roots(event, len(tokens))
-                    append_event(event)
+                    emit_round(event)
                     emit_trace()
                     break
             maybe_eval_state_roots(event, len(tokens))
-            append_event(event)
+            emit_round(event)
             emit_trace()
             continue
 
@@ -11796,9 +16015,12 @@ def generate_mtpk(
             )
             maybe_rebase_decode_state(cache_committed_token_count)
             maybe_eval_state_roots(event, cache_committed_token_count)
-            append_event(event)
+            emit_round(event)
 
             if any(_is_stop(token, stop_token_ids) for token in committed):
+                stop_origin = _stop_origin_for_committed(
+                    committed, stop_token_ids, has_correction=True
+                )
                 stop_index = next(
                     i
                     for i, token in enumerate(tokens)
@@ -11982,7 +16204,7 @@ def generate_mtpk(
             _add_timing(event, "rollback", elapsed_rollback)
             started = time.perf_counter()
             with (
-                attention_phase("decode_verify"),
+                _decode_trunk_scope(vision_splice),
                 model_forward_kind("repair"),
             ):
                 if generic_compiled_target_prefix and compiled_verify_bank is not None:
@@ -12065,9 +16287,21 @@ def generate_mtpk(
         )
         maybe_rebase_decode_state(cache_committed_token_count)
         maybe_eval_state_roots(event, cache_committed_token_count)
-        append_event(event)
+        event["commit_route"] = (
+            "capture_commit"
+            if committed_from_capture
+            else "trim_commit"
+            if committed_from_trim
+            else "rollback_reforward"
+        )
+        emit_round(event)
 
         if any(_is_stop(token, stop_token_ids) for token in committed):
+            stop_origin = _stop_origin_for_committed(
+                committed,
+                stop_token_ids,
+                has_correction=rejection_correction is not None,
+            )
             stop_index = next(
                 i for i, token in enumerate(tokens) if _is_stop(token, stop_token_ids)
             )
@@ -12115,23 +16349,48 @@ def generate_mtpk(
         and pending_primary is not None
         and tokens
         and repetition_result is None
+        and a3b_rebase_state is not None
+    ):
+        # The compiled A3B routes keep the accepted-prefix state in a stash
+        # that only their next verify installs; the live trunk cache still
+        # holds the rejected rows. A one-row forward_ar from it would land
+        # the pending token on the wrong positions, so leave pending_primary
+        # set: the final state below reports safe_to_commit=False and the
+        # bank declines this turn (a cold/near-prefix next turn, never a
+        # corrupted one).
+        events.append({"final_state_capture_skipped": "a3b_rebase_pending"})
+    elif (
+        capture_final_state
+        and pending_primary is not None
+        and tokens
+        and repetition_result is None
     ):
         try:
             pending_token = int(pending_primary)
+            if compiled_verify_bank is not None:
+                # A fully accepted window can consume the last granted row.
+                # Reserve the bonus before either final cache is advanced;
+                # bucket slack alone does not widen one-row attention.
+                compiled_verify_bank.reserve_fixed_m4_window(
+                    cache, committed_count=len(tokens) - 1, window_tokens=1, final_capture=True,
+                )
             if (
                 _mtp_history_uses_committed_cache(mtp_history_policy)
                 and mtp_history_cache is not None
                 and hidden is not None
             ):
+                # After the measured window: commit_time carries it, not the
+                # decode rounds' draft_time.
                 commit_started = time.perf_counter()
-                draft_time += append_mtp_history(
+                append_mtp_history(
                     mtp_history_cache,
                     hidden,
                     [pending_token],
+                    after_decode=True,
                 )
                 commit_time += time.perf_counter() - commit_started
             commit_started = time.perf_counter()
-            with attention_phase("decode_verify"):
+            with _decode_trunk_scope(vision_splice):
                 commit_logits, commit_hidden = rt.forward_ar(
                     mx.array([[pending_token]]),
                     cache=cache,
@@ -12161,6 +16420,11 @@ def generate_mtpk(
                 "preserved, session-bank commit skipped for this turn",
                 file=sys.stderr,
             )
+    if mtp_history_cache is not None:
+        # The generation's last writes have no draft after them, and a rebase
+        # may have installed a cache with a lazy prefill append; the session
+        # bank snapshots this cache next and a warm turn resumes it.
+        mtp_history_final_settle_time_s += settle_mtp_history(mtp_history_cache)
 
     emit_trace(force=True, final=True)
     compiled_verify_report: dict[str, Any] | None = None
@@ -12174,6 +16438,18 @@ def generate_mtpk(
         a3b_target_prefix_route.demote()
     elif compiled_verify_bank is not None:
         compiled_verify_report = compiled_verify_bank.to_dict()
+        # Demotion is after the decode timing window. Report its complete
+        # cost, including evaluated publication copies, in the request stats.
+        demote_started = time.perf_counter()
+        # One-copy store: the banks hand their buffers back whole; the session
+        # bank keeps the conversation as a lease, so no compact copy is made
+        # for it (graphbank TensorOffsetQSACache.demote).
+        compiled_verify_bank.demote(
+            cache,
+            compact=capture_final_state and pending_primary is None and repetition_result is None,
+            keep_capacity=one_copy_runtime(rt),
+        )
+        compiled_verify_report["demote_time_s"] = time.perf_counter() - demote_started
         if _env_truthy("MTPLX_COMPILED_VERIFY_STATS"):
             try:
                 print(
@@ -12184,10 +16460,13 @@ def generate_mtpk(
                 )
             except Exception:
                 pass
-        # Mandatory before the final-state capture: postcommit and every
-        # other downstream cache consumer must never see promoted
-        # tensor-offset adapters.
-        compiled_verify_bank.demote(cache)
+    # Disarm the FR-Spec head's compact-row stash.  The head is model-scoped,
+    # not request-scoped, so leaving it armed would keep one unevaluated
+    # scatter graph alive between requests.  A raise before this point leaves
+    # it armed with at most one stale entry, which the next claim clears and
+    # which `take_prescatter_row`'s identity check can never mis-consume.
+    _qwen4_draft_k20_prescatter_release(_draft_k20_prescatter_plan)
+    _qwen4_sampled_chain.release(_sampled_chain_plan)
     if constraint is not None:
         # Final sync so `completed` reflects every committed token (the loop
         # may exit between the per-cycle sync and the last commit).
@@ -12201,6 +16480,20 @@ def generate_mtpk(
         or (constraint is not None and constraint.stopped)
         else "length"
     )
+    if finish_reason != "stop":
+        stop_origin = None
+    elif repetition_result is not None:
+        stop_origin = "repetition_stop"
+    elif stop_origin is None:
+        stop_origin = (
+            "grammar_terminal"
+            if (
+                constraint is not None
+                and constraint.stopped
+                and not any(_is_stop(token, stop_token_ids) for token in tokens)
+            )
+            else "unknown"
+        )
     if capture_final_state:
         final_state = GenerationFinalState(
             final_trunk_cache=cache,
@@ -12231,6 +16524,9 @@ def generate_mtpk(
             _forkev_snapshot = {"enabled": True, "errors": _forkev.errors + 1}
     stats = GenerationStats(
         mode="mtpk",
+        fixed_m4_admission=fixed_m4_admission,
+        compiled_verify_admission=compiled_verify_admission,
+        demotions=_demotions_since(_demotions_at_start),
         forkev=_forkev_snapshot,
         constraint_active=constraint is not None,
         constraint_completed=(
@@ -12257,7 +16553,6 @@ def generate_mtpk(
                     - float(prompt_state.cache_restore_time_s or 0.0),
                 )
                 + float(pre_first_token_setup_s)
-                + float(prompt_prefix_bank_commit.get("elapsed_s") or 0.0)
             ),
         ),
         accepted_drafts=accepted,
@@ -12328,6 +16623,9 @@ def generate_mtpk(
         session_restore_served=dict(
             getattr(prompt_state, "restore_served", None) or {}
         ),
+        session_checkpoints=dict(
+            getattr(prompt_state, "checkpoint_coverage", None) or {}
+        ),
         prompt_state_total_time_s=float(prompt_state_total_time_s),
         prompt_state_unattributed_time_s=float(
             max(
@@ -12353,6 +16651,8 @@ def generate_mtpk(
         capture_commit_time_s=capture_commit_time,
         mtp_history_materialize_every=mtp_history_materialize_every,
         mtp_history_materialize_events=mtp_history_materialize_events,
+        mtp_history_append_settle_time_s=mtp_history_append_settle_time_s,
+        mtp_history_final_settle_time_s=mtp_history_final_settle_time_s,
         clear_cache_every=clear_cache_every,
         clear_cache_events=clear_cache_events,
         clear_cache_time_s=clear_cache_time_s,
@@ -12409,6 +16709,7 @@ def generate_mtpk(
         bonus_tokens=bonus_tokens,
         correction_tokens=correction_tokens,
         verify_calls=verify_calls,
+        finish_stop_origin=stop_origin,
         context_copy_active=bool(ccopy_active),
         context_copy_probes=ccopy_probes,
         context_copy_rounds=ccopy_rounds,
@@ -12416,9 +16717,13 @@ def generate_mtpk(
         context_copy_accepted_blocks=ccopy_blocks_accepted,
         context_copy_accepted_tokens=ccopy_accepted,
         context_copy_suspensions=ccopy_suspensions,
+        context_copy_capacity_growths=ccopy_capacity_growths,
         context_copy_suspended=len(tokens) < ccopy_suspend_until,
         context_copy_backoff_tokens=ccopy_backoff if ccopy_index is not None else 0,
         context_copy_disabled_reason=ccopy_disabled_reason,
+        sampled_draft_chain_rounds=_sampled_chain_rounds,
+        sampled_draft_chain_cuts=_sampled_chain_cuts,
+        sampled_draft_chain_status=_sampled_chain_status,
         graphbank={
             **(graphbank.to_dict() if graphbank is not None else {}),
             **(
@@ -12478,11 +16783,12 @@ def generate_mtpk(
             "greedy_confidence_sync_calls": greedy_confidence_sync_calls,
             "greedy_confidence_token_reuses": greedy_confidence_token_reuses,
         },
+        draft_k20_prescatter=_draft_k20_prescatter_receipt,
         owned_recurrent_state=owned_recurrent_state_stats(cache),
         owned_attn_kv=tail_owned_attention_kv_stats(cache),
         repetition_stop_triggered=repetition_result is not None,
         repetition_stop_reason=(
-            "exact_repeated_token_suffix" if repetition_result is not None else None
+            repetition_result.reason if repetition_result is not None else None
         ),
         repetition_stop_block_tokens=(
             0 if repetition_result is None else repetition_result.block_tokens
@@ -12498,6 +16804,7 @@ def generate_mtpk(
             if repetition_result is None
             else len(tokens) + repetition_result.repeated_tokens
         ),
+        memory_stop=memory_stop,
         loop_guard=(_loop_guard.summary() if _loop_guard is not None else {}),
         thinking_guard=(
             _thinking_guard.summary() if _thinking_guard is not None else {}
@@ -12511,6 +16818,7 @@ def generate_mtpk(
         stats=stats,
         final_state=final_state,
         finish_reason=finish_reason,
+        first_token_logprobs=first_logprobs,
     )
 
 

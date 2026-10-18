@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections import deque
+from collections import Counter, OrderedDict, deque
 import json
 import logging
 import os
@@ -25,7 +25,20 @@ from .codec import (
     build_payload_spec,
     decode_gdn_boundaries,
     decode_payload,
+    decode_payload_prefix,
     encode_payload,
+    payload_supports_prefix_decode,
+    snapshot_supports_prefix_decode,
+)
+from .disk_budget import DISK_FLOOR_BYTES, DISK_FULL, DiskBudget, disk_budget
+from .reconcile import (
+    DEFAULT_COLD_TIER_DIR,
+    ReconcileReport,
+    entry_blob_hashes as _entry_blob_hashes_of,
+    manifest_blob_hashes as _manifest_blob_hashes_of,
+    manifest_entry_dirs as _manifest_entry_dirs_of,
+    prune_empty_parents as _prune_empty_parents_of,
+    reconcile_store,
 )
 
 
@@ -69,7 +82,8 @@ def _eval_payload_trees(*trees: Any) -> None:
 # identity flag, and encode moved off the caller thread (deferred writer-side
 # encode). v2 stores go through the existing legacy-archive migration.
 COLD_TIER_FORMAT_VERSION = 3
-DEFAULT_COLD_TIER_DIR = Path("~/.mtplx/session-bank").expanduser()
+# DEFAULT_COLD_TIER_DIR is defined once, in .reconcile (MLX-free), and
+# re-exported here for the server and the package namespace.
 DEFAULT_COLD_TIER_MAX_BYTES = 100 * 1024**3
 DEFAULT_COLD_TIER_MIN_PREFIX_TOKENS = 512
 DEFAULT_BLOCK_SIZE = 256
@@ -88,6 +102,9 @@ MANIFEST_STATS_TTL_S = 5.0
 DISK_USAGE_SCAN_DUTY_DIVISOR = 20
 # The walk yields to foreground traffic every this many files.
 DISK_USAGE_SCAN_YIELD_EVERY_FILES = 4096
+# An encode unit (one eval plus one host copy of at most 32 MiB) that takes
+# this long is reported: it is the bound on how long a request waits.
+ENCODE_SLOW_UNIT_S = 1.0
 _COMMITTED_CACHE_POLICIES = frozenset({"committed", "last_window"})
 
 
@@ -126,6 +143,12 @@ class PendingWrite:
     # Estimated bytes this write pins in memory until the writer drains it
     # (deferred payloads hold live KV arrays; encoded ones hold the buffers).
     pinned_nbytes: int = 0
+    # Incremental encode (MTPLX_SSD_INCREMENTAL_ENCODE): names referenced to
+    # blobs the store already holds ({"sha256", "nbytes"}, no bytes here),
+    # the content key of every fingerprinted name, and the memo to update.
+    reused_blobs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    fingerprints: dict[str, tuple] = field(default_factory=dict)
+    memo_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +166,11 @@ class ColdRestoreRecord:
     has_recurrent: bool = False
     # Lazy loader for boundaries skipped at exact-restore time (callable -> tuple).
     gdn_boundary_loader: Any = None
+    # Prefix lengths represented by the hydrated snapshots.  A cold
+    # sub-prefix restore retains the entry's full token identity, while its
+    # decoded KV only covers the boundary it will actually serve.
+    cache_snapshot_prefix_len: int | None = None
+    mtp_history_snapshot_prefix_len: int | None = None
 
 
 @dataclass(frozen=True)
@@ -153,7 +181,13 @@ class ColdPrefixRestoreRecord:
 
 
 GIB = 1024**3
-LOW_DISK_FLOOR_BYTES = 10 * GIB
+# Free disk the tier never writes into (the policy lives in .disk_budget).
+LOW_DISK_FLOOR_BYTES = DISK_FLOOR_BYTES
+
+# _install_entry outcomes.
+_INSTALL_INSTALLED = "installed"
+_INSTALL_PRESENT = "present"  # the same entry was already in the manifest
+_INSTALL_FAILED = "failed"
 
 
 def detect_total_ram_bytes() -> int | None:
@@ -191,6 +225,12 @@ def default_cold_tier_max_bytes() -> int:
     if ram <= 32 * GIB:
         return 24 * GIB
     if ram <= 64 * GIB:
+        try:
+            free = shutil.disk_usage(DEFAULT_COLD_TIER_DIR).free
+            if free >= 150 * GIB:
+                return DEFAULT_COLD_TIER_MAX_BYTES
+        except Exception:
+            pass
         return 32 * GIB
     return DEFAULT_COLD_TIER_MAX_BYTES
 
@@ -273,6 +313,32 @@ def block_aligned_prefix_len(matched_tokens: int, *, block_size: int) -> int:
     return (matched // block) * block
 
 
+# Ranked SSD rows a prefix lookup opens before it gives up: each refusal
+# costs only its payload.json read.
+_PREFIX_BOUNDARY_ROWS_TRIED = 4
+
+
+def _payload_boundary_at_or_below(
+    payload_spec: dict[str, Any], prefix_len: int
+) -> int | None:
+    """Return the newest persisted recurrent boundary at or below ``prefix_len``.
+
+    This deliberately inspects JSON metadata only.  The matching boundary's
+    tensors are decoded later by ``decode_payload_prefix``; no large blob is
+    read merely to choose a safe restore point.
+    """
+
+    best: int | None = None
+    for record in payload_spec.get("gdn_boundaries") or []:
+        try:
+            tokens = int(record.get("tokens", 0))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if 0 < tokens <= int(prefix_len) and (best is None or tokens > best):
+            best = tokens
+    return best
+
+
 def chain_block_hashes(
     token_ids: tuple[int, ...],
     *,
@@ -318,8 +384,15 @@ class SessionBankColdTier:
         min_prefix_tokens: int = DEFAULT_COLD_TIER_MIN_PREFIX_TOKENS,
         writer_queue_depth: int = 32,
         block_size: int = DEFAULT_BLOCK_SIZE,
+        reconcile_listener: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.base_dir = Path(base_dir).expanduser()
+        # Called once with the summary of the reconciliation pass that runs
+        # when the store opens (#493). The server wires its structured
+        # stdout event here; it is a constructor argument because the pass
+        # starts inside __init__ and a small store finishes it in
+        # milliseconds, before any attribute set afterwards could be seen.
+        self.reconcile_listener = reconcile_listener
         self.mode = _normalize_mode(mode)
         self.max_bytes = int(max(1, max_bytes))
         self.min_prefix_tokens = int(max(1, min_prefix_tokens))
@@ -342,7 +415,7 @@ class SessionBankColdTier:
         # them (measured 58 GB in 45 min with restore_hits=0). Rolling
         # one-hour byte budget; beyond it new writes are skipped.
         self._write_budget_per_hour_bytes = _env_size_bytes(
-            "MTPLX_SSD_WRITE_BUDGET_PER_HOUR", 64 * 1024**3
+            "MTPLX_SSD_WRITE_BUDGET_PER_HOUR", 128 * 1024**3
         )
         self._written_window: deque[tuple[float, int]] = deque()
         # Foreground-yield contract (2026-08-07): the server wires this to
@@ -372,6 +445,25 @@ class SessionBankColdTier:
         self._encode_yield_enabled = _env_flag(
             "MTPLX_SSD_ENCODE_FOREGROUND_YIELD", default=True
         )
+        # Incremental encode (opt-in, MTPLX_SSD_INCREMENTAL_ENCODE=1): each
+        # agent turn re-encodes the whole session on the model-owner thread
+        # (eval + host copy of every KV block) and the writer re-hashes every
+        # blob, although only the new tail is new on disk. With this on,
+        # put_entry fingerprints every KV block on the GPU (one reduction per
+        # tensor) and references a block whose content key matches the
+        # session's last completed write instead of capturing it. Off by
+        # default: the fingerprint is not a content identity. Flipping the
+        # signs of any two float32 elements leaves both of its sums unchanged,
+        # so a changed tensor can borrow its predecessor's blob and restore
+        # the wrong state (tests/test_cold_tier_incremental_encode.py).
+        self._incremental_encode = _env_flag(
+            "MTPLX_SSD_INCREMENTAL_ENCODE", default=False
+        )
+        # session_id -> {content key: {"sha256", "nbytes"}} of the newest
+        # completed write; written by the writer thread, read at encode.
+        self._block_memos: OrderedDict[str, dict[tuple, dict[str, Any]]] = OrderedDict()
+        self._block_memos_lock = threading.Lock()
+        self._block_memos_max = 16
         self._stop = threading.Event()
         self._base_lock = threading.RLock()
         self._disk_usage_lock = threading.Lock()
@@ -387,6 +479,20 @@ class SessionBankColdTier:
         self._manifest_stats_lock = threading.Lock()
         self._manifest_stats_cache: dict[str, Any] | None = None
         self._orphan_cleanup_running = False
+        self._cleanup_holds_scan_slot = False
+        # Writes in flight, guarded by _base_lock: the entry directory and
+        # blob digests a write will reference once its manifest row lands.
+        # Blobs reach disk in phase 2 (no lock) before the row does, and a
+        # dedupe hit re-references a blob the manifest may not name yet, so
+        # the orphan cleanup consults these before deleting anything.
+        self._inflight_entry_dirs: Counter[str] = Counter()
+        self._inflight_blob_hashes: Counter[str] = Counter()
+        # Disk bytes that admitted writes may still add, guarded by
+        # _base_lock. A write reserves before its first blob and releases
+        # once its manifest row is installed or it gives up, so two writers
+        # (the owner-thread spill and the writer thread) cannot both spend
+        # the same free space above the floor.
+        self._reserved_bytes = 0
         self._stats_lock = threading.Lock()
         self._stats: dict[str, int | float | str | bool | None] = {
             "format_version": COLD_TIER_FORMAT_VERSION,
@@ -402,6 +508,9 @@ class SessionBankColdTier:
             "skipped_too_short": 0,
             "skipped_queue_full": 0,
             "skipped_size_cap": 0,
+            # The disk above the floor had no room for this write; the copy
+            # already saved was kept.
+            "skipped_no_disk_room": 0,
             "skipped_serialize_error": 0,
             "deduped_blob_hits": 0,
             "entries_evicted": 0,
@@ -415,13 +524,31 @@ class SessionBankColdTier:
             "orphan_cleanup_disk_bytes_deleted": 0,
             "orphan_cleanup_last_s": 0.0,
             "last_write_s": None,
+            # The newest write that did not land: {"reason", "message",
+            # "prefix_len", "at_s"}, the message in plain words.
+            "last_write_skip": None,
+            # Post-install evictions put off because a request arrived; the
+            # next write settles the store back under its cap.
+            "settle_deferred": 0,
             "last_restore_s": None,
             "last_miss_reason": None,
             "last_archive_path": None,
             "encode_yields_foreground": 0,
+            # Issue #505: the owner-thread encode in units. The longest unit
+            # is the longest a request can have waited behind this tier, so
+            # a stall names itself here instead of in a watchdog line.
+            "encode_units": 0,
+            "encode_slow_units": 0,
+            "encode_longest_unit_s": 0.0,
+            "encode_longest_unit": None,
             "writer_foreground_pauses": 0,
             "writer_foreground_pause_s": 0.0,
             "writer_pause_expired_busy": 0,
+            "incremental_encode": self._incremental_encode,
+            "incremental_encodes": 0,
+            "incremental_reused_blobs": 0,
+            "incremental_reused_bytes": 0,
+            "incremental_missing_blobs": 0,
         }
         self._ensure_store()
         self._writer = threading.Thread(
@@ -430,6 +557,25 @@ class SessionBankColdTier:
             daemon=True,
         )
         self._writer.start()
+        # #493: reconcile the store against its manifest once at open, in the
+        # background. The walk yields to foreground traffic, takes the store
+        # lock only per directory batch, and never blocks the boot or the
+        # first request; it also installs the first disk-usage snapshot, so
+        # the first write does not walk the store itself. A fresh store has
+        # nothing to reconcile and skips the pass.
+        if self.enabled and self._store_has_content():
+            self._start_orphan_cleanup(at_start=True)
+
+    def _store_has_content(self) -> bool:
+        for name in ("entries", "blobs", "evicted_entries"):
+            root = self.base_dir / name
+            try:
+                with os.scandir(root) as it:
+                    if next(it, None) is not None:
+                        return True
+            except OSError:
+                continue
+        return False
 
     @property
     def enabled(self) -> bool:
@@ -478,9 +624,14 @@ class SessionBankColdTier:
         # eventual serialization could capture mutated pages — silently
         # corrupt persisted sessions that degrade on every restore. Bytes are
         # captured at snapshot time; the writer thread is pure file IO.
-        should_abort: Callable[[], bool] | None = None
-        if self._encode_yield_enabled and self.foreground_busy is not None:
-            should_abort = self.foreground_busy
+        should_abort = self.encode_should_abort()
+        memo_key: str | None = None
+        reuse: dict[tuple, dict[str, Any]] | None = None
+        if self._incremental_encode:
+            session_id = getattr(entry, "session_id", None)
+            memo_key = str(session_id) if session_id else None
+            # An empty memo still fingerprints, so the next turn can reuse.
+            reuse = dict(self._block_memo(memo_key))
         try:
             encoded = encode_payload(
                 cache_snapshot=getattr(entry, "cache_snapshot"),
@@ -491,6 +642,8 @@ class SessionBankColdTier:
                 has_recurrent=bool(getattr(entry, "has_recurrent", False)),
                 block_size=self.block_size,
                 should_abort=should_abort,
+                on_unit=self._observe_encode_unit,
+                reuse=reuse,
             )
         except ColdEncodeInterrupted:
             self._release_pending(estimated_nbytes)
@@ -522,8 +675,12 @@ class SessionBankColdTier:
         metadata = self._metadata_for_entry(
             entry,
             capabilities=capabilities or (),
-            payload_nbytes=encoded.nbytes,
+            payload_nbytes=encoded.nbytes + encoded.reused_nbytes,
         )
+        if encoded.reused:
+            self._inc("incremental_encodes")
+            self._inc("incremental_reused_blobs", len(encoded.reused))
+            self._inc("incremental_reused_bytes", encoded.reused_nbytes)
         pending = PendingWrite(
             entry_id=str(metadata["entry_id"]),
             token_ids=token_ids,
@@ -531,6 +688,9 @@ class SessionBankColdTier:
             payload_spec=encoded.spec,
             tensors=encoded.tensors,
             pinned_nbytes=max(estimated_nbytes, int(encoded.nbytes)),
+            reused_blobs=encoded.reused,
+            fingerprints=encoded.fingerprints,
+            memo_key=memo_key,
         )
         try:
             self._queue.put_nowait(pending)
@@ -577,7 +737,7 @@ class SessionBankColdTier:
         """One console line per session when a spill is refused for size.
 
         skipped_size_cap was a silent in-memory counter — a session bigger
-        than min(cap, free_disk/4) lost durability with no trace, and the
+        than the effective cap lost durability with no trace, and the
         user's next restart paid a full re-prefill with nothing to explain
         it (the 2026-08-27 48G-sim finding: a 4 TB disk at 28 GiB free
         capped the lane at ~7 GiB and every 100k+ session skipped mutely,
@@ -600,13 +760,15 @@ class SessionBankColdTier:
             free_gib = -1.0
         logger.warning(
             "SessionBank SSD spill skipped for session %s: entry ~%.1f GiB "
-            "exceeds the effective cap %.1f GiB (min of configured cap and "
-            "free_disk/4; free disk %.1f GiB). The session stays warm in RAM "
-            "but will re-prefill after a restart. Free disk space to restore "
-            "durability for sessions this large.",
+            "exceeds the effective cap %.1f GiB (the configured cap, or what "
+            "free disk above the %d GiB floor allows; free disk %.1f GiB). "
+            "The session stays warm in RAM but will re-prefill after a "
+            "restart. Free disk space or raise the cap to restore durability "
+            "for sessions this large.",
             session_id or "<anon>",
             estimated / GIB,
             effective_cap / GIB,
+            LOW_DISK_FLOOR_BYTES // GIB,
             free_gib,
         )
 
@@ -634,6 +796,14 @@ class SessionBankColdTier:
         The on-disk result is byte-compatible with put_entry — same
         content-addressed blobs, same payload.json shape, same manifest
         row — so lookups and restores cannot tell the paths apart.
+
+        Replacement is a transaction, in this order: reserve the disk the
+        new copy may need, write its blobs, install its manifest row, and
+        only then retire older entries for the cap. The copy a restore
+        would use today stays whole until its successor is installed, so a
+        failed or interrupted write, a full disk or a killed process leaves
+        one restorable copy (2026-09-29: evicting first left none between
+        20:55 and 20:56, and a 138K request had nothing to restore).
         """
         if self.mode == "off":
             return False
@@ -652,7 +822,33 @@ class SessionBankColdTier:
         entry_id = str(metadata["entry_id"])
         entry_hash_prefix = entry_id[:2]
         final_dir = self.base_dir / "entries" / entry_hash_prefix / entry_id
+        entry_dir_rel = f"entries/{entry_hash_prefix}/{entry_id}"
         self._ensure_disk_usage_snapshot()
+        # This runs on the model-owner thread: it must never walk the store.
+        # Orphans that price it over the cap are reclaimed in the background
+        # and are not charged to this spill meanwhile.
+        self._reclaim_orphans_if_over_cap(estimated, inline=False)
+
+        # The owner thread yields back to the scheduler rather than waiting
+        # behind foreground work. In particular, never pause with _base_lock
+        # held: a foreground restore may need that same lock.
+        def yield_to_foreground() -> None:
+            if self._stop.is_set() or (
+                self._encode_yield_enabled
+                and self.foreground_busy is not None
+                and self.foreground_busy()
+            ):
+                raise ColdEncodeInterrupted()
+
+        try:
+            # Before anything is reserved or claimed: a spill that would
+            # yield at its first tensor should not hold disk it never uses.
+            yield_to_foreground()
+        except ColdEncodeInterrupted:
+            self._inc("encode_yields_foreground")
+            if raise_on_yield:
+                raise
+            return False
         with self._base_lock:
             self._ensure_store()
             if final_dir.exists():
@@ -660,31 +856,82 @@ class SessionBankColdTier:
                     self._touch_entry(entry_id)
                     return True
                 self._archive_orphan_entry_dir(final_dir, entry_id)
-            effective_cap, budget_block = self._effective_write_budget()
-            if budget_block is not None:
-                self._inc("skipped_low_disk")
-                with self._stats_lock:
-                    self._stats["low_disk_writes_disabled"] = True
-                logger.warning(
-                    "SessionBank SSD spill disabled (%s): free disk below %d GiB",
-                    budget_block,
-                    LOW_DISK_FLOOR_BYTES // GIB,
-                )
+            # A streamed payload's physical size is known only once it is
+            # encoded, so the whole logical size is reserved: an upper
+            # bound, because blobs the store already holds (the entry this
+            # one replaces, kept until it is installed) are deduplicated.
+            budget = self._admit_write_room(
+                estimated,
+                entry_nbytes=estimated,
+                prefix_len=len(token_ids),
+                warn_size_cap=lambda cap: self._warn_spill_size_capped(
+                    entry, estimated, cap
+                ),
+            )
+            if budget is None:
                 return False
-            with self._stats_lock:
-                self._stats["low_disk_writes_disabled"] = False
-                self._stats["effective_max_bytes"] = int(effective_cap)
-            if estimated > effective_cap:
-                self._inc("skipped_size_cap")
-                self._warn_spill_size_capped(entry, estimated, effective_cap)
-                return False
-            if not self._evict_until_room(estimated, cap_bytes=effective_cap):
-                self._inc("skipped_size_cap")
-                self._warn_spill_size_capped(entry, estimated, effective_cap)
-                return False
-        should_abort: Callable[[], bool] | None = None
-        if self._encode_yield_enabled and self.foreground_busy is not None:
-            should_abort = self.foreground_busy
+            self._claim_inflight(entry_dirs=(entry_dir_rel,))
+        claimed_digests: set[str] = set()
+        try:
+            stored = self._spill_entry_admitted(
+                entry,
+                metadata=metadata,
+                entry_id=entry_id,
+                entry_hash_prefix=entry_hash_prefix,
+                final_dir=final_dir,
+                token_ids=token_ids,
+                raise_on_yield=raise_on_yield,
+                claimed_digests=claimed_digests,
+            )
+        finally:
+            self._release_inflight(entry_dirs=(entry_dir_rel,), digests=claimed_digests)
+            self._release_reserved(estimated)
+        if stored:
+            # Only now, with the new entry installed, may anything older
+            # (the entry it replaces included) be retired for the cap.
+            self._settle_to_cap(keep=entry_id, on_yield=yield_to_foreground)
+        return stored
+
+    def _claim_inflight(
+        self, *, entry_dirs: tuple[str, ...] = (), digests: set[str] | None = None
+    ) -> None:
+        """Mark an entry directory and blob digests as owned by a write in
+        flight; the orphan cleanup will not delete them until released.
+        Counted, not flagged: two writes may reference one blob."""
+        with self._base_lock:
+            for rel in entry_dirs:
+                self._inflight_entry_dirs[rel] += 1
+            for digest in digests or ():
+                self._inflight_blob_hashes[digest] += 1
+
+    def _release_inflight(
+        self, *, entry_dirs: tuple[str, ...] = (), digests: set[str] | None = None
+    ) -> None:
+        with self._base_lock:
+            for rel in entry_dirs:
+                if self._inflight_entry_dirs[rel] <= 1:
+                    del self._inflight_entry_dirs[rel]
+                else:
+                    self._inflight_entry_dirs[rel] -= 1
+            for digest in digests or ():
+                if self._inflight_blob_hashes[digest] <= 1:
+                    del self._inflight_blob_hashes[digest]
+                else:
+                    self._inflight_blob_hashes[digest] -= 1
+
+    def _spill_entry_admitted(
+        self,
+        entry: Any,
+        *,
+        metadata: dict[str, Any],
+        entry_id: str,
+        entry_hash_prefix: str,
+        final_dir: Path,
+        token_ids: tuple[int, ...],
+        raise_on_yield: bool,
+        claimed_digests: set[str],
+    ) -> bool:
+        should_abort = self.encode_should_abort()
         tensor_blobs: dict[str, dict[str, Any]] = {}
         written_state = {"logical": 0, "physical": 0, "deduped_hits": 0}
         tier = self
@@ -721,12 +968,21 @@ class SessionBankColdTier:
                 digest = hashlib.sha256(raw).hexdigest()
                 tensor_blobs[name] = {"sha256": digest, "nbytes": len(raw)}
                 written_state["logical"] += len(raw)
+                # Claim the digest before the blob exists on disk so the
+                # orphan cleanup can never take it between write and row.
+                if digest not in claimed_digests:
+                    claimed_digests.add(digest)
+                    tier._claim_inflight(digests={digest})
                 if tier._write_blob(digest, raw):
                     written_state["physical"] += len(raw)
                 else:
                     written_state["deduped_hits"] += 1
 
-        codec = TreeCodec(block_size=self.block_size, should_abort=should_abort)
+        codec = TreeCodec(
+            block_size=self.block_size,
+            should_abort=should_abort,
+            on_unit=self._observe_encode_unit,
+        )
         codec.tensors = _WriteThroughTensors()
         boundaries = tuple(
             (int(r[0]), r[1], r[2] if len(r) > 2 else None)
@@ -746,6 +1002,12 @@ class SessionBankColdTier:
             self._inc("encode_yields_foreground")
             if raise_on_yield:
                 raise
+            return False
+        except OSError as exc:
+            # A blob write the disk refused (ENOSPC, EIO). Nothing of this
+            # entry is restorable yet; its blobs are orphans for the
+            # cleanup, and the copy it was replacing is untouched.
+            self._record_write_failure(entry_id, len(token_ids), exc)
             return False
         except Exception as exc:
             self._inc("skipped_serialize_error")
@@ -778,25 +1040,18 @@ class SessionBankColdTier:
             "tensor_names": sorted(tensor_blobs),
             "tensor_blobs": tensor_blobs,
         }
-        with self._base_lock:
-            if final_dir.exists():
-                if self._entry_in_manifest(entry_id):
-                    self._touch_entry(entry_id)
-                    return True
-                self._archive_orphan_entry_dir(final_dir, entry_id)
-            temp_parent = self.base_dir / "entries" / entry_hash_prefix
-            temp_parent.mkdir(parents=True, exist_ok=True)
-            temp_dir = Path(
-                tempfile.mkdtemp(prefix=f".{entry_id}.tmp-", dir=temp_parent)
-            )
-            (temp_dir / "payload.json").write_text(
-                json.dumps(payload, sort_keys=True, separators=(",", ":")),
-                encoding="utf-8",
-            )
-            temp_dir.rename(final_dir)
-            metadata["entry_dir"] = str(final_dir.relative_to(self.base_dir))
-            self._insert_manifest(metadata)
-            self._invalidate_disk_usage_cache()
+        outcome = self._install_entry(
+            entry_id=entry_id,
+            entry_hash_prefix=entry_hash_prefix,
+            final_dir=final_dir,
+            payload_text=json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            metadata=metadata,
+            prefix_len=len(token_ids),
+        )
+        if outcome == _INSTALL_FAILED:
+            return False
+        if outcome == _INSTALL_PRESENT:
+            return True
         self._inc("writes_completed")
         self._inc("spill_writes_completed")
         with self._stats_lock:
@@ -923,8 +1178,7 @@ class SessionBankColdTier:
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
             )
-            best: tuple[sqlite3.Row, int, str, int] | None = None
-            best_key: tuple[int, int, int] | None = None
+            ranked: list[tuple[tuple[int, int, int], sqlite3.Row, int, str, int]] = []
             for row in rows:
                 prefix = tuple(int(token) for token in json.loads(str(row["token_ids_json"])))
                 if not prefix:
@@ -952,15 +1206,21 @@ class SessionBankColdTier:
                     restore_kind = "block_prefix"
                 else:
                     continue
-                candidate_key = (candidate_matched, int(matched), len(prefix))
-                if best_key is None or candidate_key > best_key:
-                    best = (row, candidate_matched, restore_kind, len(prefix))
-                    best_key = candidate_key
-            if best is None:
+                ranked.append(
+                    (
+                        (candidate_matched, int(matched), len(prefix)),
+                        row,
+                        candidate_matched,
+                        restore_kind,
+                        len(prefix),
+                    )
+                )
+            if not ranked:
                 self._inc("restore_misses")
                 self._set_last_miss("ssd_prefix_miss")
                 return None
-            if int(min_useful_matched_tokens) > 0 and best[1] < int(
+            ranked.sort(key=lambda item: item[0], reverse=True)
+            if int(min_useful_matched_tokens) > 0 and ranked[0][2] < int(
                 min_useful_matched_tokens
             ):
                 # The caller's best RAM candidate already matches more
@@ -974,53 +1234,70 @@ class SessionBankColdTier:
                 self._inc("prefix_lookups_not_better_than_ram")
                 self._set_last_miss("ssd_prefix_not_better_than_ram")
                 return None
-            if resident_duplicates:
-                dup = resident_duplicates.get(str(best[0]["token_hash"]))
-                if dup is not None and int(dup.get("prefix_len") or -1) == int(
-                    best[3]
+            # Best first; a row that cannot serve (a hybrid entry with no
+            # recurrent boundary at or below its match, a format or epoch
+            # mismatch) is refused by _restore_row before any tensor is read,
+            # and the next one is tried: a new conversation shares its system
+            # prompt with every older one, and the longest of them is often a
+            # conversation without a boundary there.
+            for _key, row, candidate_matched, restore_kind, prefix_len in ranked[
+                :_PREFIX_BOUNDARY_ROWS_TRIED
+            ]:
+                if candidate_matched < int(min_useful_matched_tokens):
+                    # Ranked best first: this row and every later one are
+                    # under the caller's RAM match.
+                    self._inc("prefix_lookups_not_better_than_ram")
+                    self._set_last_miss("ssd_prefix_not_better_than_ram")
+                    return None
+                if resident_duplicates and self._shadowed_by_resident_duplicate(
+                    row, prefix_len, resident_duplicates
                 ):
-                    try:
-                        row_caps = {
-                            str(c)
-                            for c in json.loads(
-                                str(best[0]["capabilities_json"] or "[]")
-                            )
-                        }
-                    except Exception:
-                        # Unknown capabilities: assume the row is maximal so
-                        # only a fully-covered resident twin may shadow it.
-                        row_caps = {"mtp_full"}
-                    row_has_mtp = (
-                        "mtp_full" in row_caps
-                        or best[0]["mtp_snapshot_epoch"] is not None
+                    self._inc("prefix_lookups_shadowed_by_ram")
+                    self._set_last_miss("ssd_prefix_shadowed_by_resident_duplicate")
+                    return None
+                record = self._restore_row(
+                    row,
+                    tokens,
+                    started_s=started,
+                    require_exact_prefix=False,
+                    include_gdn_boundaries=True,
+                    prefix_restore_tokens=int(candidate_matched),
+                )
+                if record is not None:
+                    return ColdPrefixRestoreRecord(
+                        record=record,
+                        matched_tokens=int(candidate_matched),
+                        restore_kind=str(restore_kind),
                     )
-                    if (not row_has_mtp) or bool(dup.get("has_mtp_history")):
-                        self._inc("prefix_lookups_shadowed_by_ram")
-                        self._set_last_miss(
-                            "ssd_prefix_shadowed_by_resident_duplicate"
-                        )
-                        return None
-            record = self._restore_row(
-                best[0],
-                tokens,
-                started_s=started,
-                require_exact_prefix=False,
-                include_gdn_boundaries=True,
-            )
-            if record is None:
-                return None
-            return ColdPrefixRestoreRecord(
-                record=record,
-                matched_tokens=int(best[1]),
-                restore_kind=str(best[2]),
-            )
+            return None
         except Exception as exc:
             self._inc("restore_failures")
             self._set_last_miss(f"ssd_restore_error:{type(exc).__name__}")
             logger.warning("SessionBank SSD prefix-boundary restore failed: %s: %s", type(exc).__name__, exc)
             return None
 
-    def _manifest_stats_row(self) -> tuple[int, int, int, int]:
+    @staticmethod
+    def _shadowed_by_resident_duplicate(
+        row: sqlite3.Row,
+        prefix_len: int,
+        resident_duplicates: dict[str, dict[str, Any]],
+    ) -> bool:
+        """Whether a RAM entry the caller can serve holds this row's tokens
+        and at least its committed-MTP coverage (``lookup_prefix_boundary``)."""
+
+        dup = resident_duplicates.get(str(row["token_hash"]))
+        if dup is None or int(dup.get("prefix_len") or -1) != int(prefix_len):
+            return False
+        try:
+            row_caps = {str(c) for c in json.loads(str(row["capabilities_json"] or "[]"))}
+        except Exception:
+            # Unknown capabilities: assume the row is maximal so only a
+            # fully-covered resident twin may shadow it.
+            row_caps = {"mtp_full"}
+        row_has_mtp = "mtp_full" in row_caps or row["mtp_snapshot_epoch"] is not None
+        return (not row_has_mtp) or bool(dup.get("has_mtp_history"))
+
+    def _manifest_stats_row(self) -> tuple[int, int, int, int, int]:
         """The stats() aggregate, opening the manifest only when it changed.
 
         Before 2.8.2 every stats() call — i.e. every /health and dashboard
@@ -1049,9 +1326,16 @@ class SessionBankColdTier:
                 "THEN logical_nbytes ELSE nbytes END), 0), "
                 "COALESCE(SUM(CASE WHEN physical_nbytes > 0 "
                 "THEN physical_nbytes ELSE nbytes END), 0), "
-                "COALESCE(SUM(deduped_nbytes), 0) FROM entries"
+                "COALESCE(SUM(deduped_nbytes), 0), "
+                "COALESCE(MAX(max(nbytes, logical_nbytes)), 0) FROM entries"
             ).fetchone()
-        row = (int(fetched[0]), int(fetched[1]), int(fetched[2]), int(fetched[3]))
+        row = (
+            int(fetched[0]),
+            int(fetched[1]),
+            int(fetched[2]),
+            int(fetched[3]),
+            int(fetched[4]),
+        )
         with self._manifest_stats_lock:
             self._manifest_stats_cache = {
                 "generation": generation,
@@ -1116,10 +1400,37 @@ class SessionBankColdTier:
                 managed_disk_bytes - database_disk_bytes - manifest_bytes_at_scan,
             )
             stats["orphan_cleanup_running"] = self._orphan_cleanup_is_running()
+            # The disk as the next write will see it, live on every read (a
+            # statvfs; the manifest figures are the cached aggregate above):
+            # whether the cache can still hold two copies of the largest
+            # conversation above the free-disk floor, in plain words for the
+            # app. Field names added here are new; existing ones keep their
+            # meaning (low_disk_writes_disabled is the last write's verdict).
+            # One int read, no lock: /health must never wait behind a writer.
+            reserved = int(self._reserved_bytes)
+            budget = disk_budget(
+                configured_max_bytes=self.max_bytes,
+                free_bytes=self._free_disk_bytes(),
+                store_bytes=int(row[2]) + self._untracked_bytes_estimate(),
+                largest_session_bytes=int(row[4]),
+                reserved_bytes=reserved,
+                floor_bytes=LOW_DISK_FLOOR_BYTES,
+            )
+            stats["effective_max_bytes"] = int(budget.cap_bytes)
+            stats["disk_state"] = budget.state
+            stats["low_disk"] = bool(budget.low)
+            stats["disk_message"] = budget.message()
+            stats["disk_free_bytes"] = int(budget.free_bytes)
+            stats["disk_floor_bytes"] = int(budget.floor_bytes)
+            stats["disk_room_bytes"] = int(budget.room_bytes)
+            stats["largest_session_bytes"] = int(budget.largest_session_bytes)
+            stats["reserved_write_bytes"] = reserved
+            # Reclaimable garbage is the part of untracked_* a cleanup can
+            # free; the rest is live blobs booked under evicted entries.
             if (
                 self.enabled
                 and managed_disk_bytes > self.max_bytes
-                and int(stats["untracked_disk_bytes"]) > 0
+                and int(usage.get("orphan_disk_bytes", 0) or 0) > 0
                 and not bool(usage.get("disk_usage_scan_pending"))
                 and not bool(usage.get("disk_usage_stale"))
             ):
@@ -1209,15 +1520,9 @@ class SessionBankColdTier:
             pass
         self._writer.join(timeout=5.0)
 
-    def _metadata_for_entry(
-        self,
-        entry: Any,
-        *,
-        capabilities: list[str] | tuple[str, ...],
-        payload_nbytes: int,
-    ) -> dict[str, Any]:
-        token_ids = tuple(int(token) for token in getattr(entry, "token_ids"))
-        identity = {
+    @staticmethod
+    def _entry_identity(entry: Any) -> dict[str, Any]:
+        return {
             "model_path": str(getattr(entry, "model_path", "")),
             "mtp_enabled": bool(getattr(entry, "mtp_enabled", False)),
             "hidden_variant": getattr(entry, "hidden_variant", None),
@@ -1227,12 +1532,42 @@ class SessionBankColdTier:
             "policy_fingerprint": getattr(entry, "policy_fingerprint", None),
             "session_id": getattr(entry, "session_id", None),
         }
+
+    def entry_id_for(self, entry: Any) -> str:
+        """The id a bank entry is written under: its tokens, identity and
+        commit epochs, so the same entry always maps to the same record."""
+
+        token_ids = tuple(int(token) for token in getattr(entry, "token_ids"))
         digest = hashlib.sha256()
         digest.update(token_hash(token_ids).encode("utf-8"))
-        digest.update(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        digest.update(
+            json.dumps(
+                self._entry_identity(entry), sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+        )
         digest.update(str(int(getattr(entry, "snapshot_epoch", 0) or 0)).encode("ascii"))
         digest.update(str(int(getattr(entry, "mtp_snapshot_epoch", 0) or 0)).encode("ascii"))
-        entry_id = digest.hexdigest()[:32]
+        return digest.hexdigest()[:32]
+
+    def is_published(self, entry: Any) -> bool:
+        """Whether a restore can find this entry on disk: its manifest row
+        has landed. A write still in the writer's queue, or one that failed,
+        is not published; only the manifest row makes a record restorable."""
+
+        if self.mode == "off":
+            return False
+        return self._entry_in_manifest(self.entry_id_for(entry))
+
+    def _metadata_for_entry(
+        self,
+        entry: Any,
+        *,
+        capabilities: list[str] | tuple[str, ...],
+        payload_nbytes: int,
+    ) -> dict[str, Any]:
+        token_ids = tuple(int(token) for token in getattr(entry, "token_ids"))
+        identity = self._entry_identity(entry)
+        entry_id = self.entry_id_for(entry)
         block_identity = {
             key: value
             for key, value in identity.items()
@@ -1442,6 +1777,7 @@ class SessionBankColdTier:
         # bound the collision to one blob's hash.
         entry_hash_prefix = pending.entry_id[:2]
         final_dir = self.base_dir / "entries" / entry_hash_prefix / pending.entry_id
+        entry_dir_rel = f"entries/{entry_hash_prefix}/{pending.entry_id}"
         with self._base_lock:
             self._ensure_store()
             if final_dir.exists():
@@ -1452,85 +1788,162 @@ class SessionBankColdTier:
         tensor_blobs, missing_blob_bytes = self._plan_tensor_blobs(
             pending.tensors, pause_for_foreground=True
         )
-        # Phase 1 (under lock): admission gates — no bulk IO, no hashing.
-        with self._base_lock:
-            effective_cap, budget_block = self._effective_write_budget()
-            if budget_block is not None:
-                self._inc("skipped_low_disk")
-                with self._stats_lock:
-                    self._stats["low_disk_writes_disabled"] = True
-                logger.warning(
-                    "SessionBank SSD writes disabled (%s): free disk below %d GiB",
-                    budget_block,
-                    LOW_DISK_FLOOR_BYTES // GIB,
-                )
+        # Incremental encode: referenced blobs carry their digest already.
+        # They are claimed with the rest below and must exist on disk then.
+        tensor_blobs.update(
+            {name: dict(blob) for name, blob in pending.reused_blobs.items()}
+        )
+        payload = {
+            "format_version": COLD_TIER_FORMAT_VERSION,
+            "metadata": pending.metadata,
+            "payload_spec": pending.payload_spec,
+            "tensor_names": sorted(set(pending.tensors) | set(pending.reused_blobs)),
+            "tensor_blobs": tensor_blobs,
+        }
+        payload_text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        pending_bytes = int(missing_blob_bytes + len(payload_text.encode("utf-8")))
+        digests = {str(blob["sha256"]) for blob in tensor_blobs.values()}
+        # Claimed before the reclaim below so a blob this write dedupes
+        # against (an orphan until its row lands) is kept, not rewritten.
+        self._claim_inflight(entry_dirs=(entry_dir_rel,), digests=digests)
+        try:
+            # The claim above keeps eviction and orphan cleanup away from
+            # these digests, so a blob seen here stays until the row lands.
+            # One gone already (its entries were evicted) means this write
+            # lacks bytes it needs: skip it and let the next turn encode in
+            # full.
+            if any(
+                not self._blob_path(str(blob["sha256"])).exists()
+                for blob in pending.reused_blobs.values()
+            ):
+                self._inc("incremental_missing_blobs")
+                self._drop_block_memo(pending.memo_key)
                 return False
-            with self._stats_lock:
-                self._stats["low_disk_writes_disabled"] = False
-                self._stats["effective_max_bytes"] = int(effective_cap)
-            payload = {
-                "format_version": COLD_TIER_FORMAT_VERSION,
-                "metadata": pending.metadata,
-                "payload_spec": pending.payload_spec,
-                "tensor_names": sorted(pending.tensors),
-                "tensor_blobs": tensor_blobs,
-            }
-            payload_bytes = len(
-                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            # Phase 0.5 (no lock): if the snapshot prices the store over the
+            # cap and part of that is reclaimable garbage, reclaim it now, on
+            # this thread. A walk here delays durability, never a request,
+            # and it frees room before the gate below would evict live
+            # entries for it.
+            self._reclaim_orphans_if_over_cap(pending_bytes, inline=True)
+            wrote = self._write_pending_admitted(
+                pending,
+                tensor_blobs=tensor_blobs,
+                payload_text=payload_text,
+                pending_bytes=pending_bytes,
+                final_dir=final_dir,
+                entry_hash_prefix=entry_hash_prefix,
             )
-            logical_bytes = sum(int(item["nbytes"]) for item in tensor_blobs.values())
-            pending_bytes = int(missing_blob_bytes + payload_bytes)
-            if pending_bytes > effective_cap:
-                self._inc("skipped_size_cap")
-                logger.warning(
-                    "SessionBank SSD size cap skipped entry_id=%s prefix_len=%d pending=%d max=%d",
-                    pending.entry_id,
-                    int(pending.metadata["prefix_len"]),
-                    pending_bytes,
-                    self.max_bytes,
-                )
-                return False
-            if not self._evict_until_room(pending_bytes, cap_bytes=effective_cap):
-                self._inc("skipped_size_cap")
-                return False
-        # Phase 2 (no lock): pause-aware bulk blob writes. Blobs are
-        # content-addressed, atomic (tmp+rename), idempotent, and invisible
-        # to restores until the manifest row lands in phase 3 — a crash or a
-        # skip here leaves only orphan blobs, which the existing orphan
-        # cleanup already handles. Pausing per blob bounds the
-        # bandwidth-contention window to one blob write (gate254-c4s: an
-        # entry-granular pause left the 2.5 GB write straddling the arrival).
-        for name, raw in pending.tensors.items():
-            self._pause_for_foreground()
-            if self._stop.is_set():
-                return False
-            blob = tensor_blobs[name]
-            if self._write_blob(blob["sha256"], raw):
-                continue
-            self._inc("deduped_blob_hits")
-        # Phase 3 (under lock): entry payload + manifest finalize.
+            if wrote and pending.fingerprints:
+                self._store_block_memo(pending, tensor_blobs)
+            return wrote
+        finally:
+            self._release_inflight(entry_dirs=(entry_dir_rel,), digests=digests)
+
+    def _write_pending_admitted(
+        self,
+        pending: PendingWrite,
+        *,
+        tensor_blobs: dict[str, dict[str, Any]],
+        payload_text: str,
+        pending_bytes: int,
+        final_dir: Path,
+        entry_hash_prefix: str,
+    ) -> bool:
+        logical_bytes = sum(int(item["nbytes"]) for item in tensor_blobs.values())
+        entry_nbytes = max(int(pending.metadata.get("nbytes") or 0), int(logical_bytes))
+        prefix_len = int(pending.metadata["prefix_len"])
+        # Phase 1 (under lock): admission and reservation — no bulk IO, no
+        # hashing, and nothing evicted. pending_bytes is exact here: the
+        # blobs this payload does not share with the store (the entry it
+        # replaces stays, so its blobs stay deduplicated) plus payload.json.
         with self._base_lock:
-            if final_dir.exists():
-                if self._entry_in_manifest(pending.entry_id):
-                    self._touch_entry(pending.entry_id)
-                    return True
-                self._archive_orphan_entry_dir(final_dir, pending.entry_id)
-            temp_parent = self.base_dir / "entries" / entry_hash_prefix
-            temp_parent.mkdir(parents=True, exist_ok=True)
-            temp_dir = Path(tempfile.mkdtemp(prefix=f".{pending.entry_id}.tmp-", dir=temp_parent))
-            (temp_dir / "payload.json").write_text(
-                json.dumps(payload, sort_keys=True, separators=(",", ":")),
-                encoding="utf-8",
+            budget = self._admit_write_room(
+                pending_bytes, entry_nbytes=entry_nbytes, prefix_len=prefix_len
             )
-            temp_dir.rename(final_dir)
+            if budget is None:
+                return False
+        try:
+            # Phase 2 (no lock): pause-aware bulk blob writes. Blobs are
+            # content-addressed, atomic (tmp+rename), idempotent, and
+            # invisible to restores until the manifest row lands in phase 3
+            # — a crash or a skip here leaves only orphan blobs, which the
+            # existing orphan cleanup already handles. Pausing per blob
+            # bounds the bandwidth-contention window to one blob write
+            # (gate254-c4s: an entry-granular pause left the 2.5 GB write
+            # straddling the arrival).
+            for name, raw in pending.tensors.items():
+                self._pause_for_foreground()
+                if self._stop.is_set():
+                    return False
+                blob = tensor_blobs[name]
+                try:
+                    wrote = self._write_blob(blob["sha256"], raw)
+                except OSError as exc:
+                    self._record_write_failure(pending.entry_id, prefix_len, exc)
+                    return False
+                if not wrote:
+                    self._inc("deduped_blob_hits")
             metadata = dict(pending.metadata)
-            metadata["entry_dir"] = str(final_dir.relative_to(self.base_dir))
             metadata["logical_nbytes"] = int(logical_bytes)
             metadata["physical_nbytes"] = int(pending_bytes)
             metadata["deduped_nbytes"] = max(0, int(logical_bytes) - int(pending_bytes))
-            self._insert_manifest(metadata)
-            self._invalidate_disk_usage_cache()
-            return True
+            # Phase 3 (under lock): payload directory, then the manifest
+            # row, the commit point.
+            outcome = self._install_entry(
+                entry_id=pending.entry_id,
+                entry_hash_prefix=entry_hash_prefix,
+                final_dir=final_dir,
+                payload_text=payload_text,
+                metadata=metadata,
+                prefix_len=prefix_len,
+            )
+        finally:
+            self._release_reserved(pending_bytes)
+        if outcome == _INSTALL_FAILED:
+            return False
+        # Phase 4 (no lock): only with this entry installed may older ones,
+        # the entry it replaces included, be retired for the cap.
+        self._settle_to_cap(keep=pending.entry_id)
+        return True
+
+    def _block_memo(self, memo_key: str | None) -> dict[tuple, dict[str, Any]]:
+        if memo_key is None:
+            return {}
+        with self._block_memos_lock:
+            memo = self._block_memos.get(memo_key)
+            if memo is None:
+                return {}
+            self._block_memos.move_to_end(memo_key)
+            return memo
+
+    def _drop_block_memo(self, memo_key: str | None) -> None:
+        if memo_key is None:
+            return
+        with self._block_memos_lock:
+            self._block_memos.pop(memo_key, None)
+
+    def _store_block_memo(
+        self,
+        pending: PendingWrite,
+        tensor_blobs: dict[str, dict[str, Any]],
+    ) -> None:
+        """Newest completed write per session becomes the reuse source: its
+        content keys map to the digests the manifest row now references."""
+        if pending.memo_key is None:
+            return
+        memo = {
+            key: {
+                "sha256": str(tensor_blobs[name]["sha256"]),
+                "nbytes": int(tensor_blobs[name]["nbytes"]),
+            }
+            for name, key in pending.fingerprints.items()
+            if name in tensor_blobs
+        }
+        with self._block_memos_lock:
+            self._block_memos[pending.memo_key] = memo
+            self._block_memos.move_to_end(pending.memo_key)
+            while len(self._block_memos) > self._block_memos_max:
+                self._block_memos.popitem(last=False)
 
     def _plan_tensor_blobs(
         self,
@@ -1562,17 +1975,54 @@ class SessionBankColdTier:
             return False
         path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = path.with_name(f".{path.name}.tmp-{time.time_ns()}")
-        temp_path.write_bytes(raw)
         try:
-            temp_path.rename(path)
-        except FileExistsError:
-            return False
+            try:
+                temp_path.write_bytes(raw)
+            except FileNotFoundError:
+                # An orphan cleanup pruned the now-empty prefix directory
+                # between the mkdir above and this write; the directory is
+                # ours to remake.
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temp_path.write_bytes(raw)
+            try:
+                temp_path.rename(path)
+            except FileExistsError:
+                temp_path.unlink(missing_ok=True)
+                return False
+        except OSError:
+            # A write the disk refused (ENOSPC) leaves a partial temp file
+            # that would hold its bytes for the reconcile's hour-long temp
+            # grace, on exactly the disk that just ran out. It is ours and
+            # unreferenced: remove it, then report the failure.
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return True
 
-    def _evict_until_room(self, required_bytes: int, *, cap_bytes: int | None = None) -> bool:
+    def _evict_until_room(
+        self,
+        required_bytes: int,
+        *,
+        cap_bytes: int | None = None,
+        on_yield: Callable[[], None] | None = None,
+        protect: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Retire LRU entries, then reclaim their blobs in one paced pass.
+
+        Called WITHOUT _base_lock. The writer can wait out a foreground
+        turn; owner-thread spills instead raise ColdEncodeInterrupted.
+        Re-reading every surviving payload for every victim made a 66-entry
+        eviction run for 89 seconds alongside the next two app replies.
+        ``protect`` names entries that must survive this pass (the entry a
+        write has just installed).
+        """
         required = max(0, int(required_bytes))
         cap = int(self.max_bytes if cap_bytes is None else cap_bytes)
-        current = self._current_bytes_for_cap(required)
+        yield_work = on_yield or self._pause_for_foreground
+        with self._base_lock:
+            current = self._current_bytes_for_cap(required)
         if current + required <= cap:
             return True
         with self._connect() as conn:
@@ -1582,64 +2032,302 @@ class SessionBankColdTier:
                     "FROM entries ORDER BY last_access_s ASC"
                 ).fetchall()
             )
-        for row in rows:
-            self._delete_entry_row(row)
-            current -= int(row["physical_nbytes"] or row["nbytes"] or 0)
-            self._inc("entries_evicted")
-            if current + required <= cap:
-                return True
-        return current + required <= cap
-
-    def _effective_write_budget(self) -> tuple[int, str | None]:
-        """min(configured cap, free_disk/4), writes disabled under 10 GiB free.
-
-        Re-checked on every write (cheap statvfs); guards strangers' Macs where
-        a flat configured cap could fill the disk (kvcache-v2 P2.3)."""
+        garbage: set[str] = set()
         try:
-            free = shutil.disk_usage(self.base_dir).free
+            for row in rows:
+                yield_work()
+                if self._stop.is_set():
+                    return False
+                with self._base_lock:
+                    if str(row["entry_id"]) in protect:
+                        continue
+                    # A concurrent spill may be reusing this entry. Its
+                    # manifest and blobs remain protected until it commits.
+                    if str(row["entry_dir"]) in self._inflight_entry_dirs:
+                        continue
+                    if not self._entry_in_manifest(str(row["entry_id"])):
+                        continue
+                    garbage.update(self._retire_entry_row(row))
+                    current -= int(row["physical_nbytes"] or row["nbytes"] or 0)
+                    self._inc("entries_evicted")
+                if current + required <= cap:
+                    break
+            self._delete_unreferenced_blobs(garbage, on_yield=yield_work)
+            garbage.clear()
+            with self._base_lock:
+                # A spill can commit while the writer yields. Admission must
+                # include that new entry, not the pre-pause byte count.
+                return (
+                    not self._stop.is_set()
+                    and self._current_bytes_for_cap(required) + required <= cap
+                )
+        finally:
+            if garbage:
+                # An interrupted owner-thread spill is retried by its
+                # scheduler. Retired blobs are also recoverable by the
+                # existing foreground-aware orphan worker after a stop.
+                self._start_orphan_cleanup()
+
+    def _free_disk_bytes(self) -> int | None:
+        try:
+            return int(shutil.disk_usage(self.base_dir).free)
         except Exception:
-            return self.max_bytes, None
-        if free < LOW_DISK_FLOOR_BYTES:
-            return 0, "low_disk"
-        return min(int(self.max_bytes), int(free // 4)), None
+            return None
+
+    def _largest_entry_bytes(self) -> int:
+        """Logical size of the largest entry the manifest holds."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(max(nbytes, logical_nbytes)), 0) FROM entries"
+            ).fetchone()
+        return int(row[0] or 0)
+
+    def _disk_budget(self, *, incoming_bytes: int = 0) -> DiskBudget:
+        """What the disk allows now (the policy is in .disk_budget).
+
+        Re-read on every write (one statvfs and two manifest queries), so a
+        disk that fills or empties between turns is seen at once; it guards
+        strangers' Macs where a flat configured cap could fill the disk
+        (kvcache-v2 P2.3). ``incoming_bytes`` is the logical size of the
+        entry being written, which may be the largest conversation yet.
+        Writers call it under _base_lock, so the reservation read is exact.
+        """
+        return disk_budget(
+            configured_max_bytes=self.max_bytes,
+            free_bytes=self._free_disk_bytes(),
+            store_bytes=self._current_bytes_for_cap(),
+            largest_session_bytes=max(
+                int(incoming_bytes), self._largest_entry_bytes()
+            ),
+            reserved_bytes=self._reserved_bytes,
+            floor_bytes=LOW_DISK_FLOOR_BYTES,
+        )
+
+    def _admit_write_room(
+        self,
+        need_bytes: int,
+        *,
+        entry_nbytes: int,
+        prefix_len: int,
+        warn_size_cap: Callable[[int], None] | None = None,
+    ) -> DiskBudget | None:
+        """Admit one write and reserve the disk it may add; None skips it.
+
+        Called under _base_lock before the write's first blob. Nothing is
+        evicted here: the entries on disk, the one this write replaces
+        included, stay whole until the new entry is installed. A write that
+        does not fit is skipped with its reason recorded, keeping the copy
+        that exists instead of destroying it for one that may never land.
+        """
+        budget = self._disk_budget(incoming_bytes=entry_nbytes)
+        if budget.state == DISK_FULL:
+            self._inc("skipped_low_disk")
+            with self._stats_lock:
+                self._stats["low_disk_writes_disabled"] = True
+            self._record_write_skip("low_disk", budget.message() or "", prefix_len)
+            logger.warning(
+                "SessionBank SSD writes disabled: free disk %.1f GiB is at or "
+                "below the %d GiB floor",
+                budget.free_bytes / GIB,
+                LOW_DISK_FLOOR_BYTES // GIB,
+            )
+            return None
+        with self._stats_lock:
+            self._stats["low_disk_writes_disabled"] = False
+            self._stats["effective_max_bytes"] = int(budget.cap_bytes)
+        need = max(0, int(need_bytes))
+        entry_nbytes = max(0, int(entry_nbytes))
+        if entry_nbytes > budget.cap_bytes and not budget.cap_limited_by_disk:
+            # The configured cap cannot hold this entry even alone.
+            self._inc("skipped_size_cap")
+            self._record_write_skip(
+                "size_cap",
+                f"Not saved to the SSD cache: this conversation needs "
+                f"{entry_nbytes / GIB:.1f} GiB and the cache limit is "
+                f"{budget.cap_bytes / GIB:.1f} GiB.",
+                prefix_len,
+            )
+            if warn_size_cap is not None:
+                warn_size_cap(int(budget.cap_bytes))
+            else:
+                logger.warning(
+                    "SessionBank SSD size cap skipped prefix_len=%d nbytes=%d max=%d",
+                    int(prefix_len),
+                    entry_nbytes,
+                    int(budget.cap_bytes),
+                )
+            return None
+        if need > budget.room_bytes or entry_nbytes > budget.cap_bytes:
+            self._inc("skipped_no_disk_room")
+            self._record_write_skip(
+                "no_disk_room",
+                f"Not saved to the SSD cache: the disk has "
+                f"{budget.room_bytes / GIB:.1f} GiB it can use above the "
+                f"{budget.floor_bytes / GIB:.0f} GiB it always leaves free, "
+                f"and this save needs {max(need, entry_nbytes) / GIB:.1f} GiB. "
+                "The copy saved before it was kept.",
+                prefix_len,
+            )
+            logger.warning(
+                "SessionBank SSD write skipped, no disk room: prefix_len=%d "
+                "need=%d nbytes=%d room=%d cap=%d free=%d",
+                int(prefix_len),
+                need,
+                entry_nbytes,
+                int(budget.room_bytes),
+                int(budget.cap_bytes),
+                int(budget.free_bytes),
+            )
+            return None
+        self._reserved_bytes += need
+        return budget
+
+    def _release_reserved(self, nbytes: int) -> None:
+        with self._base_lock:
+            self._reserved_bytes = max(0, self._reserved_bytes - max(0, int(nbytes)))
+
+    def _install_entry(
+        self,
+        *,
+        entry_id: str,
+        entry_hash_prefix: str,
+        final_dir: Path,
+        payload_text: str,
+        metadata: dict[str, Any],
+        prefix_len: int,
+    ) -> str:
+        """Install a written entry: its payload directory, then its manifest row.
+
+        The row is the commit point. A restore sees an entry only once its
+        row exists, and a row always names a directory whose payload and
+        blobs are complete. When the disk refuses the payload, the rename or
+        the SQLite write, what this call created is set aside and the store
+        is as it was before the entry was written.
+        """
+        with self._base_lock:
+            if final_dir.exists():
+                if self._entry_in_manifest(entry_id):
+                    self._touch_entry(entry_id)
+                    return _INSTALL_PRESENT
+                self._archive_orphan_entry_dir(final_dir, entry_id)
+            temp_parent = self.base_dir / "entries" / entry_hash_prefix
+            temp_dir: Path | None = None
+            renamed = False
+            try:
+                temp_parent.mkdir(parents=True, exist_ok=True)
+                temp_dir = Path(
+                    tempfile.mkdtemp(prefix=f".{entry_id}.tmp-", dir=temp_parent)
+                )
+                (temp_dir / "payload.json").write_text(payload_text, encoding="utf-8")
+                temp_dir.rename(final_dir)
+                renamed = True
+                metadata["entry_dir"] = str(final_dir.relative_to(self.base_dir))
+                self._insert_manifest(metadata)
+            except (OSError, sqlite3.Error) as exc:
+                try:
+                    if renamed:
+                        # The directory landed without its row: set it aside
+                        # so the next write of this entry starts clean.
+                        self._archive_orphan_entry_dir(final_dir, entry_id)
+                    elif temp_dir is not None:
+                        shutil.rmtree(temp_dir, ignore_errors=True)
+                except OSError as cleanup_exc:
+                    # Left for the reconcile, which removes directories no
+                    # manifest row names.
+                    logger.warning(
+                        "SessionBank SSD could not set aside the partial entry "
+                        "entry_id=%s: %s: %s",
+                        entry_id,
+                        type(cleanup_exc).__name__,
+                        cleanup_exc,
+                    )
+                self._record_write_failure(entry_id, prefix_len, exc)
+                return _INSTALL_FAILED
+            finally:
+                self._invalidate_disk_usage_cache()
+        return _INSTALL_INSTALLED
+
+    def _settle_to_cap(
+        self,
+        *,
+        keep: str,
+        on_yield: Callable[[], None] | None = None,
+    ) -> None:
+        """Retire LRU entries until the store is back under its cap.
+
+        Runs only after a write's manifest row is installed and never takes
+        that entry. The cap is re-read, since the write changed both the
+        store and the free space. A request arriving mid-pass (owner-thread
+        spills) or a failing removal leaves the store over its cap until the
+        next write settles it; the new entry is installed and restorable
+        either way.
+        """
+        with self._base_lock:
+            cap = self._disk_budget().cap_bytes
+        try:
+            self._evict_until_room(
+                0, cap_bytes=cap, on_yield=on_yield, protect=frozenset({keep})
+            )
+        except ColdEncodeInterrupted:
+            self._inc("settle_deferred")
+        except (OSError, sqlite3.Error) as exc:
+            self._inc("settle_deferred")
+            logger.warning(
+                "SessionBank SSD could not retire older entries after writing "
+                "entry_id=%s: %s: %s",
+                keep,
+                type(exc).__name__,
+                exc,
+            )
+
+    def _record_write_skip(self, reason: str, message: str, prefix_len: int) -> None:
+        with self._stats_lock:
+            self._stats["last_write_skip"] = {
+                "reason": str(reason),
+                "message": str(message),
+                "prefix_len": int(prefix_len),
+                "at_s": time.time(),
+            }
+
+    def _record_write_failure(
+        self, entry_id: str, prefix_len: int, exc: BaseException
+    ) -> None:
+        self._inc("write_failures")
+        self._record_write_skip(
+            "write_failed",
+            f"Not saved to the SSD cache: the disk refused the write "
+            f"({type(exc).__name__}: {exc}). The copy saved before it was kept.",
+            prefix_len,
+        )
+        logger.warning(
+            "SessionBank SSD write failed entry_id=%s: %s: %s",
+            entry_id,
+            type(exc).__name__,
+            exc,
+        )
 
     def _current_bytes_for_cap(self, required_bytes: int = 0) -> int:
-        """Bytes the cap gate must account for: manifest bytes plus orphans.
+        """Bytes the cap gate prices: the whole managed directory.
 
         The manifest SUM is exact for every tracked entry and costs one SQLite
-        query. Orphan bytes (crash leftovers, untracked entry dirs) come from
-        the last reconciliation snapshot as a delta over the manifest bytes
-        that snapshot saw; that delta survives evictions unchanged, so a
-        snapshot of any age is a sound estimate here. This gate used to force
-        a synchronous full walk of the store on every write (41.7 s per write
-        on an 816k-file bank), which is what the reconciliation walk exists
-        to avoid.
+        query. Everything else on disk (orphans, blobs that outlived the entry
+        whose physical bytes they were booked under, crash leftovers) comes
+        from the last reconciliation snapshot as a delta over the manifest
+        bytes that snapshot saw; the delta survives evictions unchanged, so a
+        snapshot of any age is a sound estimate here. The gate never walks the
+        store (41.7 s per write on an 816k-file bank, the pathology the
+        snapshot exists to avoid): reclaimable orphans are taken by
+        :meth:`_reclaim_orphans_if_over_cap` before the gate runs, and the
+        bytes a pass still running will free are not charged to this write.
         """
-        required = max(0, int(required_bytes))
         manifest_bytes = self._current_bytes()
         untracked_bytes = self._untracked_bytes_estimate()
-        if (
-            self.enabled
-            and manifest_bytes + untracked_bytes + required > self.max_bytes
-            and untracked_bytes > 0
-        ):
-            try:
-                cleanup = self._cleanup_untracked_cache_once()
-                self._record_orphan_cleanup_result(cleanup)
-                # Cleanup deletes everything the manifest does not reference,
-                # so the orphan delta is zero by construction until the next
-                # reconciliation measures otherwise.
-                self._note_orphans_cleaned()
-                untracked_bytes = 0
-            except Exception as exc:
-                logger.warning(
-                    "SessionBank SSD orphan cleanup failed during cap check: %s: %s",
-                    type(exc).__name__,
-                    exc,
-                )
+        if untracked_bytes > 0 and self._orphan_cleanup_is_running():
+            untracked_bytes = max(0, untracked_bytes - self._reclaimable_bytes_estimate())
         return manifest_bytes + untracked_bytes
 
     def _untracked_bytes_estimate(self) -> int:
+        """Managed bytes the manifest does not account for (orphans included)."""
         with self._disk_usage_lock:
             cached = self._disk_usage_cache
             if cached is None:
@@ -1649,27 +2337,70 @@ class SessionBankColdTier:
             manifest_at_scan = int(cached.get("manifest_physical_bytes_at_scan", 0) or 0)
         return max(0, managed_file_bytes - database_file_bytes - manifest_at_scan)
 
-    def _note_orphans_cleaned(self) -> None:
+    def _reclaimable_bytes_estimate(self) -> int:
+        """Bytes the last walk classified as garbage a cleanup would delete."""
         with self._disk_usage_lock:
             cached = self._disk_usage_cache
             if cached is None:
-                return
-            managed_file_bytes = int(cached.get("managed_file_bytes", 0) or 0)
-            database_file_bytes = int(cached.get("database_file_bytes", 0) or 0)
-            cached["manifest_physical_bytes_at_scan"] = max(
-                0, managed_file_bytes - database_file_bytes
+                return 0
+            return int(cached.get("orphan_file_bytes", 0) or 0)
+
+    def _reclaim_orphans_if_over_cap(self, required_bytes: int, *, inline: bool) -> None:
+        """Reclaim garbage before a write is priced against the cap (#493).
+
+        ``inline`` runs the pass on the calling thread (the writer thread:
+        the walk yields to foreground traffic and only delays durability);
+        ``inline=False`` schedules it in the background (the owner thread
+        must never walk). The cap here is the effective write budget, so a
+        filling disk reclaims earlier than the configured cap alone would.
+        """
+        if not self.enabled:
+            return
+        reclaimable = self._reclaimable_bytes_estimate()
+        if reclaimable <= 0 or self._orphan_cleanup_is_running():
+            return
+        budget = self._disk_budget()
+        cap = 0 if budget.state == DISK_FULL else budget.cap_bytes
+        current = self._current_bytes() + self._untracked_bytes_estimate()
+        if current + max(0, int(required_bytes)) <= cap:
+            return
+        if not inline:
+            self._start_orphan_cleanup()
+            return
+        result = self._run_orphan_cleanup()
+        if result is not None:
+            logger.info(
+                "SessionBank SSD store over its cap: reclaimed %d orphan files "
+                "(%.2f GB) in %.1f s before admitting a write",
+                int(result["files_deleted"]),
+                float(result["disk_bytes_deleted"]) / 1e9,
+                float(result["elapsed_s"]),
             )
 
     def _delete_entry_row(self, row: sqlite3.Row) -> None:
+        with self._base_lock:
+            blob_hashes = self._retire_entry_row(row)
+        self._delete_unreferenced_blobs(blob_hashes)
+
+    def _retire_entry_row(self, row: sqlite3.Row) -> set[str]:
+        """Remove the small entry record under _base_lock, retaining blobs.
+
+        The manifest row goes first. A row must never name a directory that
+        is gone (a restore would find the row and fail on the missing
+        payload), while a directory no row names is garbage the reconcile
+        already removes; a process killed between the two leaves only that.
+        """
         entry_id = str(row["entry_id"])
         entry_dir = self.base_dir / str(row["entry_dir"])
         blob_hashes = self._entry_blob_hashes(entry_dir)
-        if entry_dir.exists():
-            shutil.rmtree(entry_dir)
         with self._connect() as conn:
             conn.execute("DELETE FROM entries WHERE entry_id = ?", (entry_id,))
-        self._delete_unreferenced_blobs(blob_hashes)
-        self._invalidate_disk_usage_cache()
+        try:
+            if entry_dir.exists():
+                shutil.rmtree(entry_dir)
+        finally:
+            self._invalidate_disk_usage_cache()
+        return blob_hashes
 
     def _archive_entry_row(self, row: sqlite3.Row) -> None:
         entry_id = str(row["entry_id"])
@@ -1701,74 +2432,108 @@ class SessionBankColdTier:
         self._invalidate_disk_usage_cache()
 
     def _entry_blob_hashes(self, entry_dir: Path) -> set[str]:
-        payload_path = entry_dir / "payload.json"
-        if not payload_path.exists():
-            return set()
-        try:
-            payload = json.loads(payload_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return set()
-        tensor_blobs = payload.get("tensor_blobs") or {}
-        blob_hashes: set[str] = set()
-        if isinstance(tensor_blobs, dict):
-            for blob in tensor_blobs.values():
-                if not isinstance(blob, dict):
-                    continue
-                digest = blob.get("sha256")
-                if digest:
-                    blob_hashes.add(str(digest))
-        return blob_hashes
+        return _entry_blob_hashes_of(entry_dir)
 
     def _manifest_blob_hashes(self) -> set[str]:
-        with self._connect() as conn:
-            rows = list(conn.execute("SELECT entry_dir FROM entries").fetchall())
-        blob_hashes: set[str] = set()
-        for row in rows:
-            entry_dir = self.base_dir / str(row["entry_dir"])
-            blob_hashes.update(self._entry_blob_hashes(entry_dir))
-        return blob_hashes
+        return _manifest_blob_hashes_of(self.base_dir)
 
-    def _delete_unreferenced_blobs(self, candidate_hashes: set[str]) -> None:
+    def _delete_unreferenced_blobs(
+        self,
+        candidate_hashes: set[str],
+        *,
+        on_yield: Callable[[], None] | None = None,
+    ) -> None:
         if not candidate_hashes:
             return
-        still_referenced = self._manifest_blob_hashes()
-        for digest in sorted(candidate_hashes - still_referenced):
-            path = self._blob_path(digest)
-            if not path.exists():
-                continue
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                logger.warning(
-                    "SessionBank SSD blob cleanup failed digest=%s: %s: %s",
-                    digest[:12],
-                    type(exc).__name__,
-                    exc,
+        yield_work = on_yield or self._pause_for_foreground
+        candidates = sorted(candidate_hashes)
+        generation = -1
+        still_referenced: set[str] = set()
+        index = 0
+        while index < len(candidates):
+            yield_work()
+            if self._stop.is_set():
+                return
+            observed = self._generation_now()
+            if generation != observed:
+                # Scan without the store lock, yielding between payloads.
+                # Validate its generation under the lock before deleting.
+                still_referenced = _manifest_blob_hashes_of(
+                    self.base_dir, on_yield=yield_work
                 )
-                continue
-            self._prune_empty_parents(path.parent, stop_at=self.base_dir / "blobs")
+                generation = observed
+            with self._base_lock:
+                if generation != self._generation_now():
+                    continue
+                for digest in candidates[index : index + 64]:
+                    if digest in still_referenced or digest in self._inflight_blob_hashes:
+                        continue
+                    path = self._blob_path(digest)
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        logger.warning(
+                            "SessionBank SSD blob cleanup failed digest=%s: %s: %s",
+                            digest[:12], type(exc).__name__, exc,
+                        )
+                        continue
+                    self._prune_empty_parents(path.parent, stop_at=self.base_dir / "blobs")
+                index += 64
+        self._invalidate_disk_usage_cache()
 
     def _orphan_cleanup_is_running(self) -> bool:
         with self._disk_usage_lock:
             return bool(self._orphan_cleanup_running)
 
-    def _start_orphan_cleanup(self) -> None:
+    def _claim_orphan_cleanup(self) -> bool:
+        """Take the single cleanup slot; False when a pass already runs.
+
+        The slot also holds the disk-usage scan slot while it can: the pass
+        installs the snapshot it produces, so no measurement walk needs to
+        start beside it (one already running keeps its own flag).
+        """
         with self._disk_usage_lock:
             if self._orphan_cleanup_running:
-                return
+                return False
             self._orphan_cleanup_running = True
+            self._cleanup_holds_scan_slot = not self._disk_usage_scan_running
+            self._disk_usage_scan_running = True
+            return True
+
+    def _release_orphan_cleanup(self) -> None:
+        with self._disk_usage_lock:
+            self._orphan_cleanup_running = False
+            if self._cleanup_holds_scan_slot:
+                self._disk_usage_scan_running = False
+            self._cleanup_holds_scan_slot = False
+
+    def _start_orphan_cleanup(self, *, at_start: bool = False) -> None:
+        if not self._claim_orphan_cleanup():
+            return
         threading.Thread(
             target=self._orphan_cleanup_worker,
+            kwargs={"at_start": at_start},
             name="mtplx-sessionbank-orphan-cleanup",
             daemon=True,
         ).start()
 
-    def _orphan_cleanup_worker(self) -> None:
+    def _run_orphan_cleanup(self) -> dict[str, int | float] | None:
+        """One reconciliation pass on the calling thread, or None if one runs."""
+        if not self._claim_orphan_cleanup():
+            return None
         try:
             result = self._cleanup_untracked_cache_once()
             self._record_orphan_cleanup_result(result)
+            return result
+        finally:
+            self._release_orphan_cleanup()
+
+    def _orphan_cleanup_worker(self, *, at_start: bool = False) -> None:
+        try:
+            result = self._cleanup_untracked_cache_once()
+            self._record_orphan_cleanup_result(result)
+            if at_start:
+                self._log_startup_reconcile(result)
         except Exception as exc:  # pragma: no cover - defensive background task
             logger.warning(
                 "SessionBank SSD orphan cleanup failed: %s: %s",
@@ -1776,9 +2541,53 @@ class SessionBankColdTier:
                 exc,
             )
         finally:
-            self._invalidate_disk_usage_cache()
-            with self._disk_usage_lock:
-                self._orphan_cleanup_running = False
+            self._release_orphan_cleanup()
+
+    def _log_startup_reconcile(self, result: dict[str, int | float]) -> None:
+        with self._disk_usage_lock:
+            cached = dict(self._disk_usage_cache or {})
+        summary: dict[str, Any] = {
+            "dir": str(self.base_dir),
+            "files_deleted": int(result["files_deleted"]),
+            "dirs_deleted": int(result["dirs_deleted"]),
+            "disk_bytes_deleted": int(result["disk_bytes_deleted"]),
+            "elapsed_s": round(float(result["elapsed_s"]), 3),
+            "entries": int(cached.get("manifest_entries_at_scan", 0) or 0),
+            "disk_bytes": int(cached.get("managed_disk_bytes", 0) or 0),
+            "max_bytes": int(self.max_bytes),
+            "interrupted": bool(cached.get("disk_usage_stale", False)) and self._stop.is_set(),
+        }
+        if summary["files_deleted"] or summary["dirs_deleted"]:
+            logger.info(
+                "SessionBank SSD store reconciled at start: reclaimed %d orphan "
+                "files (%.2f GB) in %.1f s; %d entries, %.2f GB on disk, cap %.2f GB",
+                summary["files_deleted"],
+                summary["disk_bytes_deleted"] / 1e9,
+                summary["elapsed_s"],
+                summary["entries"],
+                summary["disk_bytes"] / 1e9,
+                summary["max_bytes"] / 1e9,
+            )
+        else:
+            logger.info(
+                "SessionBank SSD store reconciled at start: nothing to reclaim "
+                "(%d entries, %.2f GB on disk, %.1f s)",
+                summary["entries"],
+                summary["disk_bytes"] / 1e9,
+                summary["elapsed_s"],
+            )
+        with self._stats_lock:
+            self._stats["startup_reconcile"] = dict(summary)
+        listener = self.reconcile_listener
+        if listener is not None:
+            try:
+                listener(summary)
+            except Exception as exc:  # pragma: no cover - listener is observability
+                logger.warning(
+                    "SessionBank SSD reconcile listener failed: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
 
     def _record_orphan_cleanup_result(self, result: dict[str, int | float]) -> None:
         with self._stats_lock:
@@ -1797,121 +2606,52 @@ class SessionBankColdTier:
             self._stats["orphan_cleanup_last_s"] = float(result["elapsed_s"])
 
     def _cleanup_untracked_cache_once(self) -> dict[str, int | float]:
-        started = time.perf_counter()
-        files_deleted = 0
-        dirs_deleted = 0
-        disk_bytes_deleted = 0
-        with self._base_lock:
-            manifest_entry_dirs = self._manifest_entry_dirs()
-            manifest_blob_hashes = self._manifest_blob_hashes()
+        """One delete-mode reconciliation pass; installs the census it took.
 
-            for root in (self.base_dir / "evicted_entries",):
-                removed = self._remove_tree_counting(root)
-                files_deleted += int(removed["files_deleted"])
-                dirs_deleted += int(removed["dirs_deleted"])
-                disk_bytes_deleted += int(removed["disk_bytes_deleted"])
-
-            entries_root = self.base_dir / "entries"
-            if entries_root.exists():
-                for prefix_dir in list(entries_root.iterdir()):
-                    if not prefix_dir.is_dir():
-                        continue
-                    for entry_dir in list(prefix_dir.iterdir()):
-                        if not entry_dir.is_dir():
-                            continue
-                        try:
-                            rel = str(entry_dir.relative_to(self.base_dir))
-                        except ValueError:
-                            continue
-                        if rel in manifest_entry_dirs:
-                            continue
-                        removed = self._remove_tree_counting(entry_dir)
-                        files_deleted += int(removed["files_deleted"])
-                        dirs_deleted += int(removed["dirs_deleted"])
-                        disk_bytes_deleted += int(removed["disk_bytes_deleted"])
-                    self._prune_empty_parents(prefix_dir, stop_at=entries_root)
-
-            blobs_root = self.base_dir / "blobs"
-            if blobs_root.exists():
-                for prefix_dir in list(blobs_root.iterdir()):
-                    if not prefix_dir.is_dir():
-                        continue
-                    for path in list(prefix_dir.glob("*.bin")):
-                        digest = path.stem
-                        if digest in manifest_blob_hashes:
-                            continue
-                        try:
-                            disk_bytes_deleted += self._allocated_bytes(path)
-                            path.unlink()
-                            files_deleted += 1
-                        except FileNotFoundError:
-                            continue
-                        except OSError as exc:
-                            logger.warning(
-                                "SessionBank SSD orphan blob cleanup failed path=%s: %s: %s",
-                                path,
-                                type(exc).__name__,
-                                exc,
-                            )
-                    self._prune_empty_parents(prefix_dir, stop_at=blobs_root)
-        self._invalidate_disk_usage_cache()
+        The walk is :func:`reconcile_store` with this tier's coordination:
+        deletions per directory batch under ``_base_lock``, writes in flight
+        protected, the manifest re-read whenever the store generation moved,
+        foreground yields at the blob-write cadence, early stop on close().
+        The pass's own deletions do not bump the store generation (nothing
+        the manifest names changed), so its post-pass totals install as the
+        exact snapshot unless a concurrent commit tore the walk.
+        """
+        usage = self._walk_and_install(
+            lambda: self._usage_from_report(self._reconcile_walk(dry_run=False))
+        )
         return {
-            "files_deleted": int(files_deleted),
-            "dirs_deleted": int(dirs_deleted),
-            "disk_bytes_deleted": int(disk_bytes_deleted),
-            "elapsed_s": float(time.perf_counter() - started),
+            "files_deleted": int(usage.get("files_deleted", 0) or 0),
+            "dirs_deleted": int(usage.get("dirs_deleted", 0) or 0),
+            "disk_bytes_deleted": int(usage.get("disk_bytes_deleted", 0) or 0),
+            "elapsed_s": float(usage.get("elapsed_s", 0.0) or 0.0),
         }
+
+    def _reconcile_walk(self, *, dry_run: bool) -> ReconcileReport:
+        return reconcile_store(
+            self.base_dir,
+            dry_run=dry_run,
+            lock=None if dry_run else self._base_lock,
+            protected=self._inflight_snapshot,
+            manifest_generation=self._generation_now,
+            on_yield=self._pause_for_foreground,
+            should_stop=self._stop.is_set,
+            yield_every=DISK_USAGE_SCAN_YIELD_EVERY_FILES,
+        )
+
+    def _inflight_snapshot(self) -> tuple[set[str], set[str]]:
+        # Called under _base_lock by the reconciliation pass.
+        return set(self._inflight_entry_dirs), set(self._inflight_blob_hashes)
+
+    def _generation_now(self) -> int:
+        with self._disk_usage_lock:
+            return int(self._store_generation)
 
     def _manifest_entry_dirs(self) -> set[str]:
-        with self._connect() as conn:
-            rows = list(conn.execute("SELECT entry_dir FROM entries").fetchall())
-        return {str(row["entry_dir"]) for row in rows}
-
-    @staticmethod
-    def _remove_tree_counting(path: Path) -> dict[str, int]:
-        if not path.exists():
-            return {"files_deleted": 0, "dirs_deleted": 0, "disk_bytes_deleted": 0}
-        files_deleted = 0
-        dirs_deleted = 0
-        disk_bytes_deleted = 0
-        for root, dirs, files in os.walk(path):
-            dirs_deleted += len(dirs)
-            for filename in files:
-                file_path = Path(root) / filename
-                try:
-                    disk_bytes_deleted += SessionBankColdTier._allocated_bytes(file_path)
-                    files_deleted += 1
-                except FileNotFoundError:
-                    continue
-        try:
-            shutil.rmtree(path)
-            dirs_deleted += 1
-        except FileNotFoundError:
-            pass
-        return {
-            "files_deleted": int(files_deleted),
-            "dirs_deleted": int(dirs_deleted),
-            "disk_bytes_deleted": int(disk_bytes_deleted),
-        }
-
-    @staticmethod
-    def _allocated_bytes(path: Path) -> int:
-        stat = path.stat()
-        blocks = int(getattr(stat, "st_blocks", 0) or 0)
-        return blocks * 512 if blocks > 0 else int(stat.st_size)
+        return _manifest_entry_dirs_of(self.base_dir)
 
     @staticmethod
     def _prune_empty_parents(path: Path, *, stop_at: Path) -> None:
-        current = path
-        stop = stop_at.resolve()
-        while True:
-            try:
-                if current.resolve() == stop:
-                    return
-                current.rmdir()
-            except (FileNotFoundError, OSError):
-                return
-            current = current.parent
+        _prune_empty_parents_of(path, stop_at=stop_at)
 
     def _restore_row(
         self,
@@ -1921,6 +2661,7 @@ class SessionBankColdTier:
         started_s: float,
         require_exact_prefix: bool = True,
         include_gdn_boundaries: bool = False,
+        prefix_restore_tokens: int | None = None,
     ) -> ColdRestoreRecord | None:
         metadata = dict(row)
         token_ids = tuple(int(token) for token in json.loads(str(metadata["token_ids_json"])))
@@ -1954,14 +2695,89 @@ class SessionBankColdTier:
                 raise FileNotFoundError(str(path))
             return path.read_bytes()
 
-        # Exact-prefix restores never rewind below the stored boundary, so the
-        # (MB-scale x boundary-count) interior snapshots are decoded only for
-        # partial restores — keeps exact restart-warm on the fast path.
-        decoded = decode_payload(
-            payload["payload_spec"],
-            read_tensor,
-            include_gdn_boundaries=include_gdn_boundaries,
+        payload_spec = payload["payload_spec"]
+        partial_restore = (
+            prefix_restore_tokens is not None
+            and not require_exact_prefix
+            and int(prefix_restore_tokens) > 0
         )
+        if partial_restore:
+            requested_prefix = int(prefix_restore_tokens)
+            has_recurrent = bool(payload_spec.get("has_recurrent", False))
+            boundary_prefix = _payload_boundary_at_or_below(
+                payload_spec, requested_prefix
+            )
+            if has_recurrent and boundary_prefix is None:
+                from mtplx.session_bank import _boundary_true_restore_enabled
+
+                if _boundary_true_restore_enabled():
+                    # A hybrid entry restores only at a stored recurrent
+                    # boundary at or below the match, tiny gaps included
+                    # (SessionBank.restore_entry_prefix_cache, since
+                    # 2026-09-08). With none, decoding the whole entry only
+                    # fed a candidate the restore refuses: on 2026-10-01 a
+                    # Pi turn sharing its tool definitions with a 131,735-
+                    # token conversation decoded that entry's 4.17 GB on
+                    # every attempt, and it stayed resident through the cold
+                    # prefill that followed, which the engine then refused.
+                    self._inc("prefix_restores_without_boundary")
+                    self._set_last_miss("ssd_prefix_no_recurrent_boundary")
+                    return None
+            # Cache types whose metadata couples rolling state to their
+            # tensors must use the exact decoder plus trim; so does a hybrid
+            # entry without a boundary when boundary-true restores are off.
+            if (
+                (has_recurrent and boundary_prefix is None)
+                or not payload_supports_prefix_decode(payload_spec)
+            ):
+                decoded = decode_payload(
+                    payload_spec,
+                    read_tensor,
+                    include_gdn_boundaries=include_gdn_boundaries,
+                )
+            else:
+                restore_point = (
+                    int(boundary_prefix)
+                    if boundary_prefix is not None
+                    else requested_prefix
+                )
+                # Non-boundary restores re-forward token N-1 for fresh
+                # logits; boundary restores resume directly at N.
+                cache_prefix_len = (
+                    restore_point
+                    if boundary_prefix is not None
+                    else restore_point - 1
+                )
+                mtp_history_prefix_len = None
+                mtp_spec = payload_spec.get("mtp_history_snapshot")
+                # A committed MTP cache holds prompt_ids[1:], so its useful
+                # prefix is exactly one token shorter than the target-cache
+                # boundary.  This is the 0.28 GiB tail of the user's observed
+                # restore: leave windowed or coupled layouts on the legacy
+                # full-decode-and-trim path, but never hydrate a long
+                # committed-history snapshot merely to trim it immediately.
+                if (
+                    mtp_spec is not None
+                    and str(metadata.get("mtp_history_policy") or "").lower()
+                    == "committed"
+                    and snapshot_supports_prefix_decode(mtp_spec)
+                ):
+                    mtp_history_prefix_len = max(0, restore_point - 1)
+                decoded = decode_payload_prefix(
+                    payload_spec,
+                    read_tensor,
+                    cache_prefix_len=max(0, cache_prefix_len),
+                    mtp_history_prefix_len=mtp_history_prefix_len,
+                    boundary_prefix_len=boundary_prefix,
+                )
+        else:
+            # Exact-prefix restores never rewind below the stored boundary, so
+            # the interior snapshots are decoded lazily as before.
+            decoded = decode_payload(
+                payload_spec,
+                read_tensor,
+                include_gdn_boundaries=include_gdn_boundaries,
+            )
         restore_s = time.perf_counter() - started_s
         self._inc("restore_hits")
         with self._stats_lock:
@@ -1976,11 +2792,14 @@ class SessionBankColdTier:
         )
         metadata["capabilities"] = json.loads(str(metadata.get("capabilities_json") or "[]"))
         metadata["block_hashes"] = json.loads(str(metadata.get("block_hashes_json") or "[]"))
-        payload_spec = payload["payload_spec"]
         boundary_loader = (
             None
-            if include_gdn_boundaries
-            else (lambda: decode_gdn_boundaries(payload_spec, read_tensor))
+            if include_gdn_boundaries or partial_restore
+            else (
+                lambda should_abort=None: decode_gdn_boundaries(
+                    payload_spec, read_tensor, should_abort=should_abort
+                )
+            )
         )
         return ColdRestoreRecord(
             entry_id=str(metadata["entry_id"]),
@@ -1995,6 +2814,10 @@ class SessionBankColdTier:
             gdn_boundaries=tuple(decoded.gdn_boundaries or ()),
             has_recurrent=bool(decoded.has_recurrent),
             gdn_boundary_loader=boundary_loader,
+            cache_snapshot_prefix_len=decoded.cache_snapshot_prefix_len,
+            mtp_history_snapshot_prefix_len=(
+                decoded.mtp_history_snapshot_prefix_len
+            ),
         )
 
     def _candidate_rows(
@@ -2273,6 +3096,33 @@ class SessionBankColdTier:
                 self._disk_usage_scan_running = False
 
     def _refresh_disk_usage_now(self) -> dict[str, int | float]:
+        return self._walk_and_install(self._scan_managed_disk_usage)
+
+    # Keys a walk contributes to the installed snapshot. A delete-mode pass
+    # also reports what it removed; those figures are returned to the caller
+    # but never installed (stats() would otherwise show them as store state).
+    _SNAPSHOT_KEYS = frozenset(
+        {
+            "managed_file_bytes",
+            "managed_disk_bytes",
+            "database_file_bytes",
+            "database_disk_bytes",
+            "managed_file_count",
+            "managed_dir_count",
+            "manifest_entries_at_scan",
+            "orphan_file_bytes",
+            "orphan_disk_bytes",
+            "orphan_file_count",
+            "disk_usage_scan_s",
+            "disk_usage_last_scan_s",
+            "disk_usage_scan_pending",
+            "disk_usage_stale",
+        }
+    )
+
+    def _walk_and_install(
+        self, walk: Callable[[], dict[str, int | float]]
+    ) -> dict[str, int | float]:
         # The walk runs without _base_lock so a 40 s reconciliation of a large
         # bank never stalls the writer or blocks archive/cleanup. Coherence
         # comes from the store generation instead: the walk records the
@@ -2285,8 +3135,8 @@ class SessionBankColdTier:
         with self._disk_usage_lock:
             generation = self._store_generation
         manifest_before = self._current_bytes()
-        usage = self._scan_managed_disk_usage()
-        if self._stop.is_set():
+        usage = walk()
+        if self._stop.is_set() or bool(usage.get("disk_usage_interrupted")):
             # Interrupted by close(): a partial walk is not a snapshot.
             usage["disk_usage_stale"] = True
             return usage
@@ -2296,7 +3146,12 @@ class SessionBankColdTier:
             usage["manifest_physical_bytes_at_scan"] = max(manifest_before, manifest_after)
             usage["disk_usage_generation"] = int(generation)
             usage["disk_usage_stale"] = bool(torn)
-            self._disk_usage_cache = dict(usage)
+            self._disk_usage_cache = {
+                key: value
+                for key, value in usage.items()
+                if key in self._SNAPSHOT_KEYS
+                or key in ("manifest_physical_bytes_at_scan", "disk_usage_generation")
+            }
         return dict(usage)
 
     @staticmethod
@@ -2307,8 +3162,12 @@ class SessionBankColdTier:
             "database_file_bytes": 0,
             "database_disk_bytes": 0,
             "manifest_physical_bytes_at_scan": 0,
+            "manifest_entries_at_scan": 0,
             "managed_file_count": 0,
             "managed_dir_count": 0,
+            "orphan_file_bytes": 0,
+            "orphan_disk_bytes": 0,
+            "orphan_file_count": 0,
             "disk_usage_scan_s": 0.0,
             "disk_usage_last_scan_s": 0.0,
             "disk_usage_generation": -1,
@@ -2317,51 +3176,38 @@ class SessionBankColdTier:
         }
 
     def _scan_managed_disk_usage(self) -> dict[str, int | float]:
-        now = time.time()
-        started = time.perf_counter()
-        file_bytes = 0
-        disk_bytes = 0
-        database_file_bytes = 0
-        database_disk_bytes = 0
-        file_count = 0
-        dir_count = 0
-        for root, dirs, files in os.walk(self.base_dir):
-            dir_count += len(dirs)
-            for filename in files:
-                path = Path(root) / filename
-                try:
-                    stat = path.stat()
-                except FileNotFoundError:
-                    continue
-                file_count += 1
-                if file_count % DISK_USAGE_SCAN_YIELD_EVERY_FILES == 0:
-                    # Reconciliation is maintenance: give way to live traffic
-                    # (bounded pause, same policy as blob writes) and stop
-                    # early on close.
-                    self._pause_for_foreground()
-                    if self._stop.is_set():
-                        break
-                file_bytes += int(stat.st_size)
-                blocks = int(getattr(stat, "st_blocks", 0) or 0)
-                allocated = blocks * 512 if blocks > 0 else int(stat.st_size)
-                disk_bytes += allocated
-                if filename.startswith("manifest.sqlite"):
-                    database_file_bytes += int(stat.st_size)
-                    database_disk_bytes += int(allocated)
-            if self._stop.is_set():
-                break
+        """The measurement walk: the reconciliation in dry-run mode."""
+        return self._usage_from_report(self._reconcile_walk(dry_run=True))
+
+    @staticmethod
+    def _usage_from_report(report: ReconcileReport) -> dict[str, int | float]:
         usage: dict[str, int | float] = {
-            "managed_file_bytes": int(file_bytes),
-            "managed_disk_bytes": int(disk_bytes),
-            "database_file_bytes": int(database_file_bytes),
-            "database_disk_bytes": int(database_disk_bytes),
-            "managed_file_count": int(file_count),
-            "managed_dir_count": int(dir_count),
-            "disk_usage_scan_s": float(time.perf_counter() - started),
-            "disk_usage_last_scan_s": float(now),
+            "managed_file_bytes": int(report.file_bytes),
+            "managed_disk_bytes": int(report.disk_bytes),
+            "database_file_bytes": int(report.database_file_bytes),
+            "database_disk_bytes": int(report.database_disk_bytes),
+            "managed_file_count": int(report.file_count),
+            "managed_dir_count": int(report.dir_count),
+            "manifest_entries_at_scan": int(report.entries),
+            "orphan_file_bytes": int(report.orphan_file_bytes),
+            "orphan_disk_bytes": int(report.orphan_disk_bytes),
+            "orphan_file_count": int(report.orphan_file_count),
+            "disk_usage_scan_s": float(report.elapsed_s),
+            "disk_usage_last_scan_s": float(time.time()),
             "disk_usage_scan_pending": False,
-            "disk_usage_stale": False,
+            "disk_usage_stale": bool(report.interrupted),
+            "disk_usage_interrupted": bool(report.interrupted),
         }
+        if not report.dry_run:
+            # A delete-mode pass leaves no reclaimable garbage behind (what it
+            # kept was claimed by the manifest or a write in flight).
+            usage["orphan_file_bytes"] = 0
+            usage["orphan_disk_bytes"] = 0
+            usage["orphan_file_count"] = 0
+            usage["files_deleted"] = int(report.files_deleted)
+            usage["dirs_deleted"] = int(report.dirs_deleted)
+            usage["disk_bytes_deleted"] = int(report.disk_bytes_deleted)
+            usage["elapsed_s"] = float(report.elapsed_s)
         return usage
 
     def _invalidate_disk_usage_cache(self) -> None:
@@ -2428,6 +3274,43 @@ class SessionBankColdTier:
     def _inc(self, key: str, amount: int = 1) -> None:
         with self._stats_lock:
             self._stats[key] = int(self._stats.get(key, 0) or 0) + int(amount)
+
+    def encode_should_abort(self) -> Callable[[], bool] | None:
+        """The foreground signal the owner-thread persistence work polls, or
+        None when the yield contract is off or unwired. One accessor so the
+        encode, the streaming spill and the boundary hydration that runs
+        before them cannot drift apart."""
+        if self._encode_yield_enabled and self.foreground_busy is not None:
+            return self.foreground_busy
+        return None
+
+    def note_encode_yield(self) -> None:
+        """Count a yield taken outside the tier (boundary hydration)."""
+        self._inc("encode_yields_foreground")
+
+    def _observe_encode_unit(self, kind: str, seconds: float, nbytes: int) -> None:
+        """TreeCodec.on_unit sink. A unit is one eval plus one host copy of
+        at most 32 MiB; anything over ENCODE_SLOW_UNIT_S is logged with what
+        it was, because that is the wait a queued request paid."""
+        slow = float(seconds) >= ENCODE_SLOW_UNIT_S
+        with self._stats_lock:
+            self._stats["encode_units"] = int(self._stats.get("encode_units", 0) or 0) + 1
+            if slow:
+                self._stats["encode_slow_units"] = (
+                    int(self._stats.get("encode_slow_units", 0) or 0) + 1
+                )
+            if float(seconds) > float(self._stats.get("encode_longest_unit_s", 0.0) or 0.0):
+                self._stats["encode_longest_unit_s"] = round(float(seconds), 4)
+                self._stats["encode_longest_unit"] = f"{kind}:{int(nbytes)}B"
+        if slow:
+            logger.warning(
+                "SessionBank SSD encode unit took %.2f s (%s, %d bytes); a unit "
+                "is bounded in size, so this is the machine (memory pressure, "
+                "swap, disk) and not the amount of work",
+                float(seconds),
+                kind,
+                int(nbytes),
+            )
 
     def _set_last_miss(self, reason: str) -> None:
         with self._stats_lock:

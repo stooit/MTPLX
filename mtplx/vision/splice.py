@@ -11,7 +11,7 @@ injection when enabled.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 import mlx.core as mx
 
@@ -38,6 +38,12 @@ class VisionSplice:
     # an mrope contract; attention then keeps plain sequential rope.
     mrope_table: Any | None = None
     mrope_delta: int = 0
+    # Dense Qwen3.5 / Qwen3.8 path: the request's host-side position state
+    # (mtplx.dense_mrope.DenseMRopeState) when its image tokens are roped at
+    # grid positions. None keeps the sequential positions that path used
+    # before. It also picks the bank key scheme below, so it is decided once,
+    # where the splice is built, and never changed afterwards.
+    dense_mrope: Any | None = None
 
     @property
     def total_rows(self) -> int:
@@ -55,6 +61,79 @@ class VisionSplice:
 _BANK_KEY_FLAG = 1 << 62
 _BANK_KEY_MIX = 0x9E3779B97F4A7C15  # golden-ratio odd constant, stable mix
 _BANK_KEY_MASK = (1 << 62) - 1
+# Position-scheme salts for image rows roped at grid positions: blake2b-8 of
+# the scheme tag under the 62-bit mask, written out as constants so keys stay
+# stable across processes and on disk. Sequentially roped requests keep the
+# unsalted surrogates they always had.
+#   dense path   b"dense_mrope_v1"  (mtplx.dense_mrope.SCHEME)
+#   Flash-Next   b"qwen4_mrope_v2"  (mtplx.vision.mrope.BANK_KEY_SCHEME; v1
+#                was the unsalted key, whose entries hold misplaced rows)
+_DENSE_MROPE_KEY_SALT = 0x1B8EFCA3B1C212C2
+_QWEN4_MROPE_KEY_SALT = 0x17ABB1A5A8303B77
+_GRID_MIX_T = 0x100000001B3
+_GRID_MIX_H = 0xC2B2AE3D27D4EB4F
+_GRID_MIX_W = 0x165667B19E3779F9
+
+
+def mrope_rope_state(splice: Any | None) -> tuple[Any, int] | None:
+    """(table, delta) of a request roped through the Flash-Next M-RoPE scope.
+
+    None for a text request, for a family without an M-RoPE contract, and for
+    an image request whose table could not be built: those rope sequentially
+    on every forward. The single predicate for "this request's rows are
+    positioned by its table and delta": generation arms the attention scope
+    on it and the bank key is salted on it, so the two cannot drift apart.
+    """
+
+    if splice is None:
+        return None
+    table = getattr(splice, "mrope_table", None)
+    delta = int(getattr(splice, "mrope_delta", 0) or 0)
+    if table is None and delta == 0:
+        return None
+    return table, delta
+
+
+def _position_scheme_salt(splice: VisionSplice) -> int:
+    """The salt of the scheme that positions this request's image rows."""
+
+    if getattr(splice, "dense_mrope", None) is not None:
+        return _DENSE_MROPE_KEY_SALT
+    if mrope_rope_state(splice) is not None:
+        return _QWEN4_MROPE_KEY_SALT
+    return 0
+
+
+def _position_scheme_salts(splice: VisionSplice, images: int) -> list[int]:
+    """Per-image key salt: 0 for sequential positions.
+
+    KV rows of an image, and of every token after it, depend on how the image
+    was roped. A request roped at grid positions therefore must never restore
+    a prefix that was roped sequentially (kill switch, fallback, an older
+    build) or the other way round, and never one built for another grid. The
+    salt folds the scheme and the image's (t, h, w) grid into the surrogate of
+    every pad row: a prefix match can then reach past an image only when the
+    text, the pixels, the scheme and the grid all agree, which is exactly when
+    the position table of that prefix is the same. Rows before the first image
+    are identical under both schemes and stay shareable.
+
+    The scheme tag also carries a version: Flash-Next entries written before
+    every trunk forward ran inside the position scope hold misplaced rows, and
+    the tag that keys today's entries keeps those from matching past an image.
+    """
+
+    scheme_salt = _position_scheme_salt(splice)
+    if not scheme_salt:
+        return [0] * images
+    grids = splice.image_grids
+    salts: list[int] = []
+    for index in range(images):
+        salt = scheme_salt
+        if grids is not None and len(grids) == images:
+            t, h, w = (int(x) for x in grids[index])
+            salt ^= (t * _GRID_MIX_T) ^ (h * _GRID_MIX_H) ^ (w * _GRID_MIX_W)
+        salts.append(salt & _BANK_KEY_MASK)
+    return salts
 
 
 def vision_bank_key_ids(
@@ -68,7 +147,11 @@ def vision_bank_key_ids(
     position is remapped to a surrogate derived from its image's content
     digest and row index: the key sequence becomes a pure function of
     (text tokens, pixel content, positions). Same pixels restore exactly;
-    different pixels can never match. The model input is untouched.
+    different pixels can never match. The model input is untouched. A request
+    roped at grid positions (the dense path, and Flash-Next through its
+    M-RoPE table) also folds that scheme and each image's grid into its
+    surrogates (see _position_scheme_salts). Text requests never come here:
+    their key is their token ids.
 
     Returns None when the splice carries no content identity (legacy
     construction) or the pad layout does not match the supplied images;
@@ -84,6 +167,7 @@ def vision_bank_key_ids(
     if total_pads != sum(int(count) for count in pad_counts):
         return None
     keyed = list(prompt_ids)
+    salts = _position_scheme_salts(splice, len(digests))
     image_idx = 0
     row_in_image = 0
     for pos, token in enumerate(keyed):
@@ -93,7 +177,11 @@ def vision_bank_key_ids(
             image_idx += 1
             row_in_image = 0
         mixed = (
-            (int(digests[image_idx]) ^ (row_in_image * _BANK_KEY_MIX))
+            (
+                int(digests[image_idx])
+                ^ (row_in_image * _BANK_KEY_MIX)
+                ^ salts[image_idx]
+            )
             & _BANK_KEY_MASK
         )
         keyed[pos] = _BANK_KEY_FLAG | mixed
@@ -150,6 +238,91 @@ def clamp_matched_outside_image_spans(
     for start, end in spans:
         if start < m < end:
             return int(start)
+    return m
+
+
+# -- reading a keyed sequence -------------------------------------------------
+#
+# The session bank, the session's committed stream and the admission all hold
+# an image conversation in the view vision_bank_key_ids builds. These read that
+# view back, so the key format stays known to this module alone.
+
+
+def is_image_key(token: int) -> bool:
+    """Whether ``token`` stands for an image row in a keyed sequence.
+
+    Every image row of a keyed sequence carries the flag bit; no model id does.
+    """
+
+    return bool(int(token) & _BANK_KEY_FLAG)
+
+
+def image_key_runs(keyed_ids: Sequence[int]) -> list[tuple[int, int]]:
+    """[start, end) of each run of consecutive image rows, in order.
+
+    Each image expands to one contiguous run of rows, and the chat templates
+    put markup between images, so a run is one image. Two images that touch
+    read as one run, which only makes every rule built on runs stricter.
+    """
+
+    runs: list[tuple[int, int]] = []
+    start: int | None = None
+    for position, token in enumerate(keyed_ids):
+        if is_image_key(token):
+            if start is None:
+                start = position
+        elif start is not None:
+            runs.append((start, position))
+            start = None
+    if start is not None:
+        runs.append((start, len(keyed_ids)))
+    return runs
+
+
+def unkeyed_ids(keyed_ids: Sequence[int], image_pad_token_id: int) -> list[int]:
+    """The model ids behind a keyed sequence: every image row back to the pad.
+
+    What the model is served (the rows themselves ride the splice) and what a
+    tokenizer can decode.
+    """
+
+    pad = int(image_pad_token_id)
+    return [pad if is_image_key(token) else int(token) for token in keyed_ids]
+
+
+def inside_image(keyed_ids: Sequence[int], position: int) -> bool:
+    """Whether a cut at ``position`` would split an image: image rows on both sides."""
+
+    p = int(position)
+    return (
+        0 < p < len(keyed_ids)
+        and is_image_key(keyed_ids[p - 1])
+        and is_image_key(keyed_ids[p])
+    )
+
+
+def image_safe_restore_len(
+    keyed_ids: Sequence[int], matched: int, *, reforwards_last_token: bool
+) -> int:
+    """The longest restore within ``matched`` tokens that keeps every image whole.
+
+    A matched keyed prefix is content-true: the same text and, row for row,
+    the same pixels at the same positions. A restore point inside an image is
+    still refused: no restore has ever started there (they stopped before the
+    first image or at an entry's end), so that case is unproven. A restore
+    that re-forwards its last token (an entry without recurrent state) must
+    not end on an image row either, since that forward embeds the pad id
+    instead of the image row. Such a restore steps back to the first row of
+    the image, where the prefix is text. Text sequences carry no image rows
+    and come back unchanged.
+    """
+
+    m = max(0, min(int(matched), len(keyed_ids)))
+    if inside_image(keyed_ids, m) or (
+        reforwards_last_token and m > 0 and is_image_key(keyed_ids[m - 1])
+    ):
+        while m > 0 and is_image_key(keyed_ids[m - 1]):
+            m -= 1
     return m
 
 
