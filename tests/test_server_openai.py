@@ -11809,7 +11809,7 @@ def test_anthropic_messages_streams_tool_use_without_text_leak(monkeypatch):
     assert '"type": "text"' not in response.text
 
 
-def test_anthropic_messages_suppresses_unclosed_tool_markup(monkeypatch):
+def test_anthropic_messages_repairs_unclosed_but_complete_tool_call(monkeypatch):
     state = _fake_state()
     state.args.stats_footer = False
     client = TestClient(create_app(state))
@@ -11858,11 +11858,17 @@ def test_anthropic_messages_suppresses_unclosed_tool_markup(monkeypatch):
 
     assert response.status_code == 200
     events = _anthropic_events(response.text)
-    assert not any(
-        payload.get("content_block", {}).get("type") == "tool_use"
+    # Every parameter is closed and the model stopped, so the missing
+    # </function></tool_call> is repaired into a real call rather than leaking
+    # (or swallowing) the markup. Truncated arguments are covered in
+    # test_omlx_bridge and never become a call.
+    tool_uses = [
+        payload["content_block"]
         for event, payload in events
         if event == "content_block_start"
-    )
+        and payload.get("content_block", {}).get("type") == "tool_use"
+    ]
+    assert [block["name"] for block in tool_uses] == ["Bash"]
     text = "".join(
         payload.get("delta", {}).get("text", "")
         for event, payload in events
@@ -11872,7 +11878,6 @@ def test_anthropic_messages_suppresses_unclosed_tool_markup(monkeypatch):
     assert "<tool_call>" not in text
     assert "pwd" not in text
     assert "Print working directory" not in text
-    assert text == ""
 
 
 def test_anthropic_messages_streams_namespaced_tool_use(monkeypatch):

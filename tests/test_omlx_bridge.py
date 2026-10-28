@@ -613,3 +613,215 @@ def test_omlx_stream_filter_releases_the_hold_once_a_block_can_no_longer_be_a_ca
     text = 'Use [Calling tool: lookup({"q": 1}) then go on.'
     streamed, tail, _stream = _stream_through_filter(text, 6)
     assert streamed + tail == text
+
+
+_GLOB_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "glob",
+            "parameters": {
+                "type": "object",
+                "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
+            },
+        },
+    }
+]
+_GLOB_PARAMS = (
+    "<parameter=pattern>\n**/*conga*\n</parameter>\n"
+    "<parameter=path>\n/tmp/x\n</parameter>\n"
+)
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        # Turn ended after </function>: no </tool_call>.
+        "<tool_call>\n<function=glob>\n" + _GLOB_PARAMS + "</function>\n",
+        # </function> dropped inside a closed envelope.
+        "<tool_call>\n<function=glob>\n" + _GLOB_PARAMS + "</tool_call>",
+        # Both closing tags missing.
+        "<tool_call>\n<function=glob>\n" + _GLOB_PARAMS,
+        # No <tool_call> wrapper at all.
+        "Searching.\n<function=glob>\n" + _GLOB_PARAMS + "</function>",
+        # "=" dropped from the function tag, seen live as <functionread>.
+        "<tool_call>\n<functionglob>\n" + _GLOB_PARAMS + "</function>\n</tool_call>",
+        "<tool_call>\n<function glob>\n" + _GLOB_PARAMS + "</function>\n</tool_call>",
+    ],
+)
+def test_qwen_xml_incomplete_envelope_for_declared_tool_is_still_a_call(sample):
+    # These degraded to visible text, which an agent client took as the final
+    # answer and ended the session on.
+    extraction = parse_tool_calls(sample, tokenizer=None, tools=_GLOB_TOOLS)
+
+    assert extraction.status == "parsed"
+    assert [json.loads(c["function"]["arguments"]) for c in extraction.tool_calls] == [
+        {"pattern": "**/*conga*", "path": "/tmp/x"}
+    ]
+    assert "<parameter" not in extraction.cleaned_text
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "<function=rm_rf>\n<parameter=path>\n/\n</parameter>\n</function>",
+        _GLOB_PARAMS,
+        "The answer is 42.",
+        # Cut off inside an argument: running half a value is never safe.
+        "<tool_call>\n<function=glob>\n<parameter=pattern>\n**/*con",
+        "<tool_call>\n<function=glob>\n" + _GLOB_PARAMS + "<parameter=path>\n/tm",
+        # No parameters at all.
+        "<tool_call>\n<function=glob>\n",
+        # A dropped "=" before an undeclared name stays text.
+        "<tool_call>\n<functionrm_rf>\n" + _GLOB_PARAMS + "</function>\n</tool_call>",
+    ],
+)
+def test_qwen_xml_repair_never_invents_a_call(sample):
+    extraction = parse_tool_calls(sample, tokenizer=None, tools=_GLOB_TOOLS)
+
+    assert not extraction.tool_calls
+
+
+_READ_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filePath": {"type": "string"},
+                    "offset": {"type": "number"},
+                    "limit": {"type": "number"},
+                },
+                "required": ["filePath"],
+            },
+        },
+    }
+]
+
+
+def test_qwen_xml_bare_body_maps_to_the_single_required_parameter():
+    # Seen live: <function=read> followed by the path with no <parameter> tag.
+    extraction = parse_tool_calls(
+        "<tool_call>\n<function=read>\n/tmp/memory/note.md\n</function>\n</tool_call>",
+        tokenizer=None,
+        tools=_READ_TOOLS,
+    )
+
+    assert extraction.status == "parsed"
+    assert json.loads(extraction.tool_calls[0]["function"]["arguments"]) == {
+        "filePath": "/tmp/memory/note.md"
+    }
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        # Not closed by </function>: the path may be cut off.
+        "<tool_call>\n<function=read>\n/tmp/memory/no",
+        # glob has no single required parameter.
+        "<tool_call>\n<function=glob>\n**/*.md\n</function>\n</tool_call>",
+    ],
+)
+def test_qwen_xml_bare_body_is_not_guessed(sample, monkeypatch):
+    monkeypatch.delenv("MTPLX_TOOL_BARE_VALUE_REPAIR", raising=False)
+    extraction = parse_tool_calls(sample, tokenizer=None, tools=_READ_TOOLS + _GLOB_TOOLS)
+
+    assert not extraction.tool_calls
+
+
+_SEARCH_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "codegraph_codegraph_search",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}, "limit": {"type": "number"}},
+                "required": ["query"],
+            },
+        },
+    }
+]
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        # Seen live: no wrapper, no ">", no parameter tags; arguments as JSON.
+        'Searching.\n<function=codegraph_codegraph_search\n{"query": "healthcheck", "limit": 5}',
+        '<tool_call>\n<function=codegraph_codegraph_search>\n{"query": "healthcheck", "limit": 5}',
+        '<function=codegraph_codegraph_search>{"query": "healthcheck", "limit": 5}</function>',
+    ],
+)
+def test_qwen_xml_json_arguments_without_envelope_are_a_call(sample):
+    extraction = parse_tool_calls(sample, tokenizer=None, tools=_SEARCH_TOOLS)
+
+    assert extraction.status == "parsed"
+    assert json.loads(extraction.tool_calls[0]["function"]["arguments"]) == {
+        "query": "healthcheck",
+        "limit": 5,
+    }
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        # Cut off inside the JSON: never run.
+        '<function=codegraph_codegraph_search\n{"query": "health',
+        # Undeclared tool.
+        '<function=drop_tables\n{"all": true}',
+    ],
+)
+def test_qwen_xml_json_arguments_repair_stays_conservative(sample):
+    extraction = parse_tool_calls(sample, tokenizer=None, tools=_SEARCH_TOOLS)
+
+    assert not extraction.tool_calls
+
+
+_LIVE_BARE_QUERY = (
+    "<function=codegraph_codegraph_search\n\n\nacme editing-stg compose configuration ECS service"
+)
+
+
+def test_qwen_xml_bare_multiword_value_maps_to_sole_string_parameter_when_enabled(
+    monkeypatch,
+):
+    # Seen live: no ">", no parameter tag, no closing tags, a bare query.
+    monkeypatch.setenv("MTPLX_TOOL_BARE_VALUE_REPAIR", "1")
+    extraction = parse_tool_calls(_LIVE_BARE_QUERY, tokenizer=None, tools=_SEARCH_TOOLS)
+
+    assert extraction.status == "parsed"
+    assert json.loads(extraction.tool_calls[0]["function"]["arguments"]) == {
+        "query": "acme editing-stg compose configuration ECS service"
+    }
+
+
+def test_qwen_xml_bare_multiword_value_stays_text_by_default(monkeypatch):
+    monkeypatch.delenv("MTPLX_TOOL_BARE_VALUE_REPAIR", raising=False)
+    extraction = parse_tool_calls(_LIVE_BARE_QUERY, tokenizer=None, tools=_SEARCH_TOOLS)
+
+    assert not extraction.tool_calls
+
+
+def test_qwen_xml_bare_value_never_maps_to_a_non_string_or_multi_required_tool(
+    monkeypatch,
+):
+    monkeypatch.setenv("MTPLX_TOOL_BARE_VALUE_REPAIR", "1")
+    bash = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}, "description": {"type": "string"}},
+                    "required": ["command", "description"],
+                },
+            },
+        }
+    ]
+    extraction = parse_tool_calls("<function=bash\nrm -rf /tmp/x", tokenizer=None, tools=bash)
+
+    assert not extraction.tool_calls

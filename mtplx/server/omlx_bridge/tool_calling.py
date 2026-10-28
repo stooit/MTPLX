@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -697,7 +699,173 @@ def _function_body_is_blank(envelope: str) -> bool:
     return not inner.group(1).strip()
 
 
+def _sole_required_parameter_name(
+    tools: list[dict[str, Any]] | None, tool_name: str
+) -> str | None:
+    for tool in tools or []:
+        function = tool.get("function") if isinstance(tool, dict) else None
+        candidate = function if isinstance(function, dict) else tool
+        if not isinstance(candidate, dict) or str(candidate.get("name")) != tool_name:
+            continue
+        parameters = candidate.get("parameters")
+        required = parameters.get("required") if isinstance(parameters, dict) else None
+        if isinstance(required, list) and len(required) == 1:
+            return str(required[0])
+        return None
+    return None
+
+
+def _parameter_is_string(
+    tools: list[dict[str, Any]] | None, tool_name: str, parameter: str
+) -> bool:
+    for tool in tools or []:
+        function = tool.get("function") if isinstance(tool, dict) else None
+        candidate = function if isinstance(function, dict) else tool
+        if not isinstance(candidate, dict) or str(candidate.get("name")) != tool_name:
+            continue
+        parameters = candidate.get("parameters")
+        properties = parameters.get("properties") if isinstance(parameters, dict) else None
+        schema = properties.get(parameter) if isinstance(properties, dict) else None
+        return isinstance(schema, dict) and schema.get("type") in (None, "string")
+    return False
+
+
+def _repair_qwen_xml_envelope(
+    text: str, tools: list[dict[str, Any]] | None
+) -> str | None:
+    """Close a Qwen XML tool call whose envelope the model left incomplete.
+
+    Qwen3.6 sometimes ends the turn right after ``</function>`` (no
+    ``</tool_call>``), drops ``</function>``, or writes ``<function=...>``
+    without the ``<tool_call>`` wrapper. Left alone, the call degrades to
+    visible text and an agent client takes it as the final answer. It also
+    drops the ``=`` (``<functionread>`` / ``<function read>``). Repair only
+    calls naming a declared tool, so free text is never turned into a call.
+    Returns None when nothing was repaired.
+    """
+    known = _allowed_tool_names(tools)
+    if not known:
+        return None
+    # Restore the "=" only where the rest of the tag is exactly a declared name.
+    text_in = text
+    text = re.sub(
+        r"<function\s*([A-Za-z_][\w.-]*)>",
+        lambda m: f"<function={m.group(1)}>" if m.group(1) in known else m.group(0),
+        text,
+    )
+    if "<function=" not in text:
+        return None
+    # A closed call whose body is one bare token (a path, seen live for read)
+    # with no <parameter=...> tags means the tool's single required parameter.
+    # Prose bodies stay unrepaired: they may be anything but that value.
+    def _wrap_bare_body(match: re.Match[str]) -> str:
+        name, body = match.group(1), match.group(2).strip()
+        if not body or re.search(r"\s", body) or body.startswith(("<", "{")):
+            return match.group(0)
+        sole = _sole_required_parameter_name(tools, name)
+        if sole is None:
+            return match.group(0)
+        return f"<function={name}>\n<parameter={sole}>\n{body}\n</parameter>\n</function>"
+
+    text = re.sub(
+        r"<function=([^>\s]+)>(.*?)</function>", _wrap_bare_body, text, flags=re.DOTALL
+    )
+    # Arguments written as one complete JSON object, with the wrapper, ">" or
+    # closing tags missing. A JSON object that parses cannot be a cut-off value.
+    json_call = re.search(
+        r"(?:<tool_call>\s*)?<function=([A-Za-z_][\w.-]*)>?\s*(\{.*\})"
+        r"\s*(?:</function>)?\s*(?:</tool_call>)?\s*$",
+        text,
+        re.DOTALL,
+    )
+    if json_call and "<parameter=" not in text and json_call.group(1) in known:
+        try:
+            arguments = json.loads(json_call.group(2))
+        except ValueError:
+            return None
+        if not isinstance(arguments, dict):
+            return None
+        return (
+            text[: json_call.start()]
+            + f"<tool_call>\n<function={json_call.group(1)}>\n"
+            + json.dumps(arguments, ensure_ascii=False)
+            + "\n</function>\n</tool_call>"
+        )
+    # Opt-in (MTPLX_TOOL_BARE_VALUE_REPAIR=1): a bare value after <function=NAME
+    # with ">" and closing tags optional, seen live as a codegraph search query.
+    # Off by default: upstream deliberately leaves free text in a function body
+    # as text, and an unclosed value may have been cut off.
+    bare_call = os.environ.get("MTPLX_TOOL_BARE_VALUE_REPAIR") == "1" and re.search(
+        r"(?:<tool_call>\s*)?<function=([A-Za-z_][\w.-]*)>?\s*(?![<{])(\S.*?)"
+        r"\s*(?:</function>)?\s*(?:</tool_call>)?\s*$",
+        text,
+        re.DOTALL,
+    )
+    if bare_call and "<parameter=" not in text and bare_call.group(1) in known:
+        name, value = bare_call.group(1), bare_call.group(2).strip()
+        sole = _sole_required_parameter_name(tools, name)
+        if sole and value and _parameter_is_string(tools, name, sole):
+            return (
+                text[: bare_call.start()]
+                + f"<tool_call>\n<function={name}>\n<parameter={sole}>\n"
+                + value
+                + "\n</parameter>\n</function>\n</tool_call>"
+            )
+    names = re.findall(r"<function=([^>\s]+)>", text)
+    if not names or any(name not in known for name in names):
+        return None
+    # A call cut off mid-argument (output budget, truncated stream) must never
+    # run: require every parameter to be closed and nothing but closing tags
+    # after the last one. A call with no parameters stays unrepaired.
+    opened = len(re.findall(r"<parameter=", text))
+    if opened == 0 or opened != text.count("</parameter>"):
+        return None
+    tail = text[text.rfind("</parameter>") + len("</parameter>"):]
+    if re.sub(r"</function>|</tool_call>|\s", "", tail):
+        return None
+    repaired = text
+    if "<tool_call" not in repaired:
+        start = repaired.index("<function=")
+        repaired = repaired[:start] + "<tool_call>\n" + repaired[start:]
+    if repaired.rfind("<tool_call>") > repaired.rfind("</tool_call>"):
+        repaired = repaired.rstrip() + "\n</tool_call>"
+    # A </tool_call> directly after parameters means </function> was dropped.
+    repaired = re.sub(
+        r"(<function=[^>\s]+>(?:(?!</function>|</tool_call>).)*?)\s*</tool_call>",
+        r"\1\n</function>\n</tool_call>",
+        repaired,
+        flags=re.DOTALL,
+    )
+    return repaired if repaired != text_in else None
+
+
 def parse_tool_calls(
+    text: str,
+    tokenizer: Any | None,
+    tools: list[dict[str, Any]] | None = None,
+) -> ToolCallExtraction:
+    result = _parse_tool_calls(text, tokenizer, tools)
+    if result.status == "malformed_as_content":
+        _dump_malformed_tool_text(text, result.malformed_reason)
+    return result
+
+
+def _dump_malformed_tool_text(text: str, reason: str | None) -> None:
+    """MTPLX_DEBUG_TOOL_PARSE_DIR: keep the raw text of each call that failed
+    to parse; the console event carries only a 120-character preview."""
+    directory = os.environ.get("MTPLX_DEBUG_TOOL_PARSE_DIR", "").strip()
+    if not directory:
+        return
+    try:
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, f"tool-parse-{time.time_ns()}.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"reason": reason, "text": text}, handle, ensure_ascii=False)
+    except OSError:
+        pass
+
+
+def _parse_tool_calls(
     text: str,
     tokenizer: Any | None,
     tools: list[dict[str, Any]] | None = None,
@@ -842,6 +1010,10 @@ def parse_tool_calls(
             malformed_reason=malformed or "unclosed or invalid pythonic tool call",
             raw_tool_markup_suppressed=False,
         )
+
+    repaired = _repair_qwen_xml_envelope(cleaned_text, tools)
+    if repaired is not None:
+        cleaned_text = repaired
 
     if "<tool_call" in cleaned_text:
         cleaned, calls, malformed = _parse_xml_tool_calls(cleaned_text)
