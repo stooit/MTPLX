@@ -9586,6 +9586,11 @@ def _resolve_runtime_options_on_args(
 
 
 def cmd_serve_public(args: Any) -> int:
+    from mtplx.native_stream_runtime import maybe_serve_native
+
+    native_result = maybe_serve_native(args)
+    if native_result is not None:
+        return native_result
     dry_run = bool(getattr(args, "dry_run", False))
     quiet_json = dry_run and bool(getattr(args, "json", False))
     agent_rewrites = getattr(args, "agent_rewrites", None)

@@ -1190,7 +1190,8 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     /// `execution_window`); nil from older daemons.
     public var executionWindow: ServedExecutionWindow?
     public var maxResponseTokens: Int?
-    public var activeRequests: Int
+    /// Nil when a registered native runtime does not expose request telemetry.
+    public var activeRequests: Int?
     public var fanMode: String?
     public var fanBoostActive: Bool?
     public var smartFanActiveCount: Int?

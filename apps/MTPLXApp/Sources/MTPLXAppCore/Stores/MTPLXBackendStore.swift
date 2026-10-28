@@ -2311,6 +2311,22 @@ public final class MTPLXBackendStore: ObservableObject {
     ) async throws {
         let hold = supervisor.currentHold()
         let client = apiClient
+        if let native = NativeStreamRuntime.registered(at: client.baseURL), native.matches(configuration.model) {
+            let fetched = try await client.health()
+            guard isCurrent?() ?? true else { return }
+            switch source(of: fetched, askedOf: hold) {
+            case .stale: return
+            case .anotherServer(let held):
+                releaseDaemonToAnotherServer(fetched, held: held)
+                throw DaemonSupervisorError.portOccupied(pid: fetched.startup?.pid, launchID: fetched.startup?.launchId)
+            case .heldDaemon, .unattributed: break
+            }
+            self.health = fetched
+            self.capabilities = nil
+            self.sessions = nil
+            // Unsupported management/metrics endpoints stay unavailable, not fabricated.
+            return
+        }
         do {
             async let health = client.health()
             async let capabilities = client.capabilities()
@@ -2358,6 +2374,11 @@ public final class MTPLXBackendStore: ObservableObject {
     }
 
     public func refreshSnapshot() async throws {
+        if let native = NativeStreamRuntime.registered(at: apiClient.baseURL),
+           native.matches(configuration.model) {
+            _ = try await apiClient.health()
+            return // Native runtime has no MTPLX dashboard telemetry endpoint.
+        }
         do {
             apply(snapshot: try await apiClient.snapshot())
         } catch is DecodingError {
@@ -2371,6 +2392,9 @@ public final class MTPLXBackendStore: ObservableObject {
     }
 
     public func updateLiveSettings(_ next: MutableSettings) async throws {
+        if let native = NativeStreamRuntime.registered(at: apiClient.baseURL), native.matches(configuration.model) {
+            throw MTPLXAPIClientError.unsupportedNativeRuntimeFeature("The registered native runtime uses its validated fixed profile; live settings are unavailable.")
+        }
         let merged = mergedLiveSettingsPatch(next)
         let livePatch = Self.liveSettingsUpdatePatch(from: next)
         // Only the caller's own patch counts as a depth choice; the
@@ -2404,6 +2428,9 @@ public final class MTPLXBackendStore: ObservableObject {
     }
 
     public func refreshLiveSettingsFromDaemon(persist: Bool = false) async throws {
+        if let native = NativeStreamRuntime.registered(at: apiClient.baseURL), native.matches(configuration.model) {
+            return // Registered native profile has no mutable-settings endpoint.
+        }
         guard daemonState == .running || supervisor.isRunning() else { return }
         adoptDaemonSettings(try await apiClient.settings(), persist: persist)
     }
@@ -2864,6 +2891,12 @@ public final class MTPLXBackendStore: ObservableObject {
     }
 
     public func startMetricsStream(retainingOpenState: Bool = false) {
+        if let native = NativeStreamRuntime.registered(at: apiClient.baseURL),
+           native.matches(configuration.model) {
+            streamTask?.cancel()
+            streamTask = nil
+            return // Health watchdog remains active; unsupported SSE is not a disconnect.
+        }
         streamTask?.cancel()
         daemonTransportGeneration &+= 1
         let transportGeneration = daemonTransportGeneration

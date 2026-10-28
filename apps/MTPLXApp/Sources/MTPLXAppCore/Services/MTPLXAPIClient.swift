@@ -2,6 +2,7 @@ import Foundation
 
 public enum MTPLXAPIClientError: Error, Equatable {
     case invalidResponse
+    case unsupportedNativeRuntimeFeature(String)
     case httpStatus(Int, String)
 }
 
@@ -27,7 +28,26 @@ public struct MTPLXAPIClient: Sendable {
     }
 
     public func health() async throws -> HealthPayload {
-        try await get("/health")
+        do { return try await get("/health") }
+        catch let original as DecodingError {
+            guard let native = NativeStreamRuntime.registered(at: baseURL) else { throw original }
+            struct NativeHealth: Decodable { let status: String }
+            let response: NativeHealth = try await get("/health")
+            guard response.status == "ok" else { throw MTPLXAPIClientError.invalidResponse }
+            let owned = try native.ownedHealth()
+            guard let launch = owned.startup?.launchId else { throw MTPLXAPIClientError.invalidResponse }
+            if !(await NativeStreamModelValidation.shared.contains(launch)) {
+                struct NativeModel: Decodable { let id: String; let loaded: Bool?; let state: String? }
+                struct NativeModels: Decodable { let data: [NativeModel] }
+                let models: NativeModels = try await get("/v1/models")
+                guard models.data.contains(where: { $0.id == native.model_id && (native.backend == "llama.cpp" || ($0.loaded == true && $0.state == "ready")) }) else {
+                    throw MTPLXAPIClientError.invalidResponse
+                }
+                await NativeStreamModelValidation.shared.record(launch)
+            }
+            // After identity validation, busy /v1/models 503 does not invalidate a live owner.
+            return owned
+        }
     }
 
     /// Liveness truth for the daemon watchdog.

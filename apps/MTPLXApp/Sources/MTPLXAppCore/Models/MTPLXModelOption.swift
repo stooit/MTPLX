@@ -293,6 +293,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// resolve transparently because `FileManager.fileExists` follows
     /// symlinks.
     public static func hasCompleteInstall(at directory: String) -> Bool {
+        if let native = NativeStreamRuntime.registered(model: directory), native.hasCompleteNativeFile(at: directory) {
+            return true
+        }
         let fm = FileManager.default
         let url = URL(fileURLWithPath: directory)
 

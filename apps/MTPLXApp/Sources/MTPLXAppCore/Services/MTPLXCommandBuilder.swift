@@ -186,6 +186,17 @@ public struct MTPLXCommandBuilder: Sendable {
         launchID: String? = nil
     ) throws -> DaemonCommand {
         let executableURL = try resolveExecutable(configuration.executablePath)
+        if let native = NativeStreamRuntime.registered(model: configuration.model), native.matches(configuration.model) {
+            guard configuration.host == "127.0.0.1", configuration.port == 8011 else {
+                throw MTPLXCommandBuilderError.executableNotFound("Registered native runtime requires 127.0.0.1:8011")
+            }
+            var nativeEnvironment = Self.appSubprocessEnvironment(environment: environment)
+            nativeEnvironment["MTPLX_APP_PARENT_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+            if let launchID { nativeEnvironment["MTPLX_APP_LAUNCH_ID"] = launchID }
+            return DaemonCommand(executableURL: executableURL,
+                arguments: ["serve", "--model", native.model_path, "--host", configuration.host,
+                            "--port", String(configuration.port)], environment: nativeEnvironment)
+        }
         let resolved = ResolvedDaemonArgs(
             configuration: configuration,
             target: target,
