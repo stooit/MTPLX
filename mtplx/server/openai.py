@@ -26141,6 +26141,7 @@ def _request_observability(
         "request_client_hint": client_hint,
         "request_client_label": client_hint or "openai",
         "request_tool_count": len(request.tools or []),
+        **_requested_thinking_budget(headers),
         "request_tool_names": [
             name for tool in (request.tools or []) if (name := _tool_spec_name(tool))
         ],
@@ -35627,6 +35628,34 @@ _AGENT_THINKING_BUDGET_BY_EFFORT = {
 }
 
 
+def _effort_budget_table() -> dict:
+    """The effort -> budget table for --agent-thinking-budget auto.
+
+    MTPLX_THINKING_BUDGET_BY_EFFORT ("low=1024,medium=2048") overrides single
+    entries; anything missing keeps the built-in value."""
+    table = dict(_AGENT_THINKING_BUDGET_BY_EFFORT)
+    for part in os.environ.get("MTPLX_THINKING_BUDGET_BY_EFFORT", "").split(","):
+        name, _, value = part.partition("=")
+        name = name.strip().lower()
+        try:
+            if name and int(value) > 0:
+                table[name] = int(value)
+        except ValueError:
+            continue
+    return table
+
+
+def _requested_thinking_budget(headers: Mapping[str, Any]) -> dict:
+    """``x-mtplx-thinking-budget``: a per-request thinking budget (64-65536 tokens).
+
+    It enables the guard for that request (chat included) and replaces the
+    MTPLX_THINKING_BUDGET value; an env "off" still disables the guard."""
+    raw = str(headers.get("x-mtplx-thinking-budget") or "").strip()
+    if raw.isdigit() and 64 <= int(raw) <= 65536:
+        return {"request_thinking_budget": int(raw)}
+    return {}
+
+
 def _thinking_guard_covers_chat() -> bool:
     """``MTPLX_THINKING_GUARD_SCOPE``: "agent" (default) or "all" (plus chat)."""
     return os.environ.get("MTPLX_THINKING_GUARD_SCOPE", "agent").strip().lower() == "all"
@@ -35663,7 +35692,9 @@ def _thinking_guard_config_for_request(
         tool_count = int(obs.get("request_tool_count") or 0)
     except (TypeError, ValueError):
         tool_count = 0
-    if tool_count <= 0 and not _thinking_guard_covers_chat():
+    requested = obs.get("request_thinking_budget")
+    requested = requested if isinstance(requested, int) and requested > 0 else None
+    if tool_count <= 0 and not _thinking_guard_covers_chat() and requested is None:
         return None
     raw = (
         str(getattr(state.args, "agent_thinking_budget", "off") or "off")
@@ -35676,7 +35707,7 @@ def _thinking_guard_config_for_request(
         arg_enabled = False
     elif raw == "auto":
         effort = str(obs.get("request_reasoning_effort") or "").strip().lower()
-        budget = _AGENT_THINKING_BUDGET_BY_EFFORT.get(effort, 3072)
+        budget = _effort_budget_table().get(effort, 3072)
     else:
         try:
             budget = int(raw)
@@ -35690,12 +35721,18 @@ def _thinking_guard_config_for_request(
         return None
     starts_in_think = int(markers[0]) in {int(t) for t in prompt_ids[-8:]}
     config = thinking_guard_config_from_env(
-        arg_enabled,
-        budget_tokens=budget,
+        arg_enabled or requested is not None,
+        budget_tokens=requested or budget,
         tokenizer=tokenizer,
         starts_in_think=starts_in_think,
     )
-    return config if getattr(config, "enabled", False) else None
+    if not getattr(config, "enabled", False):
+        return None
+    if requested is not None:
+        from dataclasses import replace as _replace
+
+        config = _replace(config, budget_tokens=requested)
+    return config
 
 
 def _aime_visible_working_for_request(metadata: Mapping[str, Any]) -> bool:

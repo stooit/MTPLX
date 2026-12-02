@@ -15020,3 +15020,48 @@ def test_live_app_ownership_applies_to_actual_request_policy(monkeypatch, hint):
 
     assert client.post("/v1/mtplx/settings", json={"managed_client_controls": "typo"}).status_code == 400
     assert state.args.managed_client_controls == "app"
+
+
+_CHAT_OBS = {"request_enable_thinking": True, "request_tool_count": 0}
+
+
+def test_requested_thinking_budget_header_bounds():
+    assert openai._requested_thinking_budget({"x-mtplx-thinking-budget": "2048"}) == {
+        "request_thinking_budget": 2048
+    }
+    for raw in ("", "abc", "-5", "10", "70000", "2048.5"):
+        assert openai._requested_thinking_budget({"x-mtplx-thinking-budget": raw}) == {}
+    assert openai._requested_thinking_budget({}) == {}
+
+
+def test_requested_budget_arms_chat_and_replaces_env_budget(monkeypatch):
+    monkeypatch.setenv("MTPLX_THINKING_BUDGET", "1024")
+    monkeypatch.delenv("MTPLX_THINKING_GUARD_SCOPE", raising=False)
+    state = _guard_request_state([])
+    assert openai._thinking_guard_config_for_request(
+        state, prompt_ids=[1, 2, 3], request_observability=dict(_CHAT_OBS)
+    ) is None
+    config = openai._thinking_guard_config_for_request(
+        state,
+        prompt_ids=[1, 2, 3],
+        request_observability={**_CHAT_OBS, "request_thinking_budget": 2048},
+    )
+    assert config is not None and config.enabled and config.budget_tokens == 2048
+    agent = openai._thinking_guard_config_for_request(
+        state, prompt_ids=[1, 2, 3], request_observability=dict(_AGENT_LANE_OBS)
+    )
+    assert agent is not None and agent.budget_tokens == 1024
+
+
+def test_requested_budget_respects_env_off_and_no_think(monkeypatch):
+    monkeypatch.setenv("MTPLX_THINKING_BUDGET", "off")
+    state = _guard_request_state([])
+    obs = {**_CHAT_OBS, "request_thinking_budget": 2048}
+    assert openai._thinking_guard_config_for_request(
+        state, prompt_ids=[1, 2, 3], request_observability=obs
+    ) is None
+    monkeypatch.setenv("MTPLX_THINKING_BUDGET", "1024")
+    no_think = {**obs, "request_enable_thinking": False}
+    assert openai._thinking_guard_config_for_request(
+        state, prompt_ids=[1, 2, 3], request_observability=no_think
+    ) is None
